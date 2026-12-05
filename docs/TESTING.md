@@ -565,10 +565,11 @@ them from a run (review the diff). The shared pieces are in `tests/dev/devrig.py
   sudo, lsusb and actool, 63 cases (`tests/dev/fixtures/device/cases.txt`: USB, `--network`, `--rsd`,
   `--over-tailnet`, `--console`, `--lldb` / `--attach` / `--sudo`, `--symbolicate`, Ctrl-C, argument errors): exit
   codes, the stubs' argv sequences, the project tree and the symbolicated frames.
-- `tests/dev/flutter_e2e.py` (about 30 s): `x86sim dev flutter build` with a fake Flutter SDK
-  (`tests/dev/fixtures/flutter/fake`: arm64 Flutter / App / native-asset frameworks built here, Swift, Objective-C and
-  podspec-only plugins) on Flutter's stock template, with build options, and with a WidgetKit extension: the Payload
-  tree, every Mach-O's load commands, the Info.plist keys and flutter's argv.
+- `tests/dev/flutter_e2e.py` (about 40 s): `x86sim dev flutter build` with a fake Flutter SDK
+  (`tests/dev/fixtures/flutter/fake`: arm64 Flutter / App / native-asset frameworks built here, for the device and for
+  the simulator; Swift, Objective-C and podspec-only plugins) on Flutter's stock template, with build options, with a
+  WidgetKit extension, and for the simulator (`--simulator`: debug, `build/ios-linux-sim/Runner.app`, signed): the
+  app's tree, every Mach-O's load commands, the Info.plist keys and flutter's argv.
 - `tests/dev/setup_rig.py`: `x86sim dev setup` in a private home (it refuses `--help`, homes inside the real ones and
   homes holding links into the installs). `step STEP [ARGS]` runs any setup step, `--seed` first copying (reflinks)
   the caches setup would download; `sysroot` builds the no-Xcode sysroot from the Darwin SDK's `.tbd` stubs (about

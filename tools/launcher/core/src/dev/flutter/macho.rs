@@ -132,7 +132,10 @@ pub fn weaklink(path: &Path, frameworks: &[String], weak_imports: &[String]) -> 
         }
         ensure!(!lazy, "LC_LAZY_LOAD_DYLIB present: this obsolete command is not a dependent dylib for dyld, so its import numbering cannot be verified — refusing to patch");
         let Some((off, size)) = chained else {
-            ensure!(!classic, "classic dyld bind opcodes are not supported, refusing to leave imports into weak-linked frameworks unchecked");
+            // classic bind opcodes (lld's default for a simulator below iOS 16) are not rewritten: fine where the slice
+            // loads none of the frameworks whose imports would turn weak, as then it has no import into one
+            let touched = dylibs.iter().any(|n| want_import.iter().any(|f| f == n));
+            ensure!(!classic || !touched, "classic dyld bind opcodes are not supported, refusing to leave imports into weak-linked frameworks unchecked");
             continue; // neither fixups nor binds: no imports here
         };
         let (blob, blob_end) = (base + off, base + off + size);

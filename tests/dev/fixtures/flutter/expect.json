@@ -357,6 +357,164 @@
    "Runner.app/hello_swift_hello_swift.bundle/PrivacyInfo.xcprivacy"
   ]
  },
+ "sim": {
+  "flutter": [
+   "flutter pub get",
+   "flutter assemble --no-version-check --output=W/sim/build/ios-linux-sim/assemble -dTargetPlatform=ios -dTargetFile=lib/main.dart -dBuildMode=debug -dIosArchs=arm64 -dSdkRoot=W/home/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk -dTrackWidgetCreation=true -dTreeShakeIcons=false -dCodesignIdentity=- debug_ios_bundle_flutter_assets"
+  ],
+  "macho": {
+   "Runner.app/Frameworks/App.framework/App": [
+    "id @rpath/App.framework/App",
+    "platform ios-simulator 14.0",
+    "load /usr/lib/libSystem.B.dylib"
+   ],
+   "Runner.app/Frameworks/Flutter.framework/Flutter": [
+    "id @rpath/Flutter.framework/Flutter",
+    "platform ios-simulator 14.0",
+    "load /System/Library/Frameworks/UIKit.framework/UIKit",
+    "load /System/Library/Frameworks/Foundation.framework/Foundation",
+    "load /usr/lib/libobjc.A.dylib",
+    "load /usr/lib/libSystem.B.dylib"
+   ],
+   "Runner.app/Frameworks/fake_native.framework/fake_native": [
+    "id @rpath/fake_native.framework/fake_native",
+    "platform ios-simulator 14.0",
+    "load /usr/lib/libSystem.B.dylib"
+   ],
+   "Runner.app/Runner": [
+    "rpath /usr/lib/swift",
+    "rpath W/sim/build/ios-linux-sim/shell/.build/out/Products/Debug-iphonesimulator/PackageFrameworks",
+    "rpath @executable_path/Frameworks",
+    "platform ios-simulator 15.0",
+    "load @rpath/Flutter.framework/Flutter",
+    "load @rpath/fake_native.framework/fake_native",
+    "load /usr/lib/swift/libswiftCore.dylib",
+    "load /System/Library/Frameworks/Foundation.framework/Foundation",
+    "load /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    "load /usr/lib/libobjc.A.dylib",
+    "load /usr/lib/libSystem.B.dylib",
+    "load /usr/lib/libc++.1.dylib",
+    "weak /usr/lib/swift/libswiftCoreFoundation.dylib",
+    "weak /usr/lib/swift/libswiftCoreImage.dylib",
+    "weak /usr/lib/swift/libswiftCoreLocation.dylib",
+    "weak /usr/lib/swift/libswiftDarwin.dylib",
+    "weak /usr/lib/swift/libswiftDispatch.dylib",
+    "weak /usr/lib/swift/libswiftMetal.dylib",
+    "weak /usr/lib/swift/libswiftOSLog.dylib",
+    "load /usr/lib/swift/libswiftObjectiveC.dylib",
+    "weak /usr/lib/swift/libswiftQuartzCore.dylib",
+    "weak /usr/lib/swift/libswiftSpatial.dylib",
+    "weak /usr/lib/swift/libswiftUniformTypeIdentifiers.dylib",
+    "weak /usr/lib/swift/libswiftXPC.dylib",
+    "weak /usr/lib/swift/libswiftos.dylib",
+    "weak /usr/lib/swift/libswiftsimd.dylib",
+    "load /usr/lib/swift/libswiftFoundation.dylib",
+    "load /usr/lib/swift/libswiftUIKit.dylib"
+   ]
+  },
+  "plists": {
+   "Runner.app/Info.plist": {
+    "CADisableMinimumFrameDurationOnPhone": true,
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleDisplayName": "Stock App",
+    "CFBundleExecutable": "Runner",
+    "CFBundleIcons": {
+     "CFBundlePrimaryIcon": {
+      "CFBundleIconFiles": [
+       "AppIcon60x60"
+      ],
+      "CFBundleIconName": "AppIcon"
+     }
+    },
+    "CFBundleIcons~ipad": {
+     "CFBundlePrimaryIcon": {
+      "CFBundleIconFiles": [
+       "AppIcon60x60",
+       "AppIcon76x76"
+      ],
+      "CFBundleIconName": "AppIcon"
+     }
+    },
+    "CFBundleIdentifier": "ly.example.stockApp",
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundleName": "stock_app",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": "1.2.3",
+    "CFBundleSignature": "????",
+    "CFBundleSupportedPlatforms": [
+     "iPhoneSimulator"
+    ],
+    "CFBundleVersion": "45",
+    "LSRequiresIPhoneOS": true,
+    "MinimumOSVersion": "15.0",
+    "UIApplicationSceneManifest": {
+     "UIApplicationSupportsMultipleScenes": false,
+     "UISceneConfigurations": {
+      "UIWindowSceneSessionRoleApplication": [
+       {
+        "UISceneClassName": "UIWindowScene",
+        "UISceneConfigurationName": "flutter",
+        "UISceneDelegateClassName": "Runner.SceneDelegate",
+        "UISceneStoryboardFile": "Main"
+       }
+      ]
+     }
+    },
+    "UIApplicationSupportsIndirectInputEvents": true,
+    "UIDeviceFamily": [
+     1,
+     2
+    ],
+    "UILaunchStoryboardName": "LaunchScreen",
+    "UIMainStoryboardFile": "Main",
+    "UISupportedInterfaceOrientations": [
+     "UIInterfaceOrientationPortrait",
+     "UIInterfaceOrientationLandscapeLeft",
+     "UIInterfaceOrientationLandscapeRight"
+    ],
+    "UISupportedInterfaceOrientations~ipad": [
+     "UIInterfaceOrientationPortrait",
+     "UIInterfaceOrientationPortraitUpsideDown",
+     "UIInterfaceOrientationLandscapeLeft",
+     "UIInterfaceOrientationLandscapeRight"
+    ]
+   }
+  },
+  "rc": 0,
+  "tree": [
+   "Runner.app/AppFrameworkInfo.plist",
+   "Runner.app/AppIcon60x60@2x.png",
+   "Runner.app/AppIcon76x76@2x~ipad.png",
+   "Runner.app/Assets.car",
+   "Runner.app/Info.plist",
+   "Runner.app/PkgInfo",
+   "Runner.app/Runner",
+   "Runner.app/Base.lproj/LaunchScreen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib",
+   "Runner.app/Base.lproj/LaunchScreen.storyboardc/Info.plist",
+   "Runner.app/Base.lproj/LaunchScreen.storyboardc/UIViewController-01J-lp-oVM.nib",
+   "Runner.app/Base.lproj/Main.storyboardc/BYZ-38-t0r-view-8bC-Xf-vdC.nib",
+   "Runner.app/Base.lproj/Main.storyboardc/Info.plist",
+   "Runner.app/Base.lproj/Main.storyboardc/UIViewController-BYZ-38-t0r.nib",
+   "Runner.app/Flutter/AppFrameworkInfo.plist",
+   "Runner.app/Frameworks/App.framework/App",
+   "Runner.app/Frameworks/App.framework/Info.plist",
+   "Runner.app/Frameworks/App.framework/_CodeSignature/CodeResources",
+   "Runner.app/Frameworks/App.framework/flutter_assets/args.txt",
+   "Runner.app/Frameworks/App.framework/flutter_assets/kernel_blob.bin",
+   "Runner.app/Frameworks/Flutter.framework/Flutter",
+   "Runner.app/Frameworks/Flutter.framework/Info.plist",
+   "Runner.app/Frameworks/Flutter.framework/Headers/Flutter.h",
+   "Runner.app/Frameworks/Flutter.framework/Modules/module.modulemap",
+   "Runner.app/Frameworks/Flutter.framework/_CodeSignature/CodeResources",
+   "Runner.app/Frameworks/fake_native.framework/Info.plist",
+   "Runner.app/Frameworks/fake_native.framework/fake_native",
+   "Runner.app/Frameworks/fake_native.framework/_CodeSignature/CodeResources",
+   "Runner.app/_CodeSignature/CodeResources",
+   "Runner.app/hello_swift_hello_swift.bundle/Info.plist",
+   "Runner.app/hello_swift_hello_swift.bundle/PrivacyInfo.xcprivacy",
+   "Runner.app/hello_swift_hello_swift.bundle/_CodeSignature/CodeResources"
+  ]
+ },
  "stock": {
   "flutter": [
    "flutter pub get",

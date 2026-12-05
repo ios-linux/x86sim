@@ -176,11 +176,11 @@ pub fn schemes(ios: &Path) -> Vec<String> {
     v
 }
 
-/// (configuration, scheme) as flutter_tools picks them for a release build with --flavor: the scheme is the flavor in
-/// sentence case, else the one scheme equal to it ignoring case; the configuration is Release-<scheme> ignoring case,
-/// else the one whose name holds both "release" and the scheme. Where Flutter falls back to Release with a warning,
-/// this stops: the flavor's settings would be lost.
-pub fn flavor_configuration(ios: &Path, flavor: &str) -> Result<(String, String)> {
+/// (configuration, scheme) as flutter_tools picks them for a build in MODE (Release, Debug) with --flavor: the scheme is
+/// the flavor in sentence case, else the one scheme equal to it ignoring case; the configuration is <MODE>-<scheme>
+/// ignoring case, else the one whose name holds both the mode and the scheme. Where Flutter falls back to the plain
+/// configuration with a warning, this stops: the flavor's settings would be lost.
+pub fn flavor_configuration(ios: &Path, flavor: &str, mode: &str) -> Result<(String, String)> {
     let names = schemes(ios);
     let mut c = flavor.chars();
     let expected: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
@@ -191,15 +191,16 @@ pub fn flavor_configuration(ios: &Path, flavor: &str) -> Result<(String, String)
     };
     let gen = generator(ios, Some("Runner"))?;
     let configs = configurations(&gen, gen.project());
-    let (s, want) = (scheme.to_lowercase(), format!("release-{}", scheme.to_lowercase()));
+    let (s, m) = (scheme.to_lowercase(), mode.to_lowercase());
+    let want = format!("{m}-{s}");
     let mut found: Vec<&String> = configs.iter().filter(|c| c.to_lowercase() == want).collect();
     if found.is_empty() {
-        found = configs.iter().filter(|c| c.to_lowercase().contains("release") && c.to_lowercase().contains(&s)).collect();
+        found = configs.iter().filter(|c| c.to_lowercase().contains(&m) && c.to_lowercase().contains(&s)).collect();
     }
     match found[..] {
         [one] => Ok((one.clone(), scheme.clone())),
         _ => bail!(err(format!(
-            "error: {} Release build configuration for scheme {scheme} (Flutter looks for Release-{scheme}, then one name with both 'release' and '{scheme}' in it, ignoring case): {}; the Xcode project defines schemes: {}",
+            "error: {} {mode} build configuration for scheme {scheme} (Flutter looks for {mode}-{scheme}, then one name with both '{m}' and '{scheme}' in it, ignoring case): {}; the Xcode project defines schemes: {}",
             if found.is_empty() { "no" } else { "more than one" },
             if found.is_empty() { configs.join(", ") } else { found.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") },
             names.join(", ")
@@ -225,9 +226,11 @@ pub struct InfoKeys<'a> {
     /// device families, e.g. "1,2"
     pub families: &'a str,
     pub configuration: &'a str,
+    /// a simulator build (iPhoneSimulator platform keys) rather than a device one
+    pub simulator: bool,
 }
 
-/// The app's final Info.plist as an Xcode device build writes it: SRC with Flutter's $(VAR)s and the Runner's build
+/// The app's final Info.plist as an Xcode device (or, with `simulator`, simulator) build writes it: SRC with Flutter's $(VAR)s and the Runner's build
 /// settings (IOS's project, the configuration's xcconfig and its includes) expanded, ICON's keys (actool's partial
 /// plist) merged, the platform and toolchain keys added; written binary to OUT
 pub fn info_plist(ios: &Path, src: &Path, icon: &Path, out: &Path, k: &InfoKeys) -> Result<()> {
@@ -258,19 +261,23 @@ pub fn info_plist(ios: &Path, src: &Path, icon: &Path, out: &Path, k: &InfoKeys)
     let sdk_version = sdk_version(k.sdk)?;
     let sdk_build = crate::dev::ship::dict(&k.sdk.join("System/Library/CoreServices/SystemVersion.plist"))?.get("ProductBuildVersion").cloned().unwrap_or(Value::from(""));
     let s = |v: &str| Value::from(v);
+    let (platform, plat) = if k.simulator { ("iPhoneSimulator", "iphonesimulator") } else { ("iPhoneOS", "iphoneos") };
     for (key, v) in [
-        ("CFBundleSupportedPlatforms", Value::Array(vec![s("iPhoneOS")])),
+        ("CFBundleSupportedPlatforms", Value::Array(vec![s(platform)])),
         ("DTCompiler", s("com.apple.compilers.llvm.clang.1_0")),
-        ("DTPlatformName", s("iphoneos")),
+        ("DTPlatformName", s(plat)),
         ("DTPlatformVersion", s(&sdk_version)),
         ("DTPlatformBuild", sdk_build.clone()),
-        ("DTSDKName", s(&format!("iphoneos{sdk_version}"))),
+        ("DTSDKName", s(&format!("{plat}{sdk_version}"))),
         ("DTSDKBuild", sdk_build),
         ("MinimumOSVersion", s(k.min_ios)),
         ("UIDeviceFamily", Value::Array(k.families.split(',').map(|f| f.trim().parse::<i64>().map(Value::from)).collect::<Result<_, _>>()?)),
-        ("UIRequiredDeviceCapabilities", Value::Array(vec![s("arm64")])),
     ] {
         info.insert(key.into(), v);
+    }
+    // a device build requires arm64 (Xcode adds it for the device SDK only)
+    if !k.simulator {
+        info.insert("UIRequiredDeviceCapabilities".into(), Value::Array(vec![s("arm64")]));
     }
     // DTXcode / DTXcodeBuild: the Xcode the SDK was built from (setup keeps its version.plist beside the SDK cache)
     if let Some(p) = crate::dev::ship::glob_dir(&crate::dev::home().join(".cache/xtool"), "darwin-", ".xtoolsdk.version.plist").last() {

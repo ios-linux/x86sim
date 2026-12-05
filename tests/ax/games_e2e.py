@@ -13,11 +13,11 @@ simax_unity.m; docs/protocols/SIMAX.md "Engines"), driven through x86sim mcp ove
            uGUI scene, not Unity): button, toggle, slider, input field, text and a game object are listed with keys;
            tap reaches a button; type goes into the focused input field through the component (onValueChanged,
            onEndEdit); the same with the object lookups stripped (X86UNITY_STRIPPED=1: the scene walk)
-  flutter  a Flutter app (--flutter-app PATH --flutter-bundle ID; a device build goes through app_install's
-           conversion): its semantics tree shows (buttons, text fields); --flutter-tap LABEL is tapped and
+  flutter  a Flutter app (--flutter-app PATH --flutter-bundle ID): its semantics tree shows (buttons, text fields), its
+           screen is drawn (not one colour); --flutter-tap LABEL is tapped (and the pixels must change) and
            --flutter-field LABEL typed into (--flutter-wait / -tapped / -typed: texts that say it worked). For
-           tests/apps/flutter_demo (build.sh: a device .ipa): --flutter-app $X86SIM_SCRATCH/apps/flutter_demo.ipa
-           --flutter-bundle com.x86sim.test.flutterDemo --flutter-wait "Taps: 0" --flutter-tap id:tap-button
+           tests/apps/flutter_demo (build.sh: the simulator build): --flutter-app $X86SIM_SCRATCH/apps/flutter_demo.app
+           --flutter-bundle com.x86sim.test.flutterDemo --flutter-wait "Taps: 0" --flutter-tap "Tap me"
            --flutter-tapped "Taps: 1" --flutter-field "Your name" --flutter-typed "Typed: x86sim"
   unity    a Unity IL2CPP game (--unity-app PATH --unity-bundle ID, the same -tap / -field / -wait options): elements
            from the IL2CPP reader (or the game's own accessibility), taps, typing through the component; --unity-submit
@@ -33,8 +33,10 @@ flutter / unity run only when their app is given. Exit status: failed checks. Us
 """
 import argparse
 import os
+import struct
 import sys
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_e2e import ROOT, Mcp, Run, els  # noqa: E402
@@ -42,6 +44,41 @@ from mcp_e2e import ROOT, Mcp, Run, els  # noqa: E402
 GAMES = "com.x86sim.test.x86games"
 VO = "com.x86sim.test.x86vo"
 UNITY = "com.x86sim.test.x86unity"
+
+
+def png_colours(path, top=0.1):
+    """The distinct colours of a PNG (8-bit RGB / RGBA, not interlaced) below its top TOP part (the status bar)"""
+    data = open(path, "rb").read()
+    pos, idat, w = 8, b"", 0
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            assert depth == 8 and ctype in (2, 6) and not interlace, "unsupported PNG"
+            bpp = 3 if ctype == 2 else 4
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw, stride, prev, colours = zlib.decompress(idat), w * bpp, bytearray(w * bpp), set()
+    for y in range(h):
+        f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b, c = prev[i], prev[i - bpp] if i >= bpp else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if y >= h * top:
+            colours.update(bytes(line[i:i + 3]) for i in range(0, stride, bpp))
+    return colours
 
 
 class Games(Run):
@@ -167,12 +204,28 @@ class Games(Run):
         roles = sorted({e.get("role") for e in mine})
         self.check("%s: elements from the app" % name, len(mine) >= 2,
                    "%d elements at the first snapshot, %d after; roles %s" % (first, len(mine), roles))
+        # the engine draws: its semantics tree alone passes for an app whose screen stays black (a Flutter release
+        # build's engine on the simulator did that)
+        small, full = os.path.join(self.out, "%s-up.png" % name), os.path.join(self.out, "%s-up-full.png" % name)
+        self.m.call("screenshot", scale=4, path=small)
+        n = len(png_colours(small)) if os.path.exists(small) else 0
+        self.check("%s: the app draws (not one colour)" % name, n > 8, "%d colours below the status bar" % n)
+        self.m.call("screenshot", scale=1, path=full)
         if tap:
             text, _, err, _ = self.m.call("tap", target=tap)
             self.check("%s: tap %r" % (name, tap), not err, text[:200])
             if tapped:
                 ok = not self.m.call("wait_for", target=tapped, timeout=10)[2]
                 self.check("%s: the tap reached the app (%r)" % (name, tapped), ok)
+            # and what it changed is drawn (the status bar left out: its clock)
+            if os.path.exists(full):
+                with open(full, "rb") as f:
+                    w, h = struct.unpack(">II", f.read(24)[16:24])
+                time.sleep(0.5)
+                text, st, err, _ = self.m.call("screen_compare", baseline=full, masks=[[0, 0, w, h // 10]], threshold="0")
+                # (a label's new text is a few thousand of the screen's millions of pixels)
+                changed = bool(st) and st.get("changed", 0) > 0
+                self.check("%s: the tap changed the pixels" % name, not err and changed, text[:200])
         if field:
             self.m.call("tap", target=field, after="none")
             time.sleep(1.5)
