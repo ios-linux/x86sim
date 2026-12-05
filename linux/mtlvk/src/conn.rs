@@ -19,7 +19,7 @@ use metal2vulkan_runtime::{
     ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -60,35 +60,49 @@ fn err<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
 
 /// The new runtime places every texture and sampler state at an index of set 1 that the consumer chooses from its
 /// grants (Set 1 and index grants in metal2vulkan-runtime's README); one device serves every connection, so the
-/// indices are the process's. A released index is handed out again only after REUSE_DELAY: the runtime leaves a
-/// placement at an index that work committed before its release still reads undefined, and nothing here tracks a
-/// release's command buffers, so the delay stands in for their retirement. Constexpr samplers keep the index their
-/// state words took first, for good (few distinct ones), as the conformance suite's consumer does.
+/// indices are the process's. The runtime leaves a placement at an index that work committed before its release still
+/// reads undefined (and on software Vulkan, command buffers routinely outlive a fixed wall-clock delay). Each
+/// command buffer registers a monotonic submission epoch in `in_flight` before encoding and retires it from its
+/// completed handler (or via RAII drop on error). A released index records `barrier = next_epoch - 1` and cannot be
+/// handed out again until `retired_horizon() > barrier` (every in-flight command buffer that started at or before
+/// release has retired). Constexpr samplers keep the index their state words took first, for good (few distinct ones),
+/// as the conformance suite's consumer does.
 struct IndexPool {
     /// next never-used index of the class's range
     fresh: u32,
     end: u32,
-    /// released indices with their release time, oldest first
-    released: VecDeque<(u32, std::time::Instant)>,
+    /// released indices with their retirement barrier epoch (monotonically non-decreasing)
+    released: VecDeque<(u32, u64)>,
 }
-
-const REUSE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl IndexPool {
     fn new(class: IndexClass) -> IndexPool {
         let r = class.range();
-        IndexPool { fresh: r.start, end: r.end, released: VecDeque::new() }
+        Self::from_range(r.start, r.end)
     }
-    fn take(&mut self) -> Option<u32> {
-        if self.released.front().is_some_and(|(_, t)| t.elapsed() >= REUSE_DELAY) {
+    fn from_range(start: u32, end: u32) -> IndexPool {
+        IndexPool {
+            fresh: start,
+            end,
+            released: VecDeque::new(),
+        }
+    }
+    fn take(&mut self, retired_horizon: u64) -> Option<u32> {
+        if self.released.front().is_some_and(|&(_, barrier)| barrier < retired_horizon) {
             return self.released.pop_front().map(|(i, _)| i);
         }
         if self.fresh < self.end {
             self.fresh += 1;
             return Some(self.fresh - 1);
         }
-        // every index is live or released moments ago: take the oldest release
-        self.released.pop_front().map(|(i, _)| i)
+        None
+    }
+    fn release(&mut self, index: u32, barrier: u64) {
+        self.released.push_back((index, barrier));
+    }
+    fn release_unused(&mut self, index: u32) {
+        // Never exposed to any command buffer: barrier 0 is always strictly below retired_horizon (>= 1).
+        self.released.push_front((index, 0));
     }
 }
 
@@ -96,10 +110,19 @@ struct Indices {
     texture: IndexPool,
     sampler: IndexPool,
     constexprs: HashMap<[u64; 2], u32>,
+    next_epoch: u64,
+    in_flight: BTreeSet<u64>,
 }
 
-static INDICES: std::sync::LazyLock<Mutex<Indices>> =
-    std::sync::LazyLock::new(|| Mutex::new(Indices { texture: IndexPool::new(IndexClass::Texture), sampler: IndexPool::new(IndexClass::Sampler), constexprs: HashMap::new() }));
+static INDICES: std::sync::LazyLock<Mutex<Indices>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Indices {
+        texture: IndexPool::new(IndexClass::Texture),
+        sampler: IndexPool::new(IndexClass::Sampler),
+        constexprs: HashMap::new(),
+        next_epoch: 1,
+        in_flight: BTreeSet::new(),
+    })
+});
 
 impl Indices {
     fn pool(&mut self, class: IndexClass) -> &mut IndexPool {
@@ -109,10 +132,52 @@ impl Indices {
             &mut self.sampler
         }
     }
+
+    fn retired_horizon(&self) -> u64 {
+        self.in_flight.first().copied().unwrap_or(self.next_epoch)
+    }
+
+    fn begin_flight(&mut self) -> u64 {
+        let epoch = self.next_epoch;
+        self.next_epoch += 1;
+        self.in_flight.insert(epoch);
+        epoch
+    }
+
+    fn end_flight(&mut self, epoch: u64) {
+        self.in_flight.remove(&epoch);
+    }
+
+    fn release_index(&mut self, class: IndexClass, index: u32) {
+        let barrier = self.next_epoch - 1;
+        self.pool(class).release(index, barrier);
+    }
+
+    fn release_unused_index(&mut self, class: IndexClass, index: u32) {
+        self.pool(class).release_unused(index);
+    }
+
+    fn take_ready(&mut self, class: IndexClass) -> Option<u32> {
+        let horizon = self.retired_horizon();
+        self.pool(class).take(horizon)
+    }
 }
 
 fn indices() -> std::sync::MutexGuard<'static, Indices> {
     INDICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// RAII guard for one active command buffer's submission epoch.
+struct FlightGuard(u64);
+
+fn begin_flight() -> FlightGuard {
+    FlightGuard(indices().begin_flight())
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        indices().end_flight(self.0);
+    }
 }
 
 /// Grants the device both classes' whole ranges, once, before any texture or sampler is made.
@@ -126,11 +191,17 @@ pub fn grant_indices(device: &Device) -> Res<()> {
 }
 
 fn take_index(class: IndexClass) -> Res<u32> {
-    indices().pool(class).take().ok_or_else(|| format!("no free {class:?} index"))
+    indices()
+        .take_ready(class)
+        .ok_or_else(|| format!("no free {class:?} index (all released slots awaiting command buffer retirement)"))
 }
 
 fn release_index(class: IndexClass, index: u32) {
-    indices().pool(class).released.push_back((index, std::time::Instant::now()));
+    indices().release_index(class, index);
+}
+
+fn release_unused_index(class: IndexClass, index: u32) {
+    indices().release_unused_index(class, index);
 }
 
 /// A pipeline's numbered samplers: a constexpr sampler takes the index its state words took first; a texture read's
@@ -144,8 +215,10 @@ fn sampler_ids(samplers: &[NumberedSampler]) -> Result<Vec<u32>, metal2vulkan_ru
                 Some(&x) => x,
                 None => {
                     // an exhausted pool answers 0: the runtime refuses the state rather than share an index
-                    let x = i.sampler.take().unwrap_or(0);
-                    i.constexprs.insert(*words, x);
+                    let x = i.take_ready(IndexClass::Sampler).unwrap_or(0);
+                    if x != 0 {
+                        i.constexprs.insert(*words, x);
+                    }
                     x
                 }
             },
@@ -1143,7 +1216,7 @@ impl State {
         let s = match self.device.new_sampler_state(&d, index) {
             Ok(s) => s,
             Err(e) => {
-                release_index(IndexClass::Sampler, index);
+                release_unused_index(IndexClass::Sampler, index);
                 return Err(format!("new_sampler_state: {e}"));
             }
         };
@@ -1175,7 +1248,7 @@ impl State {
             }
             Err(e) => {
                 if let Some(i) = index {
-                    release_index(IndexClass::Texture, i);
+                    release_unused_index(IndexClass::Texture, i);
                 }
                 Err(e)
             }
@@ -1481,6 +1554,7 @@ impl State {
 
     /// Runs one blit on the helper queue and waits (CPU-side texture access to non-shared storage).
     fn helper_blit(&self, f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>) -> Res<()> {
+        let _flight = begin_flight();
         let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
         let mut enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
         let r = f(&mut enc).map_err(err("blit"));
@@ -1551,6 +1625,7 @@ impl State {
             Some(Obj::Queue(q)) => q.clone(),
             _ => return Err(format!("no queue {queue:#x}")),
         };
+        let flight = begin_flight();
         let t_recv = std::time::Instant::now();
         let count = r.u32();
         r.u32();
@@ -1705,6 +1780,8 @@ impl State {
         let token = std::sync::Arc::new(std::sync::OnceLock::<u64>::new());
         let token2 = token.clone();
         cb.add_completed_handler(move |cb: &CommandBuffer| {
+            // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
+            drop(flight);
             if let Some(&t) = token2.get() {
                 crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
             }
@@ -2943,5 +3020,63 @@ mod tests {
         let mut w = Wr::default();
         w.u32(1).u32(0).u32(0).u32(0).u32(1).u32(0).u32(0).u32(999).u32(0).u32(0);
         assert!(stage_input_desc(&mut Rd::new(&w.0)).is_err());
+    }
+
+    fn test_indices(tex_end: u32, samp_end: u32) -> Indices {
+        Indices {
+            texture: IndexPool::from_range(1, tex_end),
+            sampler: IndexPool::from_range(1, samp_end),
+            constexprs: HashMap::new(),
+            next_epoch: 1,
+            in_flight: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn index_quarantined_until_all_prior_in_flight_cbs_retire() {
+        let mut idx = test_indices(4, 3);
+        let a = idx.take_ready(IndexClass::Texture).unwrap();
+        assert_eq!(a, 1);
+
+        // Two command buffers start before `a` is released.
+        let e1 = idx.begin_flight();
+        let e2 = idx.begin_flight();
+        idx.release_index(IndexClass::Texture, a);
+
+        // A third command buffer starts after `a` is released (cannot read `a`).
+        let e3 = idx.begin_flight();
+
+        // While e1 and e2 are in flight, `a` must not be reused; fresh slots are handed out instead.
+        assert_eq!(idx.take_ready(IndexClass::Texture), Some(2));
+        assert_eq!(idx.take_ready(IndexClass::Texture), Some(3));
+        // Exhausted: must return None rather than overwriting the unretired slot `a`.
+        assert_eq!(idx.take_ready(IndexClass::Texture), None);
+
+        // Out-of-order retirement: e2 finishes first, e1 still running -> `a` stays quarantined.
+        idx.end_flight(e2);
+        assert_eq!(idx.take_ready(IndexClass::Texture), None);
+
+        // Once e1 finishes too, horizon advances to e3 (> barrier e2), so `a` is immediately reusable
+        // even though the newer e3 is still running.
+        idx.end_flight(e1);
+        assert_eq!(idx.take_ready(IndexClass::Texture), Some(a));
+
+        idx.end_flight(e3);
+    }
+
+    #[test]
+    fn index_reused_immediately_when_idle_or_unused() {
+        let mut idx = test_indices(3, 3);
+        let a = idx.take_ready(IndexClass::Texture).unwrap();
+        // Idle device (no in-flight CBs): released index is immediately safe to reuse.
+        idx.release_index(IndexClass::Texture, a);
+        assert_eq!(idx.take_ready(IndexClass::Texture), Some(a));
+
+        // Even with a CB in flight, an unused index from a failed creation is immediately reusable.
+        let e1 = idx.begin_flight();
+        let b = idx.take_ready(IndexClass::Texture).unwrap();
+        idx.release_unused_index(IndexClass::Texture, b);
+        assert_eq!(idx.take_ready(IndexClass::Texture), Some(b));
+        idx.end_flight(e1);
     }
 }
