@@ -21,7 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SPRINGBOARD: &str = "com.apple.springboard";
 /// The system shells that are not apps, per platform: SpringBoard (iOS / iPadOS), PineBoard (tvOS's SpringBoard:
@@ -542,7 +545,9 @@ pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<
 /// phone's first snapshot take 6 s. SpringBoard's answer lists those processes (`suspended`): once it has come, the
 /// ones in that list are not waited for. Their markers go (simax makes them again when they come back on screen) and
 /// they are left out of the answers. Their requests finish on their own in the background.
-fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Vec<(PathBuf, Result<Value>)> {
+fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Vec<(PathBuf, u64, Result<Value>)> {
+    let t_start = Instant::now();
+    let deadline = t_start + timeout + Duration::from_millis(250);
     let eps: Vec<Endpoint> = endpoints(inst).into_iter().filter(|e| e.fg).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut pending: HashSet<PathBuf> = HashSet::new();
@@ -551,13 +556,29 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
         let t = if stuck.contains(&pid_of_sock(&ep.sock)) { Duration::from_millis(80) } else { timeout };
         pending.insert(ep.sock.clone());
         std::thread::spawn(move || {
+            let t0 = Instant::now();
             let r = ask(&ep.sock, &req, t);
-            let _ = tx.send((ep.sock, r));
+            let _ = tx.send((ep.sock, t0.elapsed().as_millis() as u64, r));
         });
     }
     drop(tx);
     let mut out = Vec::new();
     let mut suspended: Option<HashSet<u32>> = None;
+    let mut handle = |p: PathBuf, ms: u64, r: Result<Option<Value>>, pending: &mut HashSet<PathBuf>, suspended: &mut Option<HashSet<u32>>, out: &mut Vec<(PathBuf, u64, Result<Value>)>| {
+        pending.remove(&p);
+        match r {
+            Ok(None) => {}
+            Ok(Some(v)) => {
+                if v["bundle"] == SPRINGBOARD {
+                    if let Some(a) = v["suspended"].as_array() {
+                        *suspended = Some(a.iter().filter_map(Value::as_u64).map(|p| p as u32).collect());
+                    }
+                }
+                out.push((p, ms, Ok(v)));
+            }
+            Err(e) => out.push((p, ms, Err(e))),
+        }
+    };
     while !pending.is_empty() {
         if let Some(sus) = &suspended {
             if pending.iter().all(|p| sus.contains(&pid_of_sock(p))) {
@@ -567,19 +588,29 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
                 break;
             }
         }
-        let Ok((p, r)) = rx.recv() else { break };
-        pending.remove(&p);
-        match r {
-            Ok(None) => {}
-            Ok(Some(v)) => {
-                if v["bundle"] == SPRINGBOARD {
-                    if let Some(a) = v["suspended"].as_array() {
-                        suspended = Some(a.iter().filter_map(Value::as_u64).map(|p| p as u32).collect());
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let got = if rem.is_zero() {
+            rx.try_recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(rem)
+        };
+        match got {
+            Ok((p, ms, r)) => handle(p, ms, r, &mut pending, &mut suspended, &mut out),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                while let Ok((p, ms, r)) = rx.try_recv() {
+                    handle(p, ms, r, &mut pending, &mut suspended, &mut out);
+                }
+                let elapsed_ms = t_start.elapsed().as_millis() as u64;
+                for p in pending.drain() {
+                    if suspended.as_ref().is_some_and(|sus| sus.contains(&pid_of_sock(&p))) {
+                        let _ = std::fs::remove_file(p.with_extension("fg"));
+                    } else {
+                        out.push((p, elapsed_ms, Err(anyhow!("overall ask_fg deadline exceeded"))));
                     }
                 }
-                out.push((p, Ok(v)));
+                break;
             }
-            Err(e) => out.push((p, Err(e))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     out
@@ -644,10 +675,18 @@ fn load_refs(inst: &Instance) -> RefState {
 }
 
 fn save_refs(inst: &Instance, st: &RefState) {
+    let Ok(bytes) = serde_json::to_vec(st) else {
+        return;
+    };
     let _ = std::fs::create_dir_all(&inst.state_dir);
-    let tmp = refs_path(inst).with_extension("tmp");
-    if std::fs::write(&tmp, serde_json::to_vec(st).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(tmp, refs_path(inst));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = inst.state_dir.join(format!("ax-refs.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, refs_path(inst)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -739,6 +778,8 @@ pub struct SnapOpts {
     /// also read the text of the whole screen from its pixels (OCR) and add what no element says; without it only
     /// large views with no elements inside (Metal, OpenGL, games, a web page's canvas) are read
     pub ocr: bool,
+    /// disable OCR completely for this snapshot (even for large views with no accessibility elements)
+    pub no_ocr: bool,
 }
 
 fn layer_of(bundle: &str, window: &str, class: &str, id: &str) -> &'static str {
@@ -964,7 +1005,11 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let req = json!({"op": "tree", "fg": true, "all": opt.all, "full": opt.full});
     let timeout = Duration::from_millis(if opt.timeout_ms > 0 { opt.timeout_ms } else { 6000 });
     let mut st = load_refs(inst);
+    let t_ask0 = Instant::now();
     let answers = ask_fg(inst, &req, timeout, &st.stuck);
+    let ask_ms = t_ask0.elapsed().as_millis() as u64;
+    let timing_on = std::env::var_os("X86SIM_AX_TIMING").is_some() || std::env::var_os("X86SIM_AX_DEBUG").is_some();
+    let mut ep_timings: Vec<String> = Vec::new();
     let was_stuck = std::mem::take(&mut st.stuck);
     let mut snap = Snapshot { phone: inst.name.clone(), platform: inst.platform.clone(), ..Default::default() };
     let mut fronts: Vec<(u32, String, bool)> = Vec::new();
@@ -979,14 +1024,24 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let mut pixels: Vec<crate::ocr::Region> = Vec::new();
     let n_answers = answers.len();
     // SpringBoard's word on the device: locked, and the processes FrontBoard suspended
-    let sb = answers.iter().filter_map(|a| a.1.as_ref().ok()).find(|v| v["bundle"] == SPRINGBOARD);
+    let sb = answers.iter().filter_map(|a| a.2.as_ref().ok()).find(|v| v["bundle"] == SPRINGBOARD);
     snap.locked = sb.and_then(|v| v["locked"].as_bool()).unwrap_or(false);
     let suspended: HashSet<u32> = sb.and_then(|v| v["suspended"].as_array()).into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as u32).collect();
-    for (sock, r) in answers {
+    for (sock, ep_ms, r) in answers {
         let v = match r {
-            Ok(v) => v,
+            Ok(v) => {
+                if timing_on {
+                    let b = v["bundle"].as_str().unwrap_or("?");
+                    let p = v["pid"].as_u64().unwrap_or(pid_of_sock(&sock) as u64);
+                    ep_timings.push(format!("{b}({p})={ep_ms}ms"));
+                }
+                v
+            }
             Err(e) => {
                 let pid = pid_of_sock(&sock);
+                if timing_on {
+                    ep_timings.push(format!("{}({pid})=ERR({ep_ms}ms)", fg_bundle(&sock)));
+                }
                 if suspended.contains(&pid) {
                     // suspended (a view service such as SafariViewService after its app closed it keeps a foreground
                     // scene): not on screen. Its marker goes; simax makes it again when the process comes back.
@@ -1190,7 +1245,10 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         snap.elements[i] = e;
     }
     // text in pixels (views with no elements, the whole screen with ocr)
-    crate::ocr::augment(inst, &mut snap, pixels, opt.ocr);
+    let t_ocr0 = Instant::now();
+    crate::ocr::augment(inst, &mut snap, pixels, opt.ocr, opt.no_ocr);
+    let ocr_ms = t_ocr0.elapsed().as_millis() as u64;
+    let t_refs0 = Instant::now();
     let mut next = st.next.max(1);
     let last_els = std::mem::take(&mut st.last.elements);
     let mut have: HashSet<String> = last_els.iter().map(|e| e.r.clone()).collect();
@@ -1215,6 +1273,21 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     // the full picture is remembered (an --all snapshot's off-screen elements keep their refs too)
     st.last = snap.clone();
     save_refs(inst, &st);
+    let refs_ms = t_refs0.elapsed().as_millis() as u64;
+    let total_ms = t0.elapsed().as_millis() as u64;
+    if timing_on {
+        eprintln!(
+            "[ax-timing] total={}ms snap_ms={}ms ask_fg={}ms ocr={}ms refs={}ms els={} busy={} endpoints=[{}]",
+            total_ms,
+            snap.ms,
+            ask_ms,
+            ocr_ms,
+            refs_ms,
+            snap.elements.len(),
+            snap.busy.len(),
+            ep_timings.join(", ")
+        );
+    }
     Ok(snap)
 }
 
@@ -1264,6 +1337,7 @@ pub const TARGET_ROLES: &[&str] = &[
     "slider",
     "textfield",
     "searchfield",
+    "securefield",
     "field",
     "key",
     "tabbar",
@@ -1508,7 +1582,7 @@ pub fn front_space(inst: &Instance) -> Space {
     let geo = Geometry::of(inst);
     let front = last(inst).map(|s| s.front).unwrap_or_default();
     let mut best: Option<((u8, usize), Space)> = None;
-    for (_, r) in answers {
+    for (_, _, r) in answers {
         let Ok(v) = r else { continue };
         let st = v["state"].as_str().unwrap_or("");
         if !matches!(st, "active" | "inactive") || v["error"].is_string() {

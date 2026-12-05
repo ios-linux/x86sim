@@ -484,7 +484,7 @@ fn said_near(p: &Phrase, els: &[crate::ax::El]) -> bool {
 /// pixels and has no elements inside, and, with `whole`, the text of the whole screen that no element says already.
 /// A web page's canvas elements (simax role `canvas`) become such views (one with an accessible name stays, as an
 /// image). Errors (no models, offline) are reported in `snap.ocr`, never fail the snapshot.
-pub fn augment(inst: &crate::instance::Instance, snap: &mut crate::ax::Snapshot, mut regions: Vec<Region>, whole: bool) {
+pub fn augment(inst: &crate::instance::Instance, snap: &mut crate::ax::Snapshot, mut regions: Vec<Region>, whole: bool, no_ocr: bool) {
     // canvases: views to read, not elements
     snap.elements.retain_mut(|e| {
         if e.role != "canvas" {
@@ -498,7 +498,7 @@ pub fn augment(inst: &crate::instance::Instance, snap: &mut crate::ax::Snapshot,
         regions.push(Region { frame: e.frame, layer: take(&mut e.layer), kind: "canvas".into(), class: "canvas".into(), app: take(&mut e.app), pid: e.pid, window: take(&mut e.window), rot: e.rot });
         false
     });
-    if !enabled(inst) || snap.screen.0 <= 0.0 {
+    if no_ocr || !enabled(inst) || snap.screen.0 <= 0.0 {
         return;
     }
     let scr = [0.0, 0.0, snap.screen.0, snap.screen.1];
