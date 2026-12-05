@@ -3,6 +3,7 @@
 //   cc -std=c11 -O1 -Wall -Wextra -Werror -I host/metalhostd -o "$TMPDIR/vkmtl_cmd_test" host/metalhostd/tests/vkmtl_cmd_test.c
 //   "$TMPDIR/vkmtl_cmd_test"
 #include "vkmtl_cmd.h"
+#include <stddef.h>
 #include <stdio.h>
 
 static int failures;
@@ -10,6 +11,8 @@ static int failures;
 
 // mtlvk's pass() reads MAX_COLOR + 2 attachment records of 80 bytes and 4 u64 (conn.rs summarize: rec = 80)
 _Static_assert(sizeof(vkmtl_attachment) == 80 && sizeof(vkmtl_pass) == 832, "vkmtl_pass wire size");
+_Static_assert(offsetof(vkmtl_attachment, resolveTexture) == 64, "resolveTexture wire offset");
+_Static_assert(VKMTL_BUF_ADDR_EXPOSED == 24, "VKMTL_BUF_ADDR_EXPOSED wire opcode");
 
 static vkmtl_pass pass_with(uint32_t store) {
 	vkmtl_pass p;
@@ -244,6 +247,184 @@ static void test_pool_cap_limit_and_bound(void) {
 	CHECK(none.p == NULL && none.n == 0 && none.cap == 0);
 }
 
+// Untouched buffers get flags == 0; strictly read-only usages (index/indirect/blit-src/read-only useResource/
+// sampled-only TexOverBuf) get VK_SYNC_READ only (never VK_SYNC_WRITE).
+static void test_sync_scan_untouched_and_readonly(void) {
+	wbuf b = { NULL, 0, 0 };
+	uint32_t count = 0;
+
+	// C_COPY_BB: src=0x101 (read), dst=0x999 (untracked)
+	uint64_t bb[5] = { 0x101, 0, 0x999, 0, 64 };
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_BB, bb, sizeof(bb), NULL, 0) == 0); count++;
+
+	// C_COPY_BT: src=0x102 (read), dst tex=0x990 (not backed)
+	struct { uint64_t src, so, bpr, bpi, w, h, d, dst; uint32_t slice, level; uint64_t x, y, z, opt; } bt;
+	memset(&bt, 0, sizeof(bt));
+	bt.src = 0x102; bt.dst = 0x990;
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_BT, &bt, sizeof(bt), NULL, 0) == 0); count++;
+
+	// C_COPY_TB: src tex=0x801 (backed by 0x10b), dst=0x999 (untracked)
+	struct { uint64_t src; uint32_t slice, level; uint64_t x, y, z, w, h, d, dst, dof, bpr, bpi, opt; } tb;
+	memset(&tb, 0, sizeof(tb));
+	tb.src = 0x801; tb.dst = 0x999;
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_TB, &tb, sizeof(tb), NULL, 0) == 0); count++;
+
+	// C_COPY_TT: src tex=0x802 (backed by 0x10c), dst tex=0x990 (untracked)
+	struct { uint64_t src; uint32_t ss, sl; uint64_t sx, sy, sz, w, h, d, dst; uint32_t ds, dl; uint64_t dx, dy, dz; } tt;
+	memset(&tt, 0, sizeof(tt));
+	tt.src = 0x802; tt.dst = 0x990;
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_TT, &tt, sizeof(tt), NULL, 0) == 0); count++;
+
+	// C_RE_DRAW_INDEXED: indexBuffer=0x103
+	struct { uint32_t t, n, it, i; uint64_t ib, io; int32_t bv; uint32_t bi; } di = { 3, 6, 0, 1, 0x103, 0, 0, 0 };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_DRAW_INDEXED, &di, sizeof(di), NULL, 0) == 0); count++;
+
+	// C_RE_DRAW_INDIRECT: indirectBuffer=0x104
+	struct { uint32_t t, pad; uint64_t ib, io; } drind = { 3, 0, 0x104, 0 };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_DRAW_INDIRECT, &drind, sizeof(drind), NULL, 0) == 0); count++;
+
+	// C_RE_DRAW_INDEXED_INDIRECT: indexBuffer=0x105, indirectBuffer=0x106
+	struct { uint32_t t, it; uint64_t xb, xo, ib, io; } dxind = { 3, 0, 0x105, 0, 0x106, 0 };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_DRAW_INDEXED_INDIRECT, &dxind, sizeof(dxind), NULL, 0) == 0); count++;
+
+	// C_CS_DISPATCH_INDIRECT: indirectBuffer=0x107
+	struct { uint64_t ib, io, g[3]; } csind = { 0x107, 0, { 1, 1, 1 } };
+	CHECK(wb_cmd(&b, VKMTL_C_CS_DISPATCH_INDIRECT, &csind, sizeof(csind), NULL, 0) == 0); count++;
+
+	// C_RE_USE read-only buffer (usage=1) and C_CS_USE sample-only buffer (usage=4)
+	struct { uint64_t id; uint32_t usage, is_tex; } use1 = { 0x108, 1u, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_USE, &use1, sizeof(use1), NULL, 0) == 0); count++;
+	struct { uint64_t id; uint32_t usage, is_tex; } use2 = { 0x109, 4u, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_CS_USE, &use2, sizeof(use2), NULL, 0) == 0); count++;
+
+	// Sampled-only TexOverBuf (shader_writable=0) in C_RE_TEXTURE (0x803 -> 0x10a) and C_CS_TEXTURE (0x804 -> 0x10d)
+	struct { uint64_t t; uint32_t st, idx; } rtex = { 0x803, 1u, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_TEXTURE, &rtex, sizeof(rtex), NULL, 0) == 0); count++;
+	uint64_t ctex[2] = { 0x804, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_CS_TEXTURE, ctex, sizeof(ctex), NULL, 0) == 0); count++;
+
+	vk_tex_backing texs[4] = {
+		{ 0x801, 0x10b, 0u },
+		{ 0x802, 0x10c, 0u },
+		{ 0x803, 0x10a, 0u },
+		{ 0x804, 0x10d, 0u },
+	};
+	vk_sync_entry entries[14] = {
+		{ 0x100, 0u }, // untouched!
+		{ 0x101, 0u }, { 0x102, 0u }, { 0x103, 0u }, { 0x104, 0u },
+		{ 0x105, 0u }, { 0x106, 0u }, { 0x107, 0u }, { 0x108, 0u },
+		{ 0x109, 0u }, { 0x10a, 0u }, { 0x10b, 0u }, { 0x10c, 0u },
+		{ 0x10d, 0u },
+	};
+	vk_scan_cb_sync(b.p, b.n, count, entries, 14, texs, 4);
+	CHECK(entries[0].flags == 0u);
+	for (size_t i = 1; i < 14; i++) {
+		CHECK(entries[i].flags == VK_SYNC_READ);
+	}
+	free(b.p);
+}
+
+// Potentially GPU-written buffers and buffer-backed textures (including render pass attachments/resolve,
+// blit dst, fill, mipmaps, compute/render buffers, write useResource, writable storage textures) get VK_SYNC_WRITE.
+static void test_sync_scan_writes_and_tex_backing(void) {
+	wbuf b = { NULL, 0, 0 };
+	uint32_t count = 0;
+
+	uint64_t bb[5] = { 0x999, 0, 0x201, 0, 32 };
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_BB, bb, sizeof(bb), NULL, 0) == 0); count++;
+
+	struct { uint64_t src; uint32_t slice, level; uint64_t x, y, z, w, h, d, dst, dof, bpr, bpi, opt; } tb;
+	memset(&tb, 0, sizeof(tb));
+	tb.src = 0x990; tb.dst = 0x202;
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_TB, &tb, sizeof(tb), NULL, 0) == 0); count++;
+
+	uint64_t fill[4] = { 0x203, 0, 128, 0xff };
+	CHECK(wb_cmd(&b, VKMTL_C_FILL, fill, sizeof(fill), NULL, 0) == 0); count++;
+
+	uint64_t csb[3] = { 0x204, 0, 0 };
+	CHECK(wb_cmd(&b, VKMTL_C_CS_BUFFER, csb, sizeof(csb), NULL, 0) == 0); count++;
+
+	struct { uint64_t b, o; uint32_t st, idx; } reb = { 0x205, 0, 0, 0 };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_BUFFER, &reb, sizeof(reb), NULL, 0) == 0); count++;
+
+	struct { uint64_t id; uint32_t usage, is_tex; } use_w = { 0x206, 2u, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_RE_USE, &use_w, sizeof(use_w), NULL, 0) == 0); count++;
+
+	struct { uint64_t id; uint32_t usage, is_tex; } use_rw = { 0x207, 3u, 0u };
+	CHECK(wb_cmd(&b, VKMTL_C_CS_USE, &use_rw, sizeof(use_rw), NULL, 0) == 0); count++;
+
+	vkmtl_pass p;
+	memset(&p, 0, sizeof(p));
+	p.color[0].texture = 0x901;        // -> 0x208
+	p.color[0].resolveTexture = 0x902; // -> 0x209
+	p.depth.texture = 0x903;           // -> 0x20a
+	p.stencil.texture = 0x904;         // -> 0x20b
+	CHECK(wb_cmd(&b, VKMTL_C_RENDER_PASS, &p, sizeof(p), NULL, 0) == 0); count++;
+
+	struct { uint64_t src, so, bpr, bpi, w, h, d, dst; uint32_t slice, level; uint64_t x, y, z, opt; } bt;
+	memset(&bt, 0, sizeof(bt));
+	bt.src = 0x999; bt.dst = 0x905; // -> 0x20c
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_BT, &bt, sizeof(bt), NULL, 0) == 0); count++;
+
+	struct { uint64_t src; uint32_t ss, sl; uint64_t sx, sy, sz, w, h, d, dst; uint32_t ds, dl; uint64_t dx, dy, dz; } tt;
+	memset(&tt, 0, sizeof(tt));
+	tt.src = 0x990; tt.dst = 0x906; // -> 0x20d
+	CHECK(wb_cmd(&b, VKMTL_C_COPY_TT, &tt, sizeof(tt), NULL, 0) == 0); count++;
+
+	uint64_t mip = 0x907; // -> 0x20e
+	CHECK(wb_cmd(&b, VKMTL_C_MIPMAPS, &mip, sizeof(mip), NULL, 0) == 0); count++;
+
+	uint64_t ctex[2] = { 0x908, 0 }; // shader_writable=1 -> 0x20f
+	CHECK(wb_cmd(&b, VKMTL_C_CS_TEXTURE, ctex, sizeof(ctex), NULL, 0) == 0); count++;
+
+	struct { uint64_t t; uint32_t st, idx; } rtex = { 0x909, 1, 0 }; // shader_writable=1 -> 0x210
+	CHECK(wb_cmd(&b, VKMTL_C_RE_TEXTURE, &rtex, sizeof(rtex), NULL, 0) == 0); count++;
+
+	vk_tex_backing texs[9] = {
+		{ 0x901, 0x208, 0u }, { 0x902, 0x209, 0u }, { 0x903, 0x20a, 0u },
+		{ 0x904, 0x20b, 0u }, { 0x905, 0x20c, 0u }, { 0x906, 0x20d, 0u },
+		{ 0x907, 0x20e, 0u }, { 0x908, 0x20f, 1u }, { 0x909, 0x210, 1u },
+	};
+	vk_sync_entry entries[16];
+	for (size_t i = 0; i < 16; i++) {
+		entries[i].id = 0x201u + (uint64_t)i;
+		entries[i].flags = 0u;
+	}
+	vk_scan_cb_sync(b.p, b.n, count, entries, 16, texs, 9);
+	for (size_t i = 0; i < 16; i++) {
+		CHECK((entries[i].flags & VK_SYNC_WRITE) != 0u);
+	}
+	// Pure-write useResource (usage=2) sets WRITE only; Read|Write (usage=3) sets both READ and WRITE.
+	CHECK(entries[5].flags == VK_SYNC_WRITE);
+	CHECK(entries[6].flags == (VK_SYNC_READ | VK_SYNC_WRITE));
+	free(b.p);
+}
+
+// Pre-marked addr_exposed entries stay READ|WRITE even on an empty or unrelated command stream;
+// truncated command headers/bodies stop cleanly without out-of-bounds reads (ASan + UBSan checked).
+static void test_sync_scan_exposed_and_truncated_stream(void) {
+	vk_sync_entry entries[2] = {
+		{ 0x301, (uint8_t)(VK_SYNC_READ | VK_SYNC_WRITE) },
+		{ 0x302, 0u },
+	};
+	vk_scan_cb_sync(NULL, 0, 0, entries, 2, NULL, 0);
+	CHECK(entries[0].flags == (VK_SYNC_READ | VK_SYNC_WRITE));
+	CHECK(entries[1].flags == 0u);
+
+	// Truncated header (4 bytes) and truncated payload (declared size 40, only 4 bytes present).
+	char short_hdr[4] = { 1, 0, 0, 0 };
+	vk_scan_cb_sync(short_hdr, sizeof(short_hdr), 1, entries, 2, NULL, 0);
+	CHECK(entries[0].flags == (VK_SYNC_READ | VK_SYNC_WRITE) && entries[1].flags == 0u);
+
+	char short_body[12];
+	uint32_t kind = VKMTL_C_COPY_BB, size = 40u;
+	memcpy(short_body, &kind, 4);
+	memcpy(short_body + 4, &size, 4);
+	memset(short_body + 8, 0, 4);
+	vk_scan_cb_sync(short_body, sizeof(short_body), 1, entries, 2, NULL, 0);
+	CHECK(entries[0].flags == (VK_SYNC_READ | VK_SYNC_WRITE) && entries[1].flags == 0u);
+}
+
 int main(void) {
 	test_in_place_matches_own_list();
 	test_detach_restores_own_list();
@@ -251,6 +432,9 @@ int main(void) {
 	test_recent_keeps_each_object_once();
 	test_pool_reuse_and_reset();
 	test_pool_cap_limit_and_bound();
+	test_sync_scan_untouched_and_readonly();
+	test_sync_scan_writes_and_tex_backing();
+	test_sync_scan_exposed_and_truncated_stream();
 	if (failures) {
 		fprintf(stderr, "vkmtl_cmd_test: %d failure(s)\n", failures);
 		return 1;

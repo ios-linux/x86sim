@@ -20,7 +20,7 @@ use metal2vulkan_runtime::{
     ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -79,6 +79,7 @@ impl std::hash::Hasher for IdHasher {
 }
 
 type IdMap<V> = HashMap<u64, V, BuildIdHasher>;
+type IdSet = HashSet<u64, BuildIdHasher>;
 
 /// x86Sim: VKMTL_CPS_NEW's trailing stage input descriptor (MTLComputePipelineDescriptor.stageInputDescriptor):
 /// {u32 has, u32 indexType, u32 indexBufferIndex, u32 nlayouts, u32 nattrs, u32 pad, nlayouts x vkmtl_vlayout,
@@ -518,6 +519,267 @@ impl Mirror {
     }
 }
 
+/// Returns whether `MTLResourceOptions` specifies `MTLStorageModePrivate` (bits 4..8 == 2).
+#[inline]
+fn is_storage_mode_private(options: u64) -> bool {
+    ((options >> 4) & 0xf) == 2
+}
+
+/// Returns whether a texture with `usage` can be written by a shader (compute/render `setTexture`).
+/// In Metal, empty usage (`MTLTextureUsageUnknown == 0`) permits all usages.
+#[inline]
+fn texture_shader_writable(usage: TextureUsage) -> bool {
+    usage.is_empty() || usage.contains(TextureUsage::SHADER_WRITE)
+}
+
+/// Per-command-buffer closed reachability sets for selective mirrored-buffer synchronization.
+#[derive(Default, Debug)]
+struct CbBufferAccess {
+    reads: IdSet,
+    writes: IdSet,
+}
+
+impl CbBufferAccess {
+    fn clear(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+    }
+}
+
+/// Per-connection metadata for sound, selective synchronization of host-mirrored buffers (`State::mirrors`).
+///
+/// Soundness invariant:
+/// - A buffer `B` not in `exposed` has never had its `gpuAddress` (or a backing texture's `gpuResourceID`)
+///   observed by guest CPU/shader code; a command buffer `CB` can reach `B` iff `B` or a `TexOverBuf` (or
+///   view thereof) backed by `B` appears in `CB`'s command stream.
+/// - Any buffer `B` in `exposed` is conservatively synced in both `to_gpu` and `to_host` of every CB.
+/// - Any buffer `B` in `WriteSet(CB)` runs `to_host` on CB completion AND `to_gpu` before CB commit (so
+///   full-buffer `Mirror::to_host()` cannot clobber host bytes outside a partial GPU write or row padding).
+/// - Strictly read-only usages (`ReadSet(CB) \ WriteSet(CB)`) run `to_gpu` before commit and skip `to_host`.
+/// - Untouched mirrors (`!(ReadSet ∪ WriteSet ∪ exposed)`) skip both `to_gpu` and `to_host`.
+#[derive(Default)]
+struct BufferSyncTracker {
+    /// Buffer-backed texture (and any view of it) id -> (backing buffer id, shader_writable).
+    tex_backing: IdMap<(u64, bool)>,
+    /// Buffers whose `gpuAddress` (or a backing texture's `gpuResourceID`) was observed by the guest.
+    exposed: IdSet,
+}
+
+impl BufferSyncTracker {
+    fn on_buf_new(&mut self, id: u64) {
+        self.exposed.remove(&id);
+    }
+
+    fn on_tex_new(&mut self, id: u64) {
+        self.tex_backing.remove(&id);
+    }
+
+    fn on_tex_new_buf(&mut self, tex_id: u64, buf_id: u64, shader_writable: bool) {
+        self.tex_backing.insert(tex_id, (buf_id, shader_writable));
+    }
+
+    fn on_tex_view(&mut self, view_id: u64, parent_id: u64) {
+        if let Some(&info) = self.tex_backing.get(&parent_id) {
+            self.tex_backing.insert(view_id, info);
+        } else {
+            self.tex_backing.remove(&view_id);
+        }
+    }
+
+    fn mark_addr_exposed(&mut self, buf_id: u64) {
+        if buf_id != 0 {
+            self.exposed.insert(buf_id);
+        }
+    }
+
+    fn on_obj_del(&mut self, id: u64) {
+        self.tex_backing.remove(&id);
+        self.exposed.remove(&id);
+    }
+
+    fn backing_buf(&self, tex_id: u64) -> Option<u64> {
+        self.tex_backing.get(&tex_id).map(|&(b, _)| b)
+    }
+
+    #[inline]
+    fn note_buf_read(access: &mut CbBufferAccess, id: u64) {
+        if id != 0 {
+            access.reads.insert(id);
+        }
+    }
+
+    #[inline]
+    fn note_buf_write(access: &mut CbBufferAccess, id: u64) {
+        if id != 0 {
+            access.writes.insert(id);
+        }
+    }
+
+    #[inline]
+    fn note_tex_read(&self, access: &mut CbBufferAccess, tex_id: u64) {
+        if tex_id != 0 {
+            if let Some(&(buf, _)) = self.tex_backing.get(&tex_id) {
+                access.reads.insert(buf);
+            }
+        }
+    }
+
+    #[inline]
+    fn note_tex_write(&self, access: &mut CbBufferAccess, tex_id: u64) {
+        if tex_id != 0 {
+            if let Some(&(buf, _)) = self.tex_backing.get(&tex_id) {
+                access.writes.insert(buf);
+            }
+        }
+    }
+
+    #[inline]
+    fn note_tex_shader(&self, access: &mut CbBufferAccess, tex_id: u64) {
+        if tex_id != 0 {
+            if let Some(&(buf, writable)) = self.tex_backing.get(&tex_id) {
+                access.reads.insert(buf);
+                if writable {
+                    access.writes.insert(buf);
+                }
+            }
+        }
+    }
+
+    fn note_use(&self, access: &mut CbBufferAccess, res: u64, usage: u32, is_tex: u32) {
+        if res == 0 {
+            return;
+        }
+        let buf = if is_tex != 0 {
+            let Some(&(b, _)) = self.tex_backing.get(&res) else { return };
+            b
+        } else {
+            res
+        };
+        // MTLResourceUsage: Read = 1, Write = 2, Sample = 4.
+        if usage & 2 != 0 {
+            access.writes.insert(buf);
+            if usage & (1 | 4) != 0 {
+                access.reads.insert(buf);
+            }
+        } else {
+            access.reads.insert(buf);
+        }
+    }
+
+    /// Classifies one `VKMTL_CB_COMMIT` command's buffer/texture references into `access.reads` and `access.writes`.
+    fn record_command(&self, access: &mut CbBufferAccess, kind: u32, body: &[u8]) {
+        let mut c = Rd::new(body);
+        match kind {
+            C_COPY_BB => {
+                let (src, _so, dst) = (c.u64(), c.u64(), c.u64());
+                Self::note_buf_read(access, src);
+                Self::note_buf_write(access, dst);
+            }
+            C_COPY_BT => {
+                let src = c.u64();
+                let _ = c.bytes(6 * 8); // so, bpr, bpi, w, h, d
+                let dst = c.u64();
+                Self::note_buf_read(access, src);
+                self.note_tex_write(access, dst);
+            }
+            C_COPY_TB => {
+                let src = c.u64();
+                let _ = c.bytes(8 + 6 * 8); // slice, level, x, y, z, w, h, d
+                let dst = c.u64();
+                self.note_tex_read(access, src);
+                Self::note_buf_write(access, dst);
+            }
+            C_COPY_TT => {
+                let src = c.u64();
+                let _ = c.bytes(8 + 6 * 8); // ss, sl, sx, sy, sz, w, h, d
+                let dst = c.u64();
+                self.note_tex_read(access, src);
+                self.note_tex_write(access, dst);
+            }
+            C_FILL => {
+                Self::note_buf_write(access, c.u64());
+            }
+            C_MIPMAPS => {
+                let tex = c.u64();
+                self.note_tex_read(access, tex);
+                self.note_tex_write(access, tex);
+            }
+            C_RENDER_PASS => {
+                for _ in 0..(MAX_COLOR + 2) {
+                    let raw = read_att(&mut c);
+                    if raw.tex != 0 {
+                        self.note_tex_read(access, raw.tex);
+                        self.note_tex_write(access, raw.tex);
+                    }
+                    if raw.resolve_tex != 0 {
+                        self.note_tex_write(access, raw.resolve_tex);
+                    }
+                }
+            }
+            C_CS_BUFFER | C_RE_BUFFER => {
+                let b = c.u64();
+                Self::note_buf_read(access, b);
+                Self::note_buf_write(access, b);
+            }
+            C_CS_TEXTURE | C_RE_TEXTURE => {
+                self.note_tex_shader(access, c.u64());
+            }
+            C_CS_USE | C_RE_USE => {
+                let (res, usage, is_tex) = (c.u64(), c.u32(), c.u32());
+                self.note_use(access, res, usage, is_tex);
+            }
+            C_CS_DISPATCH_INDIRECT => {
+                Self::note_buf_read(access, c.u64());
+            }
+            C_RE_DRAW_INDEXED => {
+                let _ = c.bytes(4 * 4); // primitive, indexCount, indexType, instanceCount
+                Self::note_buf_read(access, c.u64());
+            }
+            C_RE_DRAW_INDIRECT => {
+                let _ = c.bytes(2 * 4); // primitive, pad
+                Self::note_buf_read(access, c.u64());
+            }
+            C_RE_DRAW_INDEXED_INDIRECT => {
+                let _ = c.bytes(2 * 4); // primitive, indexType
+                let index_buf = c.u64();
+                let _index_off = c.u64();
+                let indirect_buf = c.u64();
+                Self::note_buf_read(access, index_buf);
+                Self::note_buf_read(access, indirect_buf);
+            }
+            _ => {}
+        }
+    }
+
+    /// Selects the live mirror IDs requiring `to_gpu` before commit (`ReadSet ∪ WriteSet ∪ exposed`) and
+    /// `to_host` after completion (`WriteSet ∪ exposed`), without duplicates.
+    fn select_sync_ids<V>(&self, access: &CbBufferAccess, mirrors: &IdMap<V>) -> (Vec<u64>, Vec<u64>) {
+        if mirrors.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut to_gpu = Vec::new();
+        let mut to_host = Vec::new();
+        for &id in &self.exposed {
+            if mirrors.contains_key(&id) {
+                to_gpu.push(id);
+                to_host.push(id);
+            }
+        }
+        for &id in &access.writes {
+            if !self.exposed.contains(&id) && mirrors.contains_key(&id) {
+                to_gpu.push(id);
+                to_host.push(id);
+            }
+        }
+        for &id in &access.reads {
+            if !access.writes.contains(&id) && !self.exposed.contains(&id) && mirrors.contains_key(&id) {
+                to_gpu.push(id);
+            }
+        }
+        (to_gpu, to_host)
+    }
+}
+
 enum Obj {
     Buf(Buffer),
     Tex(Texture),
@@ -643,6 +905,9 @@ pub struct State {
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
     skip_draws: Cell<bool>,
     mirrors: IdMap<Mirror>,
+    /// x86Sim: selective mirror synchronization metadata (tex_backing + addr_exposed) and reusable per-CB sets.
+    sync: BufferSyncTracker,
+    cb_access: CbBufferAccess,
     helper: CommandQueue,
     out: Sink,
     pub log: bool,
@@ -852,6 +1117,8 @@ impl State {
             objs: IdMap::default(),
             skip_draws: Cell::new(false),
             mirrors: IdMap::default(),
+            sync: BufferSyncTracker::default(),
+            cb_access: CbBufferAccess::default(),
             helper,
             out,
             log: std::env::var_os("MTLVK_LOG").is_some(),
@@ -981,6 +1248,7 @@ impl State {
                 self.func_src.remove(&id);
                 self.kinds.remove(&id);
                 self.pso_names.remove(&id);
+                self.sync.on_obj_del(id);
                 let mut held = self.idx.remove(&id);
                 if let Some(k) = self.proxy_keys.remove(&id) {
                     match self.proxy_keys.iter().find(|(_, o)| **o == k).map(|(o, _)| *o) {
@@ -1232,6 +1500,10 @@ impl State {
                 w.i32(status).u32(0).u64(rid);
                 Some(w.0)
             }
+            BUF_ADDR_EXPOSED => {
+                self.sync.mark_addr_exposed(r.u64());
+                None
+            }
             _ => {
                 eprintln!("mtlvk: unknown op {op}");
                 None
@@ -1241,15 +1513,36 @@ impl State {
 
     /// Returns whether the buffer is a copy (metalhostd must BUF_WRITE/BUF_READ it).
     fn buf_new(&mut self, id: u64, length: u64, options: u64, off: u64, fd: Option<OwnedFd>, shared: bool) -> Res<bool> {
-        // Pages from metalhostd are host memory whatever storage mode the app asked for (Private buffers too, for
-        // now): every buffer is Shared.
-        let _ = options;
+        self.sync.on_buf_new(id);
+        let is_private = is_storage_mode_private(options);
         let Some(fd) = fd else {
             let b = own_buffer(&self.device, length)?;
             self.objs.insert(id, Obj::Buf(b));
             self.kinds.insert(id, (Kind::BufOwn, length));
             return Ok(false);
         };
+        if is_private {
+            // MTLStorageModePrivate buffers have no legal CPU access: never import, mirror, or mark copied.
+            // If a peer still supplied an initial-contents fd, seed once and drop the mapping.
+            let b = own_buffer(&self.device, length)?;
+            if length > 0 {
+                let map_off = off & !(PAGE - 1);
+                let delta = off - map_off;
+                let map_len = ((delta + length + PAGE - 1) & !(PAGE - 1)) as usize;
+                // SAFETY: mapping a memfd we were given for one-shot seeding; unmapped when `m` drops.
+                let base = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), map_off as libc::off_t) };
+                if base != libc::MAP_FAILED {
+                    let map = Arc::new(Mapping { base: base.cast(), len: map_len });
+                    // SAFETY: inside the mapping.
+                    let ptr = unsafe { map.base.add(delta as usize) };
+                    let m = Mirror { buffer: b.clone(), _map: map, ptr: ptr as usize, len: length as usize };
+                    m.to_gpu();
+                }
+            }
+            self.objs.insert(id, Obj::Buf(b));
+            self.kinds.insert(id, (Kind::BufOwn, length));
+            return Ok(false);
+        }
         if self.vram_targets || (shared && off == 0) {
             // SAFETY: fstat of the fd we were given.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1488,6 +1781,7 @@ impl State {
         self.kinds.insert(id, (k, tex_bytes(&desc)));
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
+        self.sync.on_tex_new(id);
         Ok(rid)
     }
 
@@ -1497,6 +1791,7 @@ impl State {
         let desc = Self::texdesc(r)?;
         let (offset, bpr, iosurface, planar) = (r.u64(), r.u64(), r.u32(), r.u32());
         let b = self.buf(buf)?.clone();
+        let shader_writable = texture_shader_writable(desc.usage);
         // The old runtime's IOSurface plane (IoSurfacePlane) is a texture over the buffer here: the new runtime takes a
         // texture over a buffer in place where the device's linear image fits, and otherwise copies the bytes into an
         // image of its own and back (over a host-memory import, always: over_copies_host_memory).
@@ -1527,6 +1822,7 @@ impl State {
                         self.kinds.insert(id, (Kind::TexView, 0));
                         self.broker_planes.insert(id, plane);
                         self.broker_views_created += 1;
+                        self.sync.on_tex_new_buf(id, buf, shader_writable);
                         if self.log {
                             eprintln!("mtlvk: IOSurface texture {id:#x} uses broker allocation");
                         }
@@ -1569,6 +1865,9 @@ impl State {
                     let (w, h) = (desc.width, desc.height);
                     self.indexed(id, desc.pixel_format, d2.usage, |s, i| {
                         let v = s.device.new_texture(&d2, i).map_err(err("new_texture"))?;
+                        if let Some(m) = s.mirrors.get(&buf) {
+                            m.to_gpu();
+                        }
                         let layout = BufferLayout { offset, bytes_per_row: bpr, bytes_per_image: bpr * h as u64 };
                         s.helper_blit(|e| e.copy_from_buffer(&b, layout, [w, h, 1], &v, place(0, 0, [0; 3])))?;
                         Ok(v)
@@ -1597,6 +1896,7 @@ impl State {
                     let rid = v.gpu_resource_id().to_bits();
                     self.objs.insert(id, Obj::Tex(v));
                     self.kinds.insert(id, (Kind::TexProxy, 0));
+                    self.sync.on_tex_new_buf(id, buf, shader_writable);
                     return Ok(rid);
                 }
                 Err(e) => eprintln!("mtlvk: texture {id:#x}: no VRAM proxy ({e}); drawing into the surface"),
@@ -1606,6 +1906,7 @@ impl State {
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
+        self.sync.on_tex_new_buf(id, buf, shader_writable);
         #[cfg(feature = "surface-diag")]
         if let Some(diag) = &mut self.surface_diag {
             diag.over_buffer_textures += 1;
@@ -1644,6 +1945,7 @@ impl State {
         }
         self.objs.insert(id, Obj::Tex(v));
         self.kinds.insert(id, (Kind::TexView, 0));
+        self.sync.on_tex_view(id, parent);
         Ok(rid)
     }
 
@@ -1836,12 +2138,16 @@ impl State {
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let data = r.bytes(len as usize);
         self.mark(id);
+        let backed_mirror = self.sync.backing_buf(id).and_then(|b| self.mirrors.get(&b)).cloned();
+        if let Some(m) = &backed_mirror {
+            m.to_gpu();
+        }
         let t = self.tex(id)?.clone();
         if let Some(dir) = &KNOBS.dump_replace {
             let n = format!("{}/{id:x}-f{}-{}x{}-bpr{bpr}-l{level}.raw", dir.to_string_lossy(), t.descriptor().pixel_format.as_raw(), region.size[0], region.size[1]);
             let _ = std::fs::write(n, data);
         }
-        match t.replace_region(region, level, slice, HostBytes::from(data), bpr, bpi) {
+        let res = match t.replace_region(region, level, slice, HostBytes::from(data), bpr, bpi) {
             Ok(()) => Ok(()),
             Err(e) => {
                 if self.log {
@@ -1856,7 +2162,13 @@ impl State {
                 let layout = BufferLayout { offset: 0, bytes_per_row: bpr, bytes_per_image: bpi };
                 self.helper_blit(|enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
             }
+        };
+        if res.is_ok() {
+            if let Some(m) = &backed_mirror {
+                m.to_host();
+            }
         }
+        res
     }
 
     fn tex_getbytes(&mut self, r: &mut Rd) -> Res<Vec<u8>> {
@@ -1864,6 +2176,9 @@ impl State {
         let region = Self::region(r);
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
+        if let Some(m) = self.sync.backing_buf(id).and_then(|b| self.mirrors.get(&b)) {
+            m.to_gpu();
+        }
         let t = self.tex(id)?.clone();
         let mut out = vec![0u8; len as usize];
         match t.get_bytes(&mut out, bpr, bpi, region, level, slice) {
@@ -1904,6 +2219,10 @@ impl State {
         let mut npass = 0u32;
         let hang_on = crate::hang::enabled();
         let mut sum = crate::hang::Summary::default();
+        let track_mirrors = !self.mirrors.is_empty();
+        if track_mirrors {
+            self.cb_access.clear();
+        }
         for _ in 0..count {
             let (kind, size) = (r.u32(), r.u32());
             let body = r.bytes(size as usize);
@@ -1912,6 +2231,9 @@ impl State {
             }
             if hang_on {
                 self.summarize(&mut sum, kind, body);
+            }
+            if track_mirrors {
+                self.sync.record_command(&mut self.cb_access, kind, body);
             }
             let mut c = Rd::new(body);
             if self.log {
@@ -2042,10 +2364,19 @@ impl State {
             be.end_encoding();
             r?;
         }
-        let mirrors: Vec<Mirror> = self.mirrors.values().cloned().collect();
-        for m in &mirrors {
-            m.to_gpu();
-        }
+        // x86Sim: selective mirror sync — copy to_gpu only for (ReadSet ∪ WriteSet ∪ exposed) and to_host
+        // only for (WriteSet ∪ exposed), skipping untouched mirrors and read-only to_host copies.
+        let to_host_mirrors: Vec<Mirror> = if track_mirrors {
+            let (to_gpu_ids, to_host_ids) = self.sync.select_sync_ids(&self.cb_access, &self.mirrors);
+            for mid in to_gpu_ids {
+                if let Some(m) = self.mirrors.get(&mid) {
+                    m.to_gpu();
+                }
+            }
+            to_host_ids.into_iter().filter_map(|mid| self.mirrors.get(&mid).cloned()).collect()
+        } else {
+            Vec::new()
+        };
         if !dumps.is_empty() {
             DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2072,7 +2403,7 @@ impl State {
                     let _ = std::fs::write(name, unsafe { std::slice::from_raw_parts(c.as_ptr(), b.length() as usize) });
                 }
             }
-            for m in &mirrors {
+            for m in &to_host_mirrors {
                 m.to_host();
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
@@ -3712,5 +4043,340 @@ mod tests {
 
         last_pass_ids_clear(true);
         assert!(LAST_PASS_IDS.with(|v| v.borrow().is_empty()));
+    }
+
+    fn sorted_ids(mut v: Vec<u64>) -> Vec<u64> {
+        v.sort_unstable();
+        v
+    }
+
+    fn make_pass_body(color0: (u64, u64), color2: (u64, u64), depth: (u64, u64), stencil: (u64, u64)) -> Vec<u8> {
+        let write_att = |w: &mut Wr, tex: u64, resolve_tex: u64| {
+            w.u64(tex).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0);
+            w.f64(0.0).f64(0.0).f64(0.0).f64(1.0);
+            w.u64(resolve_tex).u32(0).u32(0);
+        };
+        let mut w = Wr::default();
+        for i in 0..MAX_COLOR {
+            let (t, r) = match i {
+                0 => color0,
+                2 => color2,
+                _ => (0, 0),
+            };
+            write_att(&mut w, t, r);
+        }
+        write_att(&mut w, depth.0, depth.1);
+        write_att(&mut w, stencil.0, stencil.1);
+        w.u64(64).u64(64).u64(1).u64(1);
+        assert_eq!(w.0.len(), 832);
+        w.0
+    }
+
+    /// Untouched mirrors are absent from both ReadSet and WriteSet and skip both to_gpu and to_host.
+    #[test]
+    fn buffer_sync_untouched_mirror_skipped_by_both_sets() {
+        let tracker = BufferSyncTracker::default();
+        let mut mirrors: IdMap<()> = IdMap::default();
+        for id in [0x10u64, 0x20, 0x30] {
+            mirrors.insert(id, ());
+        }
+
+        // Empty CB: zero syncs even with live mirrors.
+        let empty = CbBufferAccess::default();
+        let (gpu0, host0) = tracker.select_sync_ids(&empty, &mirrors);
+        assert!(gpu0.is_empty());
+        assert!(host0.is_empty());
+
+        // CB reads 0x10 into non-mirror 0x99: 0x20 and 0x30 remain completely untouched.
+        let mut access = CbBufferAccess::default();
+        let mut bb = Wr::default();
+        bb.u64(0x10).u64(0).u64(0x99).u64(0).u64(64);
+        tracker.record_command(&mut access, C_COPY_BB, &bb.0);
+        assert!(access.reads.contains(&0x10));
+        assert!(!access.reads.contains(&0x20) && !access.reads.contains(&0x30));
+        assert!(!access.writes.contains(&0x10) && !access.writes.contains(&0x20) && !access.writes.contains(&0x30));
+
+        let (to_gpu, to_host) = tracker.select_sync_ids(&access, &mirrors);
+        assert_eq!(sorted_ids(to_gpu), vec![0x10]);
+        assert!(to_host.is_empty());
+    }
+
+    /// Strictly GPU-read-only usages (index, indirect, blit src, read-only useResource, sampled-only TexOverBuf)
+    /// enter ReadSet and to_gpu ONLY, and never enter WriteSet or to_host.
+    #[test]
+    fn buffer_sync_read_only_usages_skip_to_host() {
+        let mut tracker = BufferSyncTracker::default();
+        // Sampled-only buffer-backed textures (shader_writable = false)
+        assert!(!texture_shader_writable(TextureUsage::SHADER_READ));
+        assert!(!texture_shader_writable(TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET));
+        tracker.on_tex_new_buf(0x801, 0x10b, false);
+        tracker.on_tex_new_buf(0x802, 0x10c, false);
+        tracker.on_tex_new_buf(0x803, 0x10d, false);
+        tracker.on_tex_new_buf(0x804, 0x10e, false);
+        tracker.on_tex_new_buf(0x805, 0x10f, false);
+
+        let mut access = CbBufferAccess::default();
+
+        // C_COPY_BB src = 0x101 (dst = non-mirror 0x999)
+        let mut w = Wr::default();
+        w.u64(0x101).u64(0).u64(0x999).u64(0).u64(32);
+        tracker.record_command(&mut access, C_COPY_BB, &w.0);
+
+        // C_COPY_BT src = 0x102 (dst = unbacked tex 0x990)
+        let mut w = Wr::default();
+        w.u64(0x102).u64(0).u64(64).u64(256).u64(4).u64(4).u64(1).u64(0x990).u32(0).u32(0).u64(0).u64(0).u64(0).u64(0);
+        tracker.record_command(&mut access, C_COPY_BT, &w.0);
+
+        // C_RE_DRAW_INDEXED indexBuffer = 0x103
+        let mut w = Wr::default();
+        w.u32(3).u32(6).u32(0).u32(1).u64(0x103).u64(0).i32(0).u32(0);
+        tracker.record_command(&mut access, C_RE_DRAW_INDEXED, &w.0);
+
+        // C_RE_DRAW_INDIRECT indirectBuffer = 0x104
+        let mut w = Wr::default();
+        w.u32(3).u32(0).u64(0x104).u64(0);
+        tracker.record_command(&mut access, C_RE_DRAW_INDIRECT, &w.0);
+
+        // C_RE_DRAW_INDEXED_INDIRECT indexBuffer = 0x105, indirectBuffer = 0x106
+        let mut w = Wr::default();
+        w.u32(3).u32(0).u64(0x105).u64(0).u64(0x106).u64(0);
+        tracker.record_command(&mut access, C_RE_DRAW_INDEXED_INDIRECT, &w.0);
+
+        // C_CS_DISPATCH_INDIRECT indirectBuffer = 0x107
+        let mut w = Wr::default();
+        w.u64(0x107).u64(0).u64(1).u64(1).u64(1);
+        tracker.record_command(&mut access, C_CS_DISPATCH_INDIRECT, &w.0);
+
+        // C_RE_USE Read (1) = 0x108, Sample (4) = 0x109; C_CS_USE Read|Sample (5) = 0x10a
+        for (kind, id, usage, is_tex) in [
+            (C_RE_USE, 0x108u64, 1u32, 0u32),
+            (C_RE_USE, 0x109, 4, 0),
+            (C_CS_USE, 0x10a, 5, 0),
+            (C_RE_USE, 0x805, 1, 1), // read-only useResource on TexOverBuf -> 0x10f
+        ] {
+            let mut w = Wr::default();
+            w.u64(id).u32(usage).u32(is_tex);
+            tracker.record_command(&mut access, kind, &w.0);
+        }
+
+        // Sampled-only TexOverBuf in C_RE_TEXTURE (0x801 -> 0x10b) and C_CS_TEXTURE (0x802 -> 0x10c)
+        let mut w = Wr::default();
+        w.u64(0x801).u32(1).u32(0);
+        tracker.record_command(&mut access, C_RE_TEXTURE, &w.0);
+        let mut w = Wr::default();
+        w.u64(0x802).u32(0).u32(0);
+        tracker.record_command(&mut access, C_CS_TEXTURE, &w.0);
+
+        // C_COPY_TB src TexOverBuf (0x803 -> 0x10d) into non-mirror 0x999
+        let mut w = Wr::default();
+        w.u64(0x803).u32(0).u32(0).u64(0).u64(0).u64(0).u64(4).u64(4).u64(1).u64(0x999).u64(0).u64(16).u64(64).u64(0);
+        tracker.record_command(&mut access, C_COPY_TB, &w.0);
+
+        // C_COPY_TT src TexOverBuf (0x804 -> 0x10e) into unbacked tex 0x990
+        let mut w = Wr::default();
+        w.u64(0x804).u32(0).u32(0).u64(0).u64(0).u64(0).u64(4).u64(4).u64(1).u64(0x990).u32(0).u32(0).u64(0).u64(0).u64(0);
+        tracker.record_command(&mut access, C_COPY_TT, &w.0);
+
+        let expected: Vec<u64> = (0x101u64..=0x10f).collect();
+        let mut mirrors: IdMap<()> = IdMap::default();
+        for &id in &expected {
+            mirrors.insert(id, ());
+            assert!(access.reads.contains(&id), "expected {id:#x} in ReadSet");
+            assert!(!access.writes.contains(&id), "read-only {id:#x} must not be in WriteSet");
+        }
+        let (to_gpu, to_host) = tracker.select_sync_ids(&access, &mirrors);
+        assert_eq!(sorted_ids(to_gpu), expected);
+        assert!(to_host.is_empty(), "read-only usages must never trigger to_host");
+    }
+
+    /// Every potentially GPU-written buffer or buffer-backed texture enters WriteSet and is synced in both
+    /// to_gpu (for partial-write / row-padding safety) and to_host (without duplicates).
+    #[test]
+    fn buffer_sync_write_usages_enter_write_set_and_both_sync_lists() {
+        let mut tracker = BufferSyncTracker::default();
+        assert!(texture_shader_writable(TextureUsage::SHADER_WRITE));
+        assert!(texture_shader_writable(TextureUsage::try_from(0u32).unwrap()));
+        tracker.on_tex_new_buf(0x901, 0x208, false); // color attachment
+        tracker.on_tex_new_buf(0x902, 0x209, false); // resolve attachment
+        tracker.on_tex_new_buf(0x903, 0x20a, false); // depth attachment
+        tracker.on_tex_new_buf(0x904, 0x20b, false); // stencil attachment
+        tracker.on_tex_new_buf(0x905, 0x20c, false); // C_COPY_BT dst
+        tracker.on_tex_new_buf(0x906, 0x20d, false); // C_COPY_TT dst
+        tracker.on_tex_new_buf(0x907, 0x20e, false); // C_MIPMAPS
+        tracker.on_tex_new_buf(0x908, 0x20f, true);  // writable C_CS_TEXTURE
+        tracker.on_tex_new_buf(0x909, 0x210, true);  // writable C_RE_TEXTURE
+        tracker.on_tex_new_buf(0x90a, 0x211, false); // C_CS_USE Write on texture
+
+        let mut access = CbBufferAccess::default();
+
+        // C_COPY_BB dst = 0x201
+        let mut w = Wr::default();
+        w.u64(0x999).u64(0).u64(0x201).u64(0).u64(16);
+        tracker.record_command(&mut access, C_COPY_BB, &w.0);
+
+        // C_COPY_TB dst = 0x202
+        let mut w = Wr::default();
+        w.u64(0x990).u32(0).u32(0).u64(0).u64(0).u64(0).u64(4).u64(4).u64(1).u64(0x202).u64(0).u64(16).u64(64).u64(0);
+        tracker.record_command(&mut access, C_COPY_TB, &w.0);
+
+        // C_FILL dst = 0x203
+        let mut w = Wr::default();
+        w.u64(0x203).u64(0).u64(64).u32(0xaa).u32(0);
+        tracker.record_command(&mut access, C_FILL, &w.0);
+
+        // C_CS_BUFFER = 0x204
+        let mut w = Wr::default();
+        w.u64(0x204).u64(0).u32(0).u32(0);
+        tracker.record_command(&mut access, C_CS_BUFFER, &w.0);
+
+        // C_RE_BUFFER = 0x205
+        let mut w = Wr::default();
+        w.u64(0x205).u64(0).u32(0).u32(0);
+        tracker.record_command(&mut access, C_RE_BUFFER, &w.0);
+
+        // C_RE_USE Write (2) = 0x206, C_CS_USE Read|Write (3) = 0x207, C_CS_USE Write on tex 0x90a = 0x211
+        for (kind, id, usage, is_tex) in [
+            (C_RE_USE, 0x206u64, 2u32, 0u32),
+            (C_CS_USE, 0x207, 3, 0),
+            (C_CS_USE, 0x90a, 2, 1),
+        ] {
+            let mut w = Wr::default();
+            w.u64(id).u32(usage).u32(is_tex);
+            tracker.record_command(&mut access, kind, &w.0);
+        }
+
+        // C_RENDER_PASS: color0=0x901, resolve0=0x902, depth=0x903, stencil=0x904
+        let pass = make_pass_body((0x901, 0x902), (0, 0), (0x903, 0), (0x904, 0));
+        tracker.record_command(&mut access, C_RENDER_PASS, &pass);
+
+        // C_COPY_BT dst = 0x905 -> 0x20c
+        let mut w = Wr::default();
+        w.u64(0x999).u64(0).u64(16).u64(64).u64(4).u64(4).u64(1).u64(0x905).u32(0).u32(0).u64(0).u64(0).u64(0).u64(0);
+        tracker.record_command(&mut access, C_COPY_BT, &w.0);
+
+        // C_COPY_TT dst = 0x906 -> 0x20d
+        let mut w = Wr::default();
+        w.u64(0x990).u32(0).u32(0).u64(0).u64(0).u64(0).u64(4).u64(4).u64(1).u64(0x906).u32(0).u32(0).u64(0).u64(0).u64(0);
+        tracker.record_command(&mut access, C_COPY_TT, &w.0);
+
+        // C_MIPMAPS = 0x907 -> 0x20e
+        let mut w = Wr::default();
+        w.u64(0x907);
+        tracker.record_command(&mut access, C_MIPMAPS, &w.0);
+
+        // Writable storage TexOverBuf in C_CS_TEXTURE (0x908 -> 0x20f) and C_RE_TEXTURE (0x909 -> 0x210)
+        let mut w = Wr::default();
+        w.u64(0x908).u32(0).u32(0);
+        tracker.record_command(&mut access, C_CS_TEXTURE, &w.0);
+        let mut w = Wr::default();
+        w.u64(0x909).u32(1).u32(0);
+        tracker.record_command(&mut access, C_RE_TEXTURE, &w.0);
+
+        let expected: Vec<u64> = (0x201u64..=0x211).collect();
+        let mut mirrors: IdMap<()> = IdMap::default();
+        for &id in &expected {
+            mirrors.insert(id, ());
+            assert!(access.writes.contains(&id), "expected {id:#x} in WriteSet");
+        }
+        let (to_gpu, to_host) = tracker.select_sync_ids(&access, &mirrors);
+        assert_eq!(sorted_ids(to_gpu), expected);
+        assert_eq!(sorted_ids(to_host), expected);
+    }
+
+    /// Texture views over a buffer-backed texture transitively inherit tex_backing (and shader_writable) even
+    /// after the parent texture is deleted; views of standalone textures carry no backing buffer.
+    #[test]
+    fn buffer_sync_texture_view_propagates_backing_buffer_transitively() {
+        let mut tracker = BufferSyncTracker::default();
+        tracker.on_tex_new_buf(0x400, 0xb1, false);
+        tracker.on_tex_view(0x401, 0x400);
+        tracker.on_tex_view(0x402, 0x401);
+        tracker.on_obj_del(0x400); // delete root texture while chained views stay alive
+
+        // Writable TexOverBuf -> view inherits writable=true
+        tracker.on_tex_new_buf(0x410, 0xb2, true);
+        tracker.on_tex_view(0x411, 0x410);
+
+        // Standalone texture -> view has no backing buffer
+        tracker.on_tex_new(0x420);
+        tracker.on_tex_view(0x421, 0x420);
+        assert_eq!(tracker.backing_buf(0x421), None);
+        assert_eq!(tracker.backing_buf(0x402), Some(0xb1));
+        assert_eq!(tracker.backing_buf(0x411), Some(0xb2));
+
+        // Sampled-only chained view in C_RE_TEXTURE -> ReadSet only
+        let mut access = CbBufferAccess::default();
+        let mut w = Wr::default();
+        w.u64(0x402).u32(1).u32(0);
+        tracker.record_command(&mut access, C_RE_TEXTURE, &w.0);
+        assert!(access.reads.contains(&0xb1));
+        assert!(!access.writes.contains(&0xb1));
+
+        // Writable chained view in C_CS_TEXTURE -> both ReadSet and WriteSet
+        let mut w = Wr::default();
+        w.u64(0x411).u32(0).u32(0);
+        tracker.record_command(&mut access, C_CS_TEXTURE, &w.0);
+        assert!(access.reads.contains(&0xb2) && access.writes.contains(&0xb2));
+
+        // Chained view attached as render target color2 -> WriteSet
+        let pass = make_pass_body((0, 0), (0x402, 0), (0, 0), (0, 0));
+        tracker.record_command(&mut access, C_RENDER_PASS, &pass);
+        assert!(access.writes.contains(&0xb1));
+    }
+
+    /// A buffer marked addr_exposed is conservatively included in both to_gpu and to_host even when absent
+    /// from the command stream, and never duplicated when also referenced in the command stream.
+    #[test]
+    fn buffer_sync_addr_exposed_conservatively_syncs_even_when_absent() {
+        let mut tracker = BufferSyncTracker::default();
+        tracker.mark_addr_exposed(0x301);
+        tracker.mark_addr_exposed(0x302); // not in mirrors -> ignored
+
+        let mut mirrors: IdMap<()> = IdMap::default();
+        mirrors.insert(0x301, ());
+        mirrors.insert(0x303, ()); // unexposed, untouched
+
+        // Empty CB still syncs 0x301 both ways and skips 0x303.
+        let empty = CbBufferAccess::default();
+        let (to_gpu, to_host) = tracker.select_sync_ids(&empty, &mirrors);
+        assert_eq!(to_gpu, vec![0x301]);
+        assert_eq!(to_host, vec![0x301]);
+
+        // When 0x301 is also explicitly referenced in both reads and writes, it appears once in each list.
+        let mut access = CbBufferAccess::default();
+        let mut w = Wr::default();
+        w.u64(0x301).u64(0).u32(0).u32(0);
+        tracker.record_command(&mut access, C_CS_BUFFER, &w.0);
+        let (to_gpu2, to_host2) = tracker.select_sync_ids(&access, &mirrors);
+        assert_eq!(to_gpu2, vec![0x301]);
+        assert_eq!(to_host2, vec![0x301]);
+    }
+
+    /// OBJ_DEL cleans up tex_backing and exposed entries without leaking, and MTLStorageModePrivate is
+    /// identified solely from bits 4..8 == 2 regardless of cache/hazard option bits.
+    #[test]
+    fn buffer_sync_obj_del_cleans_up_backing_and_exposed_without_leaks() {
+        let mut tracker = BufferSyncTracker::default();
+        tracker.on_tex_new_buf(0x501, 0x601, false);
+        tracker.on_tex_view(0x502, 0x501);
+        tracker.mark_addr_exposed(0x601);
+        tracker.mark_addr_exposed(0x602);
+        assert_eq!(tracker.tex_backing.len(), 2);
+        assert_eq!(tracker.exposed.len(), 2);
+
+        for id in [0x501u64, 0x502, 0x601, 0x602] {
+            tracker.on_obj_del(id);
+        }
+        assert!(tracker.tex_backing.is_empty());
+        assert!(tracker.exposed.is_empty());
+
+        // MTLResourceStorageMode: Shared=0, Managed=1, Private=2, Memoryless=3 in bits 4..8.
+        assert!(!is_storage_mode_private(0x00));
+        assert!(!is_storage_mode_private(0x10));
+        assert!(is_storage_mode_private(0x20));
+        assert!(is_storage_mode_private(0x20 | 0x200)); // Private | HazardTrackingModeTracked
+        assert!(is_storage_mode_private(0x20 | 0x01));  // Private | CPUCacheModeWriteCombined
+        assert!(!is_storage_mode_private(0x30));       // Memoryless
+        assert_eq!(BUF_ADDR_EXPOSED, 24);
     }
 }

@@ -29,6 +29,7 @@ pub const DSS_NEW: u32 = 20;
 pub const TEX_NEW_BUF: u32 = 21;
 pub const TEX_VIEW: u32 = 22;
 pub const TEX_ALLOC_SURFACE: u32 = 23;
+pub const BUF_ADDR_EXPOSED: u32 = 24;
 
 pub const EV_CB_DONE: u32 = 100;
 

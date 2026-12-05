@@ -85,6 +85,10 @@ enum {
 	// {u64 id, u32 width,height,pixelFormat,usage, u64 bytesPerRow} -> as TEX_NEW,
 	// with one initialized memfd attached to the success reply header via SCM_RIGHTS.
 	VKMTL_TEX_ALLOC_SURFACE = 23,
+	// x86Sim: 1-way notification that a buffer's GPU address (or a buffer-backed texture's gpuResourceID)
+	// was observed by the guest: {u64 id}. Sticky until OBJ_DEL; mtlvk conservatively syncs any mirrored
+	// buffer marked exposed on every command buffer even if absent from its command stream.
+	VKMTL_BUF_ADDR_EXPOSED = 24,
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError),
 	//  double gpuStart, double gpuEnd}

@@ -130,4 +130,179 @@ static inline void wb_pool_drain(wb_pool* pool) {
 	}
 	pool->count = 0;
 }
+
+// x86Sim: closed command-stream buffer reachability for selective _copied buffer sync on metalhostd.
+// Mirrors mtlvk's BufferSyncTracker::record_command() so untouched _copied buffers skip both pushToGPU
+// and pullFromGPU, and read-only _copied buffers skip synchronous VKMTL_BUF_READ (pullFromGPU) stalls.
+enum {
+	VK_SYNC_READ  = 1u,
+	VK_SYNC_WRITE = 2u,
+};
+
+// Mapping from a buffer-backed texture (or view thereof) vkid to its backing buffer vkid.
+typedef struct {
+	uint64_t tex_id;
+	uint64_t buf_id;
+	uint8_t  shader_writable; // 1 when usage == 0 (unknown/all) or (usage & MTLTextureUsageShaderWrite)
+} vk_tex_backing;
+
+// One tracked buffer for vk_scan_cb_sync(): caller initializes `id` and optional pre-existing `flags`
+// (e.g. VK_SYNC_READ | VK_SYNC_WRITE for addr_exposed buffers); the scanner ORs VK_SYNC_READ / VK_SYNC_WRITE.
+typedef struct {
+	uint64_t id;
+	uint8_t  flags;
+} vk_sync_entry;
+
+static inline uint32_t vk_rd_u32(const char* p) {
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static inline uint64_t vk_rd_u64(const char* p) {
+	uint64_t v;
+	memcpy(&v, p, 8);
+	return v;
+}
+
+static inline void vk_sync_mark_buf(vk_sync_entry* bufs, size_t nbufs, uint64_t id, uint8_t flags) {
+	if (!id) return;
+	for (size_t i = 0; i < nbufs; i++) {
+		if (bufs[i].id == id) {
+			bufs[i].flags |= flags;
+			return;
+		}
+	}
+}
+
+static inline const vk_tex_backing* vk_sync_find_tex(const vk_tex_backing* texs, size_t ntexs, uint64_t tex_id) {
+	if (!tex_id) return NULL;
+	for (size_t i = 0; i < ntexs; i++) {
+		if (texs[i].tex_id == tex_id) return &texs[i];
+	}
+	return NULL;
+}
+
+static inline void vk_sync_mark_tex(vk_sync_entry* bufs, size_t nbufs,
+	const vk_tex_backing* texs, size_t ntexs, uint64_t tex_id, uint8_t flags) {
+	const vk_tex_backing* tb = vk_sync_find_tex(texs, ntexs, tex_id);
+	if (tb) vk_sync_mark_buf(bufs, nbufs, tb->buf_id, flags);
+}
+
+// Walks `count` commands in `cmds[0..cmds_len]` (the VKMTL_CB_COMMIT command stream) and sets
+// VK_SYNC_READ / VK_SYNC_WRITE in `bufs[0..nbufs]` for every referenced buffer (directly or via `texs`).
+// Safe on truncated streams (stops cleanly at bounds without out-of-bounds reads).
+static inline void vk_scan_cb_sync(const char* cmds, size_t cmds_len, uint32_t count,
+	vk_sync_entry* bufs, size_t nbufs, const vk_tex_backing* texs, size_t ntexs) {
+	if (!nbufs || !cmds) return;
+	size_t off = 0;
+	for (uint32_t ci = 0; ci < count; ci++) {
+		if (cmds_len - off < 8u) break;
+		uint32_t kind = vk_rd_u32(cmds + off);
+		uint32_t size = vk_rd_u32(cmds + off + 4u);
+		off += 8u;
+		if ((size_t)size > cmds_len - off) break;
+		const char* body = cmds + off;
+		off += (size_t)size;
+		switch (kind) {
+		case VKMTL_C_COPY_BB:
+			if (size >= 24u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 0u), VK_SYNC_READ);
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 16u), VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_COPY_BT:
+			if (size >= 64u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 0u), VK_SYNC_READ);
+				vk_sync_mark_tex(bufs, nbufs, texs, ntexs, vk_rd_u64(body + 56u), VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_COPY_TB:
+			if (size >= 72u) {
+				vk_sync_mark_tex(bufs, nbufs, texs, ntexs, vk_rd_u64(body + 0u), VK_SYNC_READ);
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 64u), VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_COPY_TT:
+			if (size >= 72u) {
+				vk_sync_mark_tex(bufs, nbufs, texs, ntexs, vk_rd_u64(body + 0u), VK_SYNC_READ);
+				vk_sync_mark_tex(bufs, nbufs, texs, ntexs, vk_rd_u64(body + 64u), VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_FILL:
+			if (size >= 8u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 0u), VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_MIPMAPS:
+			if (size >= 8u) {
+				vk_sync_mark_tex(bufs, nbufs, texs, ntexs, vk_rd_u64(body + 0u), VK_SYNC_READ | VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_RENDER_PASS:
+			if (size >= (VKMTL_MAX_COLOR + 2u) * 80u) {
+				for (uint32_t a = 0; a < VKMTL_MAX_COLOR + 2u; a++) {
+					const char* rec = body + (size_t)a * 80u;
+					uint64_t tex = vk_rd_u64(rec + 0u);
+					uint64_t rtex = vk_rd_u64(rec + 64u);
+					if (tex) vk_sync_mark_tex(bufs, nbufs, texs, ntexs, tex, VK_SYNC_READ | VK_SYNC_WRITE);
+					if (rtex) vk_sync_mark_tex(bufs, nbufs, texs, ntexs, rtex, VK_SYNC_WRITE);
+				}
+			}
+			break;
+		case VKMTL_C_CS_BUFFER:
+		case VKMTL_C_RE_BUFFER:
+			if (size >= 8u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 0u), VK_SYNC_READ | VK_SYNC_WRITE);
+			}
+			break;
+		case VKMTL_C_CS_TEXTURE:
+		case VKMTL_C_RE_TEXTURE:
+			if (size >= 8u) {
+				const vk_tex_backing* tb = vk_sync_find_tex(texs, ntexs, vk_rd_u64(body + 0u));
+				if (tb) {
+					uint8_t f = (uint8_t)(VK_SYNC_READ | (tb->shader_writable ? VK_SYNC_WRITE : 0u));
+					vk_sync_mark_buf(bufs, nbufs, tb->buf_id, f);
+				}
+			}
+			break;
+		case VKMTL_C_CS_USE:
+		case VKMTL_C_RE_USE:
+			if (size >= 16u) {
+				uint64_t res = vk_rd_u64(body + 0u);
+				uint32_t usage = vk_rd_u32(body + 8u);
+				uint32_t is_tex = vk_rd_u32(body + 12u);
+				uint8_t f = (usage & 2u)
+					? (uint8_t)(VK_SYNC_WRITE | ((usage & 5u) ? VK_SYNC_READ : 0u))
+					: (uint8_t)VK_SYNC_READ;
+				if (is_tex) vk_sync_mark_tex(bufs, nbufs, texs, ntexs, res, f);
+				else vk_sync_mark_buf(bufs, nbufs, res, f);
+			}
+			break;
+		case VKMTL_C_CS_DISPATCH_INDIRECT:
+			if (size >= 8u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 0u), VK_SYNC_READ);
+			}
+			break;
+		case VKMTL_C_RE_DRAW_INDEXED:
+			if (size >= 24u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 16u), VK_SYNC_READ);
+			}
+			break;
+		case VKMTL_C_RE_DRAW_INDIRECT:
+			if (size >= 16u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 8u), VK_SYNC_READ);
+			}
+			break;
+		case VKMTL_C_RE_DRAW_INDEXED_INDIRECT:
+			if (size >= 32u) {
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 8u), VK_SYNC_READ);
+				vk_sync_mark_buf(bufs, nbufs, vk_rd_u64(body + 24u), VK_SYNC_READ);
+			}
+			break;
+		default:
+			break;
+		}
+	}
+}
 #endif
