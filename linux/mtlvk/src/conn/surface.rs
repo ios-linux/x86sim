@@ -140,8 +140,12 @@ impl Plane {
 
 impl State {
     pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File, u32)> {
+        let mut baseline = None;
         let Plane { id, desc, pitch, logical, length, negotiated } = Plane::decode_with_layout(
-            payload, |desc| self.device.unpublished_surface_layout(desc),
+            payload, |desc| {
+                baseline = self.device.unpublished_surface_layout(desc);
+                baseline
+            },
         )?;
         let mapped = length as u64;
         let bytes = logical.unwrap_or(mapped);
@@ -212,15 +216,42 @@ impl State {
         } else {
             self.device.new_buffer(block.id, 0, bytes, None).map_err(err("surface logical buffer"))?
         };
-        let t = self.indexed(id, desc.pixel_format, desc.usage, |_, index| {
-            // SAFETY: this request made the entire allocation. No fd, buffer id or image has escaped.
-            let texture = unsafe { buf.new_unpublished_surface_texture(&desc, index, pitch) }
-                .map_err(err("surface texture"))?;
-            if negotiated && !texture.host_reads() {
-                return Err("driver layout could not bind shared pages".into());
+        let device = self.device.clone();
+        let mut make = |candidate: TextureDescriptor, direct: bool| {
+            self.indexed(id, candidate.pixel_format, candidate.usage, |_, index| {
+                // SAFETY: no fd or object has escaped. Failed candidates are dropped
+                // before another image can use these still-unpublished pages.
+                let texture = unsafe { buf.new_unpublished_surface_texture(&candidate, index, pitch) }
+                    .map_err(err("surface texture"))?;
+                if direct && !texture.host_reads() {
+                    return Err("driver layout could not bind shared pages".into());
+                }
+                Ok(texture)
+            })
+        };
+        let base_usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let mut promoted = None;
+        if logical.is_some() && desc.usage == base_usage {
+            let base = baseline.or_else(|| device.unpublished_surface_layout(&desc));
+            if let Some(layout) = base.filter(|&(row, size)| row == pitch && size <= mapped) {
+                let write = TextureUsage::SHADER_WRITE;
+                let view = TextureUsage::PIXEL_FORMAT_VIEW;
+                for extra in [write | view, view, write] {
+                    let mut candidate = desc;
+                    candidate.usage |= extra;
+                    if device.unpublished_surface_layout(&candidate) == Some(layout) {
+                        if let Ok(texture) = make(candidate, true) {
+                            promoted = Some(texture);
+                            break;
+                        }
+                    }
+                }
             }
-            Ok(texture)
-        })?;
+        }
+        let t = match promoted {
+            Some(texture) => texture,
+            None => make(desc, negotiated)?,
+        };
         // The initial transition has retired. Initialize even the page-rounded tail before export.
         unsafe { map.base.write_bytes(0, length) };
         let rid = t.gpu_resource_id().to_bits();
@@ -531,5 +562,103 @@ mod tests {
                 if success { (0, 3264, 42) } else { (-1, 0, 0) }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_usage {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD with mutable coherent storage images"]
+    fn lavapipe_storage_and_format_views_share_broker_pages() {
+        let (device, gpu) = crate::open_device().unwrap();
+        assert!(gpu.name.to_lowercase().contains("llvmpipe"), "{}", gpu.name);
+        let mut broker = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let mut client = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let before = device.counters().metrics();
+        let mut req = Wr::default();
+        req.u64(1).u32(804).u32(968).u32(80).u32(5).u64(0).u64(0).u64(0);
+        let (_, fd, pitch) = broker.alloc_surface(&req.0).unwrap();
+        let root = &broker.broker_planes[&1];
+        assert_eq!(root.texture.descriptor().usage, TextureUsage::try_from(23u32).unwrap());
+
+        let mut buf = Wr::default();
+        buf.u64(2).u64(u64::from(pitch) * 968).u64(0).u64(0).u32(1).u32(1);
+        let reopened = client.handle(BUF_NEW, &buf.0, Some(fd.try_clone().unwrap().into())).unwrap();
+        assert_eq!(reopened.len(), 20);
+        for (id, usage) in [(3, 7), (4, 17)] {
+            let mut tex = Wr::default();
+            tex.u64(id).u64(2).u32(2).u32(80).u64(804).u64(968).u64(1)
+                .u32(1).u32(1).u64(1).u64(0).u64(usage).u32(0x05040302).u32(1)
+                .u64(0).u64(pitch.into()).u32(1).u32(0).u32(1);
+            assert_eq!(client.handle(TEX_NEW_BUF, &tex.0, None).unwrap()[..4], [0; 4]);
+            assert!(Arc::ptr_eq(&client.broker_planes[&id], root));
+            assert!(client.tex(id).unwrap().host_reads());
+        }
+        // Reinterpret BGRA as RGBA, a view beyond the unflagged sRGB sibling.
+        let mut view = Wr::default();
+        view.u64(5).u64(4).u32(70).u32(2).u64(0).u64(1).u64(0).u64(1).u32(0).u32(0);
+        assert_eq!(client.handle(TEX_VIEW, &view.0, None).unwrap()[..4], [0; 4]);
+        assert!(Arc::ptr_eq(&client.broker_planes[&5], root));
+        assert!(client.tex(5).unwrap().host_reads());
+
+        // Reuse mtlprobe's checked-in metallib and its fill_tex and sample_tex kernels.
+        let header = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/metal/shaders/probe_metallib.h"));
+        let (_, array) = header.split_once('{').unwrap();
+        let (array, _) = array.split_once('}').unwrap();
+        let bytes: Vec<_> = array.split(',').map(|word|
+            u8::from_str_radix(word.trim().strip_prefix("0x").unwrap(), 16).unwrap()
+        ).collect();
+        let library = Library::parse(&bytes).unwrap();
+        let pipeline = |name: &str| {
+            let function = FunctionDescriptor::new(library.function(name).unwrap());
+            let desc = ComputePipelineDescriptor::new(StageSource::Function(function));
+            device.new_compute_pipeline_state(&desc, sampler_ids).unwrap()
+        };
+        let queue = device.new_command_queue(4).unwrap();
+        let finish = |cb: &CommandBuffer| {
+            cb.commit().unwrap();
+            cb.wait_until_completed().unwrap();
+            assert_eq!(cb.status(), CommandBufferStatus::Completed);
+        };
+        let writer = queue.command_buffer().unwrap();
+        let mut enc = writer.compute_command_encoder(DispatchType::Serial).unwrap();
+        enc.set_compute_pipeline_state(&pipeline("fill_tex")).unwrap();
+        enc.set_texture(Some(client.tex(3).unwrap()), 0).unwrap();
+        enc.dispatch_threads([4, 4, 1], [4, 4, 1]).unwrap();
+        enc.end_encoding();
+        finish(&writer);
+        // At (2,3) fill_tex wrote RGBA (2,3,5,255) in byte units.
+        let mut pixel = [0; 4];
+        fd.read_exact_at(&mut pixel, 3 * u64::from(pitch) + 8).unwrap();
+        assert_eq!(pixel, [5, 3, 2, 255]);
+
+        let sampler_index = take_index(IndexClass::Sampler).unwrap();
+        let sampler = device.new_sampler_state(&SamplerDescriptor::default(), sampler_index).unwrap();
+        client.objs.insert(6, Obj::Sampler(sampler));
+        client.hold_index(6, IndexClass::Sampler, Some(sampler_index));
+        let size = 804 * 4 * 16;
+        let block = device.take_block(MemoryClass::Shared, size).unwrap();
+        let output = device.new_buffer(block.id, 0, size, None).unwrap();
+        let reader = queue.command_buffer().unwrap();
+        let mut enc = reader.compute_command_encoder(DispatchType::Serial).unwrap();
+        enc.set_compute_pipeline_state(&pipeline("sample_tex")).unwrap();
+        enc.set_texture(Some(client.tex(5).unwrap()), 0).unwrap();
+        enc.set_sampler_state(Some(client.sampler(6).unwrap()), 0).unwrap();
+        enc.set_buffer(Some(&output), 0, 0).unwrap();
+        enc.dispatch_threads([4, 4, 1], [4, 4, 1]).unwrap();
+        enc.end_encoding();
+        finish(&reader);
+        // SAFETY: sample_tex wrote one float4 per invoked coordinate, and has retired.
+        let values = unsafe { output.contents().unwrap().as_ptr().cast::<[f32; 4]>().add(3 * 804 + 2).read() };
+        assert_eq!(values.map(|v| (v * 255.0).round() as u32), [5, 3, 2, 255]);
+        let after = device.counters().metrics();
+        assert_eq!(after.fresh_host_textures - before.fresh_host_textures, 1);
+        assert_eq!(after.unpublished_textures_staged, before.unpublished_textures_staged);
+        assert_eq!(after.over_copies, before.over_copies);
+        assert_eq!(after.over_copy_bytes, before.over_copy_bytes);
+        device.release_block(block).unwrap();
     }
 }
