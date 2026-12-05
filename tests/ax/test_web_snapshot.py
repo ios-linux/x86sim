@@ -18,6 +18,10 @@ def test_masked_names_and_values():
              style="-webkit-text-security:disc">editor-marker</span></div>
         <input id="search" type="search" style="-webkit-text-security:disc" value="search-marker">
         <input id="password" type="password" value="password-marker">
+        <output id="result" role="status">Result <span contenteditable
+             style="-webkit-text-security:disc">output-marker</span></output>
+        <h2 id="h">Sign in <input type="password" value="heading-marker"></h2>
+        <input id="account" aria-labelledby="h">
         <input id="plain" aria-labelledby="outer" value="ordinary">
     """)
         snapshot = page.evaluate(walker.replace("%@", "true"))
@@ -28,3 +32,8 @@ def test_masked_names_and_values():
         assert "value" not in rows[ident]
     assert all(marker not in snapshot for marker in ("editor-marker", "search-marker", "password-marker"))
     assert rows["plain"]["value"] == "ordinary"
+    assert rows["result"]["label"] == "Result"
+    assert "value" not in rows["result"]
+    assert "output-marker" not in snapshot
+    assert rows["h"]["label"] == rows["account"]["label"] == "Sign in"
+    assert "heading-marker" not in snapshot
