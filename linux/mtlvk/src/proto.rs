@@ -2,6 +2,8 @@
 
 pub const REPLY: u32 = 0x8000_0000;
 
+pub const CAP_ALLOC_SURFACE: u32 = 1;
+
 pub const HELLO: u32 = 1;
 pub const BUF_NEW: u32 = 2;
 pub const OBJ_DEL: u32 = 3;
@@ -24,6 +26,7 @@ pub const RPS_NEW: u32 = 19;
 pub const DSS_NEW: u32 = 20;
 pub const TEX_NEW_BUF: u32 = 21;
 pub const TEX_VIEW: u32 = 22;
+pub const TEX_ALLOC_SURFACE: u32 = 23;
 
 pub const EV_CB_DONE: u32 = 100;
 

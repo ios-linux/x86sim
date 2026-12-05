@@ -1,4 +1,5 @@
 //! One metalhostd connection: object table and the VKMTL request handlers.
+mod surface;
 use crate::proto::*;
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library};
@@ -629,7 +630,21 @@ impl State {
         // the runtime's cumulative counts (pipelines made and the waits for them, translations, GPU time, ...): two
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
-        eprintln!("mtlvk metrics: {:?}", self.device.counters().metrics());
+        let m = self.device.counters().metrics();
+        eprintln!("mtlvk metrics: {m:?}");
+        #[cfg(feature = "surface-diag")]
+        if std::env::var_os("MTLVK_SURFACE_DIAG").is_some_and(|v| v == "1") {
+            eprintln!(
+                concat!(
+                    "{{\"event\":\"mtlvk_surface_over\",\"pid\":{},\"final\":false,",
+                    "\"fresh_host_textures\":{},\"unpublished_textures_staged\":{},",
+                    "\"over_copies_imported_in\":{},\"over_copy_bytes_imported_in\":{},",
+                    "\"over_copies_imported_out\":{},\"over_copy_bytes_imported_out\":{}}}"
+                ),
+                std::process::id(), m.fresh_host_textures, m.unpublished_textures_staged,
+                m.over_copies_imported_in, m.over_copy_bytes_imported_in, m.over_copies_imported_out, m.over_copy_bytes_imported_out
+            );
+        }
     }
 }
 
@@ -761,18 +776,13 @@ impl State {
     /// Handles one request. Returns the reply payload for requests that have one. `fd` (the SCM_RIGHTS fd that
     /// came with the message) is closed when the request is done with it.
     pub fn handle(&mut self, op: u32, p: &[u8], fd: Option<OwnedFd>) -> Option<Vec<u8>> {
-        let stats_req = STATS_REQ.load(std::sync::atomic::Ordering::Relaxed);
-        if stats_req != self.stats_seen {
-            self.stats_seen = stats_req;
-            self.print_stats();
-        }
         let mut r = Rd::new(p);
         let mut w = Wr::default();
         match op {
             HELLO => {
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
-                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes());
+                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE);
                 Some(w.0)
             }
             BUF_NEW => {
@@ -2466,13 +2476,14 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
 
 pub fn serve(n: usize, device: Device, stream: UnixStream) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
+    let event_writer = writer.clone();
     let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
         let mut m = Vec::with_capacity(16 + payload.len());
         m.extend_from_slice(&op.to_le_bytes());
         m.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         m.extend_from_slice(&seq.to_le_bytes());
         m.extend_from_slice(&payload);
-        let _ = writer.lock().unwrap().write_all(&m);
+        let _ = event_writer.lock().unwrap().write_all(&m);
     });
     let mut state = match State::new(device, out.clone()) {
         Ok(s) => s,
@@ -2506,7 +2517,19 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
         }
         // SAFETY: recvmsg gave us this fd; nothing else owns it.
-        let reply = state.handle(op, &payload, passed.map(|f| unsafe { OwnedFd::from_raw_fd(f) }));
+        let passed = passed.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+        let stats_req = STATS_REQ.load(std::sync::atomic::Ordering::Relaxed);
+        if stats_req != state.stats_seen {
+            state.stats_seen = stats_req;
+            state.print_stats();
+        }
+        if let Some(result) = surface::dispatch(op, seq, passed.is_some(), || state.alloc_surface(&payload)) {
+            if seq != 0 && surface::send_reply(&mut writer.lock().unwrap(), seq, result).is_err() {
+                return;
+            }
+            continue;
+        }
+        let reply = state.handle(op, &payload, passed);
         if let Some(reply) = reply {
             if seq != 0 {
                 out(op | REPLY, seq, reply);

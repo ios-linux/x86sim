@@ -12,6 +12,7 @@
 
 #define VKMTL_SOCKET_DEFAULT "/tmp/x86sim-mtlvk.sock"
 #define VKMTL_VERSION 1
+#define VKMTL_CAP_ALLOC_SURFACE 1u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -19,7 +20,7 @@ enum {
 	VKMTL_REPLY = 0x80000000u,
 
 	// {u32 version, u32 pid} -> {u64 registryID, u64 recommendedMaxWorkingSetSize, u64 maxBufferLength,
-	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen]}
+	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], optional trailing u32 capabilities (absent = 0)}
 	VKMTL_HELLO = 1,
 	// {u64 id, u64 length, u64 options, u64 fdOffset, u32 hasFd, u32 shared} + fd -> {i32 status, u32 copied, u64 gpuAddress}
 	// hasFd=0: mtlvk allocates. shared=0: the fd is a snapshot (contents copied from the fd once).
@@ -73,6 +74,10 @@ enum {
 	// x86Sim: a texture view: {u64 id, u64 parent, u32 pixelFormat, u32 textureType, u64 levelStart, u64 levelCount,
 	//  u64 sliceStart, u64 sliceCount, u32 hasSwizzle, u32 swizzle (r,g,b,a bytes)} -> as TEX_NEW
 	VKMTL_TEX_VIEW = 22,
+	// Allocate a fresh shared RGBA8/BGRA8 plane. No request fd; seq must be nonzero.
+	// {u64 id, u32 width,height,pixelFormat,usage, u64 bytesPerRow} -> as TEX_NEW,
+	// with one initialized memfd attached to the success reply header via SCM_RIGHTS.
+	VKMTL_TEX_ALLOC_SURFACE = 23,
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError),
 	//  double gpuStart, double gpuEnd}
