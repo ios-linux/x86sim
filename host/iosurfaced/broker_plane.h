@@ -128,9 +128,20 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical) {
 	    st->elementWidth != 1 || st->elementHeight != 1 ||
 	    st->bytesPerRow < (uint64_t)st->width * st->bytesPerElement || st->bytesPerRow % st->bytesPerElement ||
 	    logical < span || logical > UINT32_MAX || logical - span >= (size_t)getpagesize() || !connectGPU()) return false;
+	// llvmpipe lays out an uncompressed 2D image in four-row raster blocks.
+	// Reserve its final partial block before publication. IOSurfaceAllocSize
+	// and the buffer exposed to the client still describe the logical bytes.
+	size_t mapped = s->mapsize;
+	uint64_t pg = (size_t)getpagesize();
+	uint64_t extraRows = (4u - st->height % 4u) % 4u;
+	uint64_t imageBytes = span + extraRows * st->bytesPerRow;
+	uint64_t padded = (imageBytes + pg - 1) & ~(pg - 1);
+	// Respect the broker's maximum buffer length and mapped-tail limit.
+	if (padded > mapped && padded <= (1ull << 31) && padded - logical < 65536)
+		mapped = (size_t)padded;
 	uint64_t id = nextGPUObject++;
 	struct { uint64_t id; uint32_t w, h, format, usage; uint64_t pitch, logical, mapped; } request =
-	    {id, st->width, st->height, format, 5, st->bytesPerRow, logical, s->mapsize};
+	    {id, st->width, st->height, format, 5, st->bytesPerRow, logical, mapped};
 	int fd = -1;
 	int32_t status = -1;
 	if (!sendGPU(VKMTL_TEX_ALLOC_SURFACE, id, &request, sizeof(request)) || !receivePlane(id, &fd, &status)) {
@@ -141,17 +152,18 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical) {
 	if (status) return false;
 	struct stat info;
 	void* map = MAP_FAILED;
-	if (!fstat(fd, &info) && info.st_size == (off_t)s->mapsize)
-		map = mmap(NULL, s->mapsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	xpc_object_t memory = map == MAP_FAILED ? NULL : xpc_shmem_create(map, s->mapsize);
-	bool ok = memory && sameBacking(memory, fd, s->mapsize);
+	if (!fstat(fd, &info) && info.st_size == (off_t)mapped)
+		map = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	xpc_object_t memory = map == MAP_FAILED ? NULL : xpc_shmem_create(map, mapped);
+	bool ok = memory && sameBacking(memory, fd, mapped);
 	close(fd);
 	if (!ok) {
 		if (memory) xpc_release(memory);
-		if (map != MAP_FAILED) munmap(map, s->mapsize);
+		if (map != MAP_FAILED) munmap(map, mapped);
 		releaseGPU(id);
 		return false;
 	}
+	s->mapsize = mapped;
 	s->mem = map;
 	s->memory = memory;
 	s->gpuObject = id;
