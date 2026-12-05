@@ -1536,7 +1536,7 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		w.clip = CGRectIntersection(w.screen, place(&w, to_screen(wins[i], [wins[i] bounds])));
 		walk(&w, wins[i], 0, nil);
 	}
-	if (w.budget < 0 || w.partial) d[@"partial"] = @YES;
+	d[@"partial"] = (w.budget < 0 || w.partial) ? @YES : @NO;
 	if (w.focus) d[@"focus"] = hex(w.focus);
 	if (w.pixels.count) d[@"pixels"] = w.pixels;
 	if (w.focus_item) {
@@ -1790,21 +1790,21 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	NSDictionary* ack = @{ @"inserted": @YES, @"pid": @(getpid()), @"oid": hex(r), @"expected_oid": oid };
 #if SIMAX_WEB
 	if ([target isKindOfClass:WKWebView.class]) {
-		if (![req[@"mode"] isEqual:@"web"] || obj_secure_signal(r) == 1) { reply(rejected()); return; }
+		if (![req[@"mode"] isEqual:@"web"] || [req[@"submit"] boolValue] || obj_secure_signal(r) == 1) { reply(rejected()); return; }
 		if (@available(iOS 14.0, *)) {
 			NSDictionary* frames = objc_getAssociatedObject(target, &web_frame_map_key);
 			id frame = frames[oid];
 			NSString* key = [oid substringFromIndex:([hex(target) length] + 1)];
-			NSString* js = @"const e=document.activeElement, s=window.__simax;"
-				"if (!document.hasFocus() || !e || !s || !s.ids.has(e) || key!=='dom:'+s.tag+'.'+s.ids.get(e)) return false;"
+			NSString* js = @"const e=document.activeElement, s=window.__simax; const plain=()=>{"
+				"if (!document.hasFocus() || document.activeElement!==e || !e || !s || !s.ids.has(e) || key!=='dom:'+s.tag+'.'+s.ids.get(e)) return false;"
 				"if (e.closest('[aria-readonly=true],[aria-disabled=true],[role=securefield]') || "
 				"['new-password','current-password'].some(t=>(e.autocomplete||'').split(' ').includes(t)) || "
 				"e.disabled || e.readOnly || e.matches(':disabled') || "
 				"getComputedStyle(e).webkitTextSecurity!=='none') return false;"
 				"const input=e instanceof HTMLInputElement, area=e instanceof HTMLTextAreaElement;"
 				"if (!area && !(input && ['text','search','tel','url','email'].includes(e.type)) && !(!input && e.isContentEditable)) return false;"
-				"if (check) return true;"
-				"if (enter && input) { if (e.form) e.form.requestSubmit(); return true; }"
+				"return true; }; if (!plain()) return false; if (check) return 'plain';"
+				"const input=e instanceof HTMLInputElement, area=e instanceof HTMLTextAreaElement;"
 				"if (!area && !input && e.isContentEditable) {"
 				" const sel=getSelection(); if (!sel || !sel.rangeCount) return false;"
 				" const range=sel.getRangeAt(0); if (!e.contains(range.commonAncestorContainer)) return false;"
@@ -1815,11 +1815,14 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 				"if (e.selectionStart!==null) e.setRangeText(text,start,end,'end');"
 				"else e.value=e.value.slice(0,start)+text+e.value.slice(end); }"
 				"e.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertText',data:text}));"
-				"return true;";
+				"return plain()?'plain':'protected';";
 			[(WKWebView*)target callAsyncJavaScript:js arguments:@{ @"key":key, @"text":text,
-				@"clear":req[@"clear"], @"check":req[@"check"] ?: @NO, @"enter":req[@"submit"] ?: @NO } inFrame:frame == NSNull.null ? nil : frame
+				@"clear":req[@"clear"], @"check":req[@"check"] ?: @NO } inFrame:frame == NSNull.null ? nil : frame
 				inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError* err) {
-					reply(err ? @{} : ([result isEqual:@YES] ? ack : rejected()));
+					if (err || !([result isEqual:@"plain"] || [result isEqual:@"protected"])) { reply(rejected()); return; }
+					NSMutableDictionary* response = [ack mutableCopy];
+					response[@"protected"] = (![result isEqual:@"plain"] || !active_input(r) || obj_secure_signal(r) == 1) ? @YES : @NO;
+					reply(response);
 				}];
 			return;
 		}
@@ -1838,7 +1841,12 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	if (!valid() || (secure && [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound)) {
 		reply(rejected()); return;
 	}
-	if ([req[@"check"] boolValue]) { reply(ack); return; }
+	if ([req[@"check"] boolValue]) {
+		NSMutableDictionary* check = [ack mutableCopy];
+		check[@"protected"] = @(secure);
+		reply(check);
+		return;
+	}
 	if ([req[@"clear"] boolValue]) {
 		if (![writer conformsToProtocol:@protocol(UITextInput)]) { reply(rejected()); return; }
 		id<UITextInput> input = (id<UITextInput>)writer;
@@ -1848,7 +1856,9 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	} else {
 		[(id<UIKeyInput>)writer insertText:text];
 	}
-	reply(ack);
+	NSMutableDictionary* response = [ack mutableCopy];
+	response[@"protected"] = (secure || !valid()) ? @YES : @NO;
+	reply(response);
 }
 
 static NSDictionary* type_text(NSDictionary* req) {

@@ -219,7 +219,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub busy: Vec<String>,
     /// At least one foreground tree was unavailable or partial during this collection.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip)]
     pub foreground_incomplete: bool,
     /// the front app's interface orientation as a turn of the panel (0 portrait, 90, 180, 270): `screen` and points
     /// given to tap / swipe are in it
@@ -1118,7 +1118,8 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
             continue;
         }
         snap.foreground_incomplete |= !valid_receiver_elements(&v["elements"])
-            || v.get("partial").is_some_and(|flag| flag.as_bool() != Some(false));
+            || v["partial"].as_bool() != Some(false)
+            || v.get("web_pending").is_some_and(|n| n.as_u64() != Some(0));
         let proc_space = geo.space(&v);
         let pid = v["pid"].as_u64().unwrap_or(0) as u32;
         // the focus (tvOS): the active process's focused item
@@ -2147,20 +2148,12 @@ pub(crate) fn type_text_checked(inst: &Instance, text: &str, clear: bool, submit
         for c in text.chars() {
             let crate::keymap::Stroke { usage: u, shift } = crate::keymap::us_stroke(c).ok_or_else(|| anyhow!("no US key for {c:?} (type without keys)"))?;
             check()?;
-            if shift {
-                h.key(true, 225);
-            }
-            h.key(true, u);
-            h.key(false, u);
-            if shift {
-                h.key(false, 225);
-            }
+            h.checked_stroke(u, shift)?;
             std::thread::sleep(Duration::from_millis(20));
         }
         if submit {
             check()?;
-            h.key(true, 0x28);
-            h.key(false, 0x28);
+            h.checked_stroke(0x28, false)?;
         }
         return Ok(outcome(inst, format!("typed {} keys", text.chars().count()), before, after));
     }
@@ -2197,8 +2190,7 @@ pub(crate) fn type_text_checked(inst: &Instance, text: &str, clear: bool, submit
                 }
                 let h = h.get_or_insert_with(|| Hid::new(&inst.sock));
                 check()?;
-                h.key(true, 0x28);
-                h.key(false, 0x28);
+                h.checked_stroke(0x28, false)?;
                 // the Return goes through backboardd to the app's event queue and the next text through simax to its
                 // main queue: the app handles the key (~0.1 s, ~0.25 s on a busy host) before the next text or the
                 // screen after it, with room for a slow app
@@ -2860,6 +2852,12 @@ pub fn keyboard(inst: &Instance, what: &str, how: &str, after: After) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_completeness_is_private() {
+        let scene = Snapshot { foreground_incomplete: true, ..Default::default() };
+        assert!(serde_json::to_value(scene).unwrap().get("foreground_incomplete").is_none());
+    }
 
     #[test]
     fn truncated_or_malformed_editor_rows_cannot_establish_ownership() {

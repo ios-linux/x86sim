@@ -113,7 +113,7 @@ fn target_has_focus(e: &El, f: &Value) -> bool {
 /// A field an engine reader in simax made (Unity's uGUI: key "unity:<instance id>"): its focus is the engine's, with
 /// no UIKit first responder; UIKit's and the web's fields keep the first-responder checks
 fn engine_field(e: &El) -> bool {
-    !e.web && e.key.as_deref().is_some_and(|k| k.starts_with("unity:"))
+    !e.web && e.key.as_deref().is_some_and(|k| k.starts_with("unity:") || k.starts_with("uitk:"))
 }
 
 /// Taps a target (ref, id:, text) and waits on frames until it has the focus. Answers the element and simax's
@@ -225,9 +225,9 @@ fn input_mode(e: &El, f: &Value) -> Result<&'static str> {
 }
 
 fn guarded_insert(e: &El, f: &Value, text: &str, clear: bool, submit: bool, keys: bool,
-                  send: impl FnOnce(&Value) -> Option<Value>) -> Result<()> {
+                  send: impl FnOnce(&Value) -> Option<Value>) -> Result<bool> {
     let mode = input_mode(e, f)?;
-    if (submit && mode != "web") || (mode == "secure" && (keys || text.contains(['\r', '\n']))) {
+    if submit || (mode == "secure" && (keys || text.contains(['\r', '\n']))) {
         bail!("requested key operation cannot be bound to this field");
     }
     let req = json!({"op":"insert_bound", "pid":e.pid, "oid":f["oid"], "expected_oid":e.oid,
@@ -236,13 +236,11 @@ fn guarded_insert(e: &El, f: &Value, text: &str, clear: bool, submit: bool, keys
     if reply["inserted"] == false { bail!("input rejected"); }
     if mode == "unity" {
         anyhow::ensure!(reply["inserted"] == true && reply["expected_oid"] == req["expected_oid"], "engine delivery outcome unknown");
-        return Ok(());
-    }
-    if reply["inserted"] != true || reply["pid"] != req["pid"] || reply["oid"] != req["oid"]
+    } else if reply["inserted"] != true || reply["pid"] != req["pid"] || reply["oid"] != req["oid"]
         || reply["expected_oid"] != req["expected_oid"] {
         bail!("input delivery outcome unknown");
     }
-    Ok(())
+    Ok(mode == "secure" || reply["protected"].as_bool() != Some(false))
 }
 
 fn route_untargeted<T>(snap: &Snapshot, focus: impl FnOnce(&El) -> Option<Value>,
@@ -290,29 +288,31 @@ fn protected_reply(e: &El, text: &str) -> Outcome {
 }
 
 fn deliver_plain(mode: &str, text: &str, clear: bool, submit: bool, keys: bool,
-                 mut step: impl FnMut(&str, bool, bool) -> Result<()>,
-                 mut key: impl FnMut(Option<char>, bool) -> Result<()>) -> Result<()> {
-    if mode == "unity" {
-        anyhow::ensure!(!keys && !submit && !text.contains('\n'), "unsupported engine key operation");
-        step(text, clear, false)?;
-    } else {
-        for action in ax::type_steps(text, clear, submit) {
-            match action {
-                ax::TypeStep::Text { text, clear } if keys => {
-                    if clear { step("", true, false)?; }
-                    for c in text.chars() {
-                        key(Some(c), true)?;
-                    }
+                 mut step: impl FnMut(&str, bool) -> Result<bool>,
+                 mut key: impl FnMut(Option<char>, bool) -> Result<()>) -> Result<bool> {
+    let actions = ax::type_steps(text, clear, submit);
+    let mut redact = keys;
+    for (i, action) in actions.iter().enumerate() {
+        match *action {
+            ax::TypeStep::Text { text, clear } if keys => {
+                if clear && step("", true)? {
+                    if !text.is_empty() || i + 1 < actions.len() { return Err(ProtectedDeliveryError.into()); }
                 }
-                ax::TypeStep::Text { text, clear } => step(text, clear, false)?,
-                ax::TypeStep::Return if mode == "web" && !keys => step("\n", false, true)?,
-                ax::TypeStep::Return => {
-                    key(None, keys)?;
+                for c in text.chars() { key(Some(c), true)?; }
+            }
+            ax::TypeStep::Text { text, clear } => {
+                if step(text, clear)? {
+                    if i + 1 < actions.len() { return Err(ProtectedDeliveryError.into()); }
+                    redact = true;
                 }
+            }
+            ax::TypeStep::Return => {
+                key(None, keys || mode == "web")?;
+                redact = true;
             }
         }
     }
-    Ok(())
+    Ok(redact)
 }
 
 fn type_result(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<(Outcome, bool)> {
@@ -323,29 +323,38 @@ fn type_result(inst: &Instance, target: Option<&str>, text: &str, clear: bool, s
         if mode == "secure" {
             return deliver_protected(e, f, text, clear, submit, keys, send);
         }
-        let mut grant = Some(f.clone());
-        let step = |data: &str, clear: bool, enter: bool| -> Result<()> {
+        // A leading Return consumes a fresh grant during its key check.
+        let mut grant = (!text.starts_with('\n') || clear).then(|| f.clone());
+        let step = |data: &str, clear: bool| -> Result<bool> {
             let fresh = grant.take().or_else(|| focus_for(inst, e)).ok_or_else(|| anyhow::anyhow!("focus changed"))?;
             anyhow::ensure!(input_mode(e, &fresh)? == mode && fresh["oid"] == f["oid"], "input changed");
-            guarded_insert(e, &fresh, data, clear, enter, false, send)
+            guarded_insert(e, &fresh, data, clear, false, false, send).map_err(|_| anyhow::Error::new(ProtectedDeliveryError))
         };
-        deliver_plain(mode, text, clear, submit, keys, step, |c, hardware| {
+        let redact = deliver_plain(mode, text, clear, submit, keys, step, |c, hardware| {
             let chars = c.map(|c| c.to_string()).unwrap_or_default();
+            anyhow::ensure!(crate::health::probe_socket(&inst.sock, Duration::from_millis(500)).ready(), "keyboard unavailable");
             ax::type_text_checked(inst, &chars, false, c.is_none(), hardware, After::None, || {
                 let scene = ax::snapshot(inst, SnapOpts::default()).map_err(|_| anyhow::anyhow!("key ownership unknown"))?;
-                let current = scene.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid && x.role == e.role && x.web == e.web)
+                let current = scene.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid && x.role == e.role && x.key == e.key && x.web == e.web)
                     .ok_or_else(|| anyhow::anyhow!("key destination changed"))?;
                 anyhow::ensure!(!scene.foreground_incomplete && !scene.overlay && !scene.locked && current.enabled
+                    && scene.front.iter().find(|b| b.as_str() != "com.apple.InputUI") == Some(&e.app)
                     && !current.covered && !current.offscreen && current.focused
                     && !scene.elements.iter().any(|x| x.focused && editor(x) && (x.pid != e.pid || x.oid != e.oid)),
                     "key ownership unknown");
                 let fresh = focus_for(inst, current).ok_or_else(|| anyhow::anyhow!("key destination lost focus"))?;
                 anyhow::ensure!(fresh["oid"] == f["oid"] && input_mode(e, &fresh)? == mode, "key destination changed");
-                guarded_insert(e, &fresh, "", false, false, true, send)
+                anyhow::ensure!(!guarded_insert(e, &fresh, "", false, false, true, send)?, "key destination protected");
+                Ok(())
             })
-                .map(|_| ()).map_err(|_| anyhow::anyhow!("key delivery failed"))
+                .map_err(|_| anyhow::anyhow!("key delivery failed"))?;
+            if hardware && c.is_none() {
+                // The OS dispatches the key asynchronously. Let its handler run before binding the next chunk.
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(())
         })?;
-        if keys {
+        if redact {
             let mut reply = protected_reply(e, text);
             if submit || text.contains('\n') { reply.did.push_str(", Return pressed"); }
             return Ok((reply, true));
@@ -594,7 +603,8 @@ pub fn fill(inst: &Instance, fields: &[FillField], submit: &Submit, after: After
     match submit {
         Submit::None => {}
         Submit::Return => {
-            type_into(inst, None, "", false, true, false, After::None).map_err(|_| anyhow::anyhow!("fill Return failed"))?;
+            let (_, sensitive) = type_result(inst, None, "", false, true, false, After::None).map_err(|_| anyhow::anyhow!("fill Return failed"))?;
+            protected |= sensitive;
             done.push("Return pressed".into());
         }
         Submit::Tap(t) => {
@@ -1083,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn two_missing_owner_probes_block_a_bindable_editor_and_protected_replies_never_attach_a_tree() {
+    fn incomplete_owners_block_a_bindable_editor_and_final_insert_privacy_controls_attachments() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -1102,10 +1112,9 @@ mod tests {
         for sock in [&live, &missing] { std::fs::write(sock.with_extension("fg"), b"app").unwrap(); }
         let secret = "private-input-marker";
         let receiver = std::thread::spawn(move || {
-            // Two blocked writes only collect trees. Once the owner withdraws its marker,
-            // complete a plain write, then protected writes with both after modes.
-            for (round, secure) in [false, false, false, true, true].into_iter().enumerate() {
-                let ops: &[&str] = if round < 2 { &["tree"] } else { &["tree", "focus", "insert_bound"] };
+            // A missing, refused, legacy or malformed peer blocks typing before the focus request.
+            for (round, secure) in [false, false, false, false, false, false, false, true, true, false, false].into_iter().enumerate() {
+                let ops: &[&str] = if round < 6 { &["tree"] } else { &["tree", "focus", "insert_bound"] };
                 for &op in ops {
                     let (mut stream, _) = listener.accept().unwrap();
                     let mut line = String::new();
@@ -1114,12 +1123,12 @@ mod tests {
                     assert_eq!(req["op"], op);
                     let role = if secure { "securefield" } else { "textfield" };
                     let reply = match op {
-                        "tree" => json!({"bundle":"app","pid":42,"state":"active","screen":[100,200],"elements":[
+                        "tree" => json!({"bundle":"app","pid":42,"state":"active","partial":false,"screen":[100,200],"elements":[
                             {"oid":"x","role":role,"focused":true,"frame":[0,0,50,20]},
                             {"oid":"mirror","role":"text","focused":false,"label":secret,"frame":[0,60,50,20]}]}),
                         "focus" => json!({"kind":role,"privacy":if secure {"secure"} else {"plain"}, "pid":42,
                             "focused":true,"text_input":true,"expected_oid":"x","oid":"x","input_binding":"grant"}),
-                        _ => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","value":secret}),
+                        _ => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","protected":secure || round >= 9,"value":secret}),
                     };
                     writeln!(stream, "{reply}").unwrap();
                 }
@@ -1132,10 +1141,31 @@ mod tests {
             assert!(!error.to_string().contains(secret));
             assert!(missing.with_extension("fg").exists());
         }
+        // The other active owner used to disappear when its empty tree carried no capability.
+        std::fs::remove_file(&missing).unwrap();
+        let old = UnixListener::bind(&missing).unwrap();
+        let owner = std::thread::spawn(move || {
+            for flags in [json!({}), json!({"partial":"false"}), json!({"partial":true}),
+                          json!({"partial":false,"web_pending":"0"})] {
+                let (mut stream, _) = old.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "tree");
+                let mut answer = json!({"bundle":"old","pid":43,"state":"active","elements":[]});
+                answer.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        for _ in 0..4 {
+            let error = type_into(&inst, None, secret, false, false, false, After::Full).unwrap_err();
+            assert!(error.to_string().contains("foreground input ownership"));
+        }
+        owner.join().unwrap();
         std::fs::remove_file(missing.with_extension("fg")).unwrap();
         let plain = type_into(&inst, None, "ordinary", false, false, false, After::None).unwrap();
         assert!(plain.did.contains("ordinary"));
-        for after in [After::Full, After::Diff] {
+        // Initially secure, then initially plain with a protected final insert acknowledgment.
+        for after in [After::Full, After::Diff, After::Full, After::Diff] {
             let reply = type_into(&inst, None, secret, false, false, false, after).unwrap();
             assert!(reply.screen.is_none() && reply.diff.is_none());
             assert!(!reply.text().contains(secret));
@@ -1178,30 +1208,56 @@ mod tests {
         e.focused = true;
         e.key = Some("unity:123".into());
         let focus = json!({"kind":"engine","pid":e.pid,"expected_oid":e.oid});
-        deliver_plain("unity", "Ada", true, false, false, |text, clear, enter| {
-            guarded_insert(&e, &focus, text, clear, enter, false, |req| {
+        deliver_plain("unity", "Ada", true, false, false, |text, clear| {
+            guarded_insert(&e, &focus, text, clear, false, false, |req| {
                 assert_eq!(req["component"], "unity:123");
                 assert_eq!(req["text"], "Ada");
                 assert_eq!(req["clear"], true);
                 Some(json!({"inserted":true,"expected_oid":e.oid}))
             })
         }, |_, _| panic!("unbound engine write")).unwrap();
-        for (mode, hardware) in [("web", false), ("plain", false), ("web", true), ("plain", true)] {
+        e.key = Some("uitk:17.0.1".into());
+        let mut toolkit = scene.clone();
+        toolkit.front = vec![e.app.clone()];
+        toolkit.elements = vec![e.clone()];
+        let mode = route_untargeted(&toolkit, |_| Some(focus.clone()), |row, grant| input_mode(row, grant)).unwrap();
+        assert_eq!(mode, "unity");
+        let protected = guarded_insert(&e, &focus, "", false, false, true, |req| {
+            assert_eq!(req["component"], "uitk:17.0.1");
+            assert_eq!(req["check"], true);
+            Some(json!({"inserted":true,"expected_oid":e.oid,"protected":false}))
+        }).unwrap();
+        assert!(!protected);
+        for (mode, hardware) in [("web", false), ("plain", false), ("unity", false), ("web", true), ("plain", true), ("unity", true)] {
             let mut steps = Vec::new();
             let mut keys = Vec::new();
-            deliver_plain(mode, "a\n", false, true, hardware, |s, _, enter| {
-                steps.push((s.to_owned(), enter));
-                Ok(())
+            deliver_plain(mode, "a\n", false, true, hardware, |s, _| {
+                steps.push(s.to_owned());
+                Ok(false)
             }, |c, hid| { keys.push((c, hid)); Ok(()) }).unwrap();
             if hardware {
                 assert_eq!(keys, vec![(Some('a'), true), (None, true), (None, true)]);
                 assert!(steps.is_empty());
-            } else if mode == "web" {
-                assert!(keys.is_empty());
-                assert_eq!(steps, vec![("a".to_string(), false), ("\n".to_string(), true), ("\n".to_string(), true)]);
             } else {
-                assert_eq!(keys, vec![(None, false), (None, false)]);
+                assert_eq!(steps, vec!["a"]);
+                assert_eq!(keys, vec![(None, mode == "web"); 2]);
             }
+        }
+    }
+
+    #[test]
+    fn uncertain_final_privacy_redacts_and_stops_following_steps() {
+        let scene = secure_scene();
+        let e = scene.get("e13").unwrap();
+        let f = json!({"pid":e.pid,"focused":true,"text_input":true,"oid":e.oid,
+                       "expected_oid":e.oid,"kind":"textfield","privacy":"plain","input_binding":"grant"});
+        for protected in [Value::Null, json!("false"), json!(true)] {
+            let step = |s: &str, clear| guarded_insert(e, &f, s, clear, false, false, |_| {
+                Some(json!({"inserted":true,"pid":e.pid,"oid":e.oid,"expected_oid":e.oid,"protected":protected}))
+            });
+            assert!(deliver_plain("plain", "x", false, false, false, step, |_, _| unreachable!()).unwrap());
+            let err = deliver_plain("plain", "x", false, true, false, step, |_, _| unreachable!()).unwrap_err();
+            assert!(err.is::<ProtectedDeliveryError>());
         }
     }
 
