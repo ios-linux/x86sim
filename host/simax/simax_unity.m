@@ -643,8 +643,13 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			if (kb) u_call(kb, "set_text", 1, NULL, a, NULL);
 			Obj* ev = u_get(f, "onEndEdit");
 			if (ev) u_call(ev, "Invoke", 1, NULL, a, NULL);
-			return @{ @"typed": @(t.length), @"field": [NSString stringWithFormat:@"%s.%s", fields[i][0], fields[i][1]],
-				@"value": u_str(u_get(f, "text")) ?: @"" };
+			BOOL pwd = (u_i32(u_get(f, "contentType"), 0) == 7);  // ContentType.Password
+			NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{
+				@"typed": @(t.length),
+				@"field": [NSString stringWithFormat:@"%s.%s", fields[i][0], fields[i][1]],
+			}];
+			if (!pwd) r[@"value"] = u_str(u_get(f, "text")) ?: @"";
+			return r;
 		}
 	}
 	// UI Toolkit: the focused element of a document's panel, when it is a text field
@@ -660,7 +665,13 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			BOOL ok = NO;
 			u_call(fe, "set_value", 1, NULL, a, &ok);   // a ChangeEvent, as typing sends
 			if (!ok) return @{ @"error": @"the UI Toolkit text field did not take the text" };
-			return @{ @"typed": @(t.length), @"field": @"UnityEngine.UIElements.TextField", @"value": u_str(u_get(fe, "value")) ?: @"" };
+			BOOL pwd = u_b(u_get(fe, "isPasswordField"), NO);
+			NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{
+				@"typed": @(t.length),
+				@"field": @"UnityEngine.UIElements.TextField",
+			}];
+			if (!pwd) r[@"value"] = u_str(u_get(fe, "value")) ?: @"";
+			return r;
 		}
 	return nil;
 }

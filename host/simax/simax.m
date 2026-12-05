@@ -141,7 +141,115 @@ static BOOL is(id o, NSString* cls) {
 // a view's rect in screen points (UIKit's accessibility conversion: the coordinates accessibilityFrame uses)
 static CGRect to_screen(UIView* v, CGRect r) { return UIAccessibilityConvertFrameToScreenCoordinates(r, v); }
 
-static NSString* role_of(id e, uint64_t t) {
+// Input privacy classification before reading any element/field value:
+//   0 = plain (safe to read value)
+//   1 = secure (confirmed secure text entry -> role "securefield", never read/emit value)
+//   2 = unknownInput (text-entry proxy with no verifiable privacy signal -> never read/emit value)
+static int obj_secure_signal(id o) {
+	if (!o) return -1;
+	@try {
+		if ([o respondsToSelector:@selector(isSecureTextEntry)]) {
+			return ((BOOL(*)(id, SEL))objc_msgSend)(o, @selector(isSecureTextEntry)) ? 1 : 0;
+		}
+		SEL alt = NSSelectorFromString(@"secureTextEntry");
+		if (alt && [o respondsToSelector:alt]) {
+			return ((BOOL(*)(id, SEL))objc_msgSend)(o, alt) ? 1 : 0;
+		}
+	} @catch (id ex) {
+		return 1;  // fail closed on exception
+	}
+	return -1;
+}
+
+static int view_subtree_secure_signal(UIView* root, CGRect target_rect) {
+	if (!root || CGRectIsEmpty(target_rect)) return -1;
+	double best_iou = 0.0;
+	int best_sig = -1;
+	NSMutableArray* q = [NSMutableArray arrayWithObject:root];
+	for (int n = 0; q.count && n < 512; n++) {
+		UIView* v = q[0];
+		[q removeObjectAtIndex:0];
+		if (v.hidden || v.alpha < 0.01) continue;
+		int sig = obj_secure_signal(v);
+		if (sig >= 0) {
+			CGRect vf = to_screen(v, v.bounds);
+			CGRect inter = CGRectIntersection(vf, target_rect);
+			double ai = CGRectIsNull(inter) ? 0.0 : inter.size.width * inter.size.height;
+			double av = vf.size.width * vf.size.height;
+			double at = target_rect.size.width * target_rect.size.height;
+			double au = av + at - ai;
+			double iou = au > 0.0 ? (ai / au) : 0.0;
+			if (iou > 0.5) {
+				if (sig == 1) return 1;  // fail closed if any matching backing input is secure
+				if (iou > best_iou) {
+					best_iou = iou;
+					best_sig = sig;
+				}
+			}
+		}
+		for (UIView* sub in v.subviews) {
+			if (q.count < 1024) [q addObject:sub];
+		}
+	}
+	return best_sig;
+}
+
+int simax_input_privacy(id e, uint64_t t) {
+	if (!e) return 0;
+	// 1. Direct signal on the element itself is authoritative.
+	int direct = obj_secure_signal(e);
+	if (direct == 1) return 1;
+	if (direct == 0) return 0;
+
+	// 2. Walk bounded accessibilityContainer + superview chain ONLY to detect positive secure signals
+	//    (an unrelated plain ancestor must never authorize reading a proxy's value).
+	NSMutableSet* seen = [NSMutableSet set];
+	id o = e;
+	for (int i = 0; i < 24 && o; i++) {
+		NSValue* key = [NSValue valueWithPointer:(__bridge void*)o];
+		if ([seen containsObject:key]) break;
+		[seen addObject:key];
+		if (o != e && obj_secure_signal(o) == 1) return 1;
+		if ([o isKindOfClass:[UIView class]]) break;
+		@try {
+			o = [o respondsToSelector:@selector(accessibilityContainer)] ? [o accessibilityContainer] : nil;
+		} @catch (id ex) {
+			o = nil;
+		}
+	}
+	UIView* base = [o isKindOfClass:[UIView class]] ? (UIView*)o : nil;
+	for (UIView* p = base; p && seen.count < 48; p = p.superview) {
+		NSValue* key = [NSValue valueWithPointer:(__bridge void*)p];
+		if (![seen containsObject:key]) {
+			[seen addObject:key];
+			if (p != e && obj_secure_signal(p) == 1) return 1;
+		}
+	}
+	// 3. For recognized text-input elements (including unfocused SwiftUI SecureField/TextField proxies),
+	//    require a high-IoU (> 0.5) backing input view match before treating as plain; otherwise unknownInput (2).
+	BOOL is_text_input = (t & kTraitTextEntry) != 0 || (t & UIAccessibilityTraitSearchField) != 0 ||
+		is(e, @"UITextField") || is(e, @"UITextView");
+	if (is_text_input) {
+		CGRect rf = CGRectZero;
+		@try { rf = [e accessibilityFrame]; } @catch (id ex) { rf = CGRectZero; }
+		UIView* search_root = base ?: ([e isKindOfClass:[UIView class]] ? (UIView*)e : nil);
+		if (search_root) {
+			int sig = view_subtree_secure_signal(search_root, rf);
+			if (sig == 1) return 1;
+			if (sig == 0) return 0;
+		}
+		if (search_root.window && search_root != search_root.window) {
+			int sig = view_subtree_secure_signal(search_root.window, rf);
+			if (sig == 1) return 1;
+			if (sig == 0) return 0;
+		}
+		return 2;  // unresolved text input: omit value safely
+	}
+	return 0;
+}
+
+static NSString* role_of(id e, uint64_t t, int privacy) {
+	if (privacy == 1) return @"securefield";
 	if ((t & UIAccessibilityTraitSearchField) || (t & kTraitTextEntry) || is(e, @"UITextField") ||
 	    (is(e, @"UITextView") && [[e valueForKey:@"editable"] boolValue]))
 		return (t & UIAccessibilityTraitSearchField) ? @"searchfield" : @"textfield";
@@ -291,10 +399,12 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 	if (!on && !w->all) return;
 	uint64_t t = 0;
 	NSString *label = nil, *value = nil, *ident = nil, *hint = nil;
+	int privacy = 0;
 	@try {
 		t = [e accessibilityTraits];
+		privacy = simax_input_privacy(e, t);
 		label = str([e accessibilityLabel]);
-		value = str([e accessibilityValue]);
+		if (privacy == 0) value = str([e accessibilityValue]);
 		hint = str([e accessibilityHint]);
 		if ([e respondsToSelector:@selector(accessibilityIdentifier)]) ident = str([e accessibilityIdentifier]);
 	} @catch (id ex) {
@@ -306,10 +416,10 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 		@try { shown = str([e valueForKey:@"text"]); } @catch (id ex) { shown = nil; }
 		if (shown && (!label || ![label hasPrefix:shown])) label = shown;
 	}
-	NSString* role = role_of(e, t);
+	NSString* role = role_of(e, t, privacy);
 	if ([role isEqualToString:@"element"] && [NSStringFromClass([e class]) hasSuffix:@"IconView"]) role = @"icon";
 	if (!label && !value && !ident && [role isEqualToString:@"element"]) return;  // nothing to say, nothing to act on
-	if ([role isEqualToString:@"textfield"] || [role isEqualToString:@"searchfield"]) {
+	if ([role isEqualToString:@"textfield"] || [role isEqualToString:@"searchfield"] || [role isEqualToString:@"securefield"]) {
 		// a field's placeholder: its label when it has none
 		if (!label && [e respondsToSelector:@selector(placeholder)]) label = str([e placeholder]);
 	}
@@ -537,8 +647,10 @@ static NSString* const kDomWalker = @
 	"        let rl = r0; let label = name(el);"
 	"        if (!rl) { const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').replace(/\\s+/g, ' ').trim();"
 	"          if (own.length > 1) { rl = 'text'; label = own; } }"
-	"        if (rl) { const e = { role: rl, label: (label || '').replace(/\\s+/g, ' ').trim().slice(0, 300), x: r.left, y: r.top, w: r.width, h: r.height, key: key(el) };"
-	"          if (el.id) e.id = el.id; if ('value' in el && rl !== 'button' && el.value !== undefined && el.value !== '') e.value = String(el.value).slice(0, 300);"
+	"        if (rl) { const isPwd = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';"
+	"          if (isPwd) rl = 'securefield';"
+	"          const e = { role: rl, label: (label || '').replace(/\\s+/g, ' ').trim().slice(0, 300), x: r.left, y: r.top, w: r.width, h: r.height, key: key(el) };"
+	"          if (el.id) e.id = el.id; if (!isPwd && 'value' in el && rl !== 'button' && el.value !== undefined && el.value !== '') e.value = String(el.value).slice(0, 300);"
 	"          if (el.disabled) e.enabled = false; if (el.checked) e.selected = true; if (document.activeElement === el) e.focused = true;"
 	"          if (rl === 'link') e.href = el.href; out.push(e);"
 	"          if (r0 && rl !== 'text' && rl !== 'heading') skip = true; }"
@@ -1089,19 +1201,19 @@ static NSString* text_of(UIView* v) { @try { return str([v valueForKey:@"text"])
 // the labels that draw an element's text: the element itself (a label, field, text view), a button's title, else the
 // visible labels inside it (a table cell's title and detail)
 static NSArray<UIView*>* text_views(UIView* v) {
-	if (!v) return @[];
+	if (!v || simax_input_privacy(v, 0) != 0) return @[];
 	if (is(v, @"UILabel") || is(v, @"UITextField") || is(v, @"UITextView")) return @[ v ];
 	if (is(v, @"UIButton")) {
 		UIView* tl = nil;
 		@try { tl = [v valueForKey:@"titleLabel"]; } @catch (id ex) { tl = nil; }
-		if (tl && !tl.hidden && text_of(tl)) return @[ tl ];
+		if (tl && !tl.hidden && simax_input_privacy(tl, 0) == 0 && text_of(tl)) return @[ tl ];
 	}
 	NSMutableArray* found = [NSMutableArray array];
 	NSMutableArray* q = [NSMutableArray arrayWithObject:v];
 	for (int n = 0; q.count && n < 80 && found.count < 6; n++) {
 		UIView* x = q[0];
 		[q removeObjectAtIndex:0];
-		if (x != v && view_hidden(x)) continue;
+		if (x != v && (view_hidden(x) || simax_input_privacy(x, 0) != 0)) continue;
 		if (x != v && is(x, @"UILabel") && text_of(x)) { [found addObject:x]; continue; }
 		[q addObjectsFromArray:x.subviews];
 	}
@@ -1199,8 +1311,9 @@ static void more_of(Walk* w, id e, uint64_t t, NSMutableDictionary* d) {
 			if ([ev isKindOfClass:[UIControl class]]) m[@"tap"] = @"control";
 			else if (gesture_tap(ev)) m[@"tap"] = @"gesture";
 		}
-		// the text it draws: font, color, Dynamic Type, cut off
-		UIView* tv0 = [e isKindOfClass:[UIView class]] ? e : ([NSStringFromClass([v class]) containsString:@"Cell"] ? v : nil);
+		// the text it draws: font, color, Dynamic Type, cut off (skip protected inputs so no secret text leaks)
+		int priv = simax_input_privacy(e, t);
+		UIView* tv0 = priv == 0 ? ([e isKindOfClass:[UIView class]] ? e : ([NSStringFromClass([v class]) containsString:@"Cell"] ? v : nil)) : nil;
 		NSArray* tvs = text_views(tv0);
 		if (tvs.count) {
 			UIView* tv = tvs[0];
@@ -1221,7 +1334,7 @@ static void more_of(Walk* w, id e, uint64_t t, NSMutableDictionary* d) {
 			m[@"text_class"] = NSStringFromClass([tv class]);
 		}
 	} @catch (id ex) {
-		m[@"error"] = [ex description] ?: @"?";
+		m[@"error"] = simax_input_privacy(e, t) == 0 ? ([ex description] ?: @"?") : @"protected";
 	}
 	d[@"more"] = m;
 }
@@ -1466,6 +1579,7 @@ static NSDictionary* type_text(NSDictionary* req) {
 	if (u) return u;
 	UIResponder* r = first_responder();
 	if (!r || ![r conformsToProtocol:@protocol(UIKeyInput)]) return @{ @"error": @"no focused text field (tap one first)" };
+	int pre_priv = simax_input_privacy(r, 0);
 	id<UIKeyInput> k = (id<UIKeyInput>)r;
 	if ([req[@"clear"] boolValue]) {
 		if (is(r, @"UITextField")) {
@@ -1482,7 +1596,7 @@ static NSDictionary* type_text(NSDictionary* req) {
 	if (t.length) [k insertText:t];
 	if ([req[@"submit"] boolValue]) [k insertText:@"\n"];
 	NSMutableDictionary* d = [NSMutableDictionary dictionaryWithDictionary:@{ @"typed": @(t.length), @"field": NSStringFromClass([r class]), @"oid": hex(r) }];
-	if (is(r, @"UITextField") && [r valueForKey:@"text"]) d[@"value"] = [r valueForKey:@"text"];
+	if (pre_priv == 0 && simax_input_privacy(r, 0) == 0 && is(r, @"UITextField") && [r valueForKey:@"text"]) d[@"value"] = [r valueForKey:@"text"];
 	return d;
 }
 
@@ -1625,16 +1739,23 @@ static NSDictionary* perform_action(NSDictionary* req) {
 	NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{ @"name": name }];
 	BOOL ok = NO;
 	NSString* by = nil;
+	uint64_t et = 0;
+	@try { et = [e accessibilityTraits]; } @catch (id ex) { et = 0; }
+	int epriv = simax_input_privacy(e, et);
 	if ([name isEqualToString:@"activate"]) {
 		ok = [e accessibilityActivate];
 		by = NSStringFromClass([e class]);
 	} else if ([name isEqualToString:@"increment"] || [name isEqualToString:@"decrement"]) {
-		if (!([e accessibilityTraits] & UIAccessibilityTraitAdjustable)) r[@"note"] = @"not adjustable (no adjustable trait): VoiceOver would not offer it";
-		NSString* before = str([e accessibilityValue]);
+		if (!(et & UIAccessibilityTraitAdjustable)) r[@"note"] = @"not adjustable (no adjustable trait): VoiceOver would not offer it";
+		NSString* before = epriv == 0 ? str([e accessibilityValue]) : nil;
 		if ([name isEqualToString:@"increment"]) [e accessibilityIncrement];
 		else [e accessibilityDecrement];
-		NSString* after = str([e accessibilityValue]);
-		ok = !(before == after || [before isEqualToString:after]);
+		if (epriv == 0) {
+			NSString* after = str([e accessibilityValue]);
+			ok = !(before == after || [before isEqualToString:after]);
+		} else {
+			ok = YES;
+		}
 		by = NSStringFromClass([e class]);
 	} else if ([name isEqualToString:@"scroll"]) {
 		NSDictionary* dirs = @{ @"up": @(UIAccessibilityScrollDirectionUp), @"down": @(UIAccessibilityScrollDirectionDown),
@@ -1742,10 +1863,12 @@ static NSDictionary* perform_action(NSDictionary* req) {
 	}
 	r[@"ok"] = @(ok);
 	if (by) r[@"by"] = by;
-	@try {
-		NSString* v = str([e accessibilityValue]);
-		if (v) r[@"value"] = v;
-	} @catch (id ex) {
+	if (epriv == 0) {
+		@try {
+			NSString* v = str([e accessibilityValue]);
+			if (v) r[@"value"] = v;
+		} @catch (id ex) {
+		}
 	}
 	return r;
 }
