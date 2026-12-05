@@ -55,6 +55,7 @@ clang|clang++|cc|c++)
 		prev=$a
 	done
 	[ -n "$nopauth" ] && set -- -Xclang -target-feature -Xclang -pauth "$@"
+	[ -d "$SDK/System/Library/SubFrameworks" ] && set -- -iframework "$SDK/System/Library/SubFrameworks" "$@"
 	exec $cc -isysroot "$SDK" -fuse-ld=lld -Wno-unused-command-line-argument -Wno-error=incompatible-pointer-types "$@" ;;
 swiftc) need linux-swiftc.sh; exec "$X/build/linux-swiftc.sh" -sdk "$SDK" "$@" ;;
 metal|metallib) need linux-metal.sh; SDKROOT=$SDK exec "$X/build/linux-metal.sh" "$tool" "$@" ;;
