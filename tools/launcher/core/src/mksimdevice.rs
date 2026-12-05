@@ -449,11 +449,17 @@ fn network_keys(routes: &[serde_json::Value], mut interfaces: Vec<HostInterface>
     let mut namer: Dictionary = ["*START*", "*STACK*", "*QUIET*", "*QUIET&NAMED*"].into_iter().map(|k| (k.to_string(), now.clone())).collect();
     for iface in interfaces {
         let ifn = iface.ifname.as_str();
+        let is_broadcast_eth = iface.has_flag("BROADCAST") && !iface.has_flag("POINTOPOINT");
         let (mut a4, mut m4, mut a6, mut p6) = (vec![], vec![], vec![], vec![]);
+        let mut local_router: Option<String> = None;
         for a in iface.addr_info {
             match a.local {
                 IpAddr::V4(ip) if store_ipv4(&a) => {
-                    a4.push(Value::from(ip.to_string()));
+                    let ip_str = ip.to_string();
+                    if local_router.is_none() && a.prefixlen < 32 {
+                        local_router = Some(ip_str.clone());
+                    }
+                    a4.push(Value::from(ip_str));
                     m4.push(Value::from(std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - a.prefixlen).unwrap_or(0)).to_string()));
                 }
                 IpAddr::V6(ip) if a.scope == "global" => {
@@ -479,6 +485,23 @@ fn network_keys(routes: &[serde_json::Value], mut interfaces: Vec<HostInterface>
             state.insert("Router".into(), gateway.into());
             set("State:/Network/Global/IPv4".into(), dict([("PrimaryInterface", ifv.clone()), ("PrimaryService", sid.into()), ("Router", gateway.into())]));
             set(format!("{st}/DNS"), sdns.clone());
+        } else if let Some(gateway) = routes
+            .iter()
+            .filter(|r| r["dev"].as_str() == Some(ifn) && r["gateway"].is_string())
+            .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
+            .and_then(|r| r["gateway"].as_str())
+        {
+            state.insert("Router".into(), gateway.into());
+        } else if is_broadcast_eth {
+            // Apple's configd IPMonitor marks IPv4 services without `Router` ineligible
+            // for nwi_state (`kRouteListFlagsHasDefault == 0`), which causes MCSession
+            // ICE (`GetLocalInterfaceListWithOptions`) to omit secondary Ethernet links
+            // such as gretap overlays. Setting `Router` to the link's own IPv4 address
+            // (for non-/32 masks) signals local-only routes while keeping PrimaryInterface
+            // on the first-ordered primary service.
+            if let Some(router) = local_router {
+                state.insert("Router".into(), router.into());
+            }
         }
         set(format!("{st}/IPv4"), state);
         set(format!("{i}/Link"), dict([("Active", true.into())]));
@@ -1137,6 +1160,19 @@ mod tests {
         );
         assert_eq!(keys["Plugin:InterfaceNamer"]["ui-wg"], "123");
         assert_eq!(keys["Plugin:InterfaceNamer"]["*QUIET*"], "123");
+    }
+
+    #[test]
+    fn secondary_broadcast_ethernet_gets_local_router_without_becoming_primary() {
+        use serde_json::json;
+        let keys = store(vec![interface(9, "ui-mc", &["UP", "BROADCAST", "MULTICAST"], "10.204.1.1", 30)]);
+        let mc = uuid5_url(b"x86sim-net-ui-mc");
+        assert_eq!(keys["Setup:/Network/Global/IPv4"]["ServiceOrder"], json!([ETH_SERVICE, mc]));
+        assert_eq!(keys["State:/Network/Global/IPv4"], json!({"PrimaryInterface": "eth0", "PrimaryService": ETH_SERVICE, "Router": "10.0.131.1"}));
+        assert_eq!(
+            keys[format!("State:/Network/Service/{mc}/IPv4")],
+            json!({"InterfaceName": "ui-mc", "Router": "10.204.1.1", "Addresses": ["10.204.1.1"], "SubnetMasks": ["255.255.255.252"]})
+        );
     }
 
     #[test]
