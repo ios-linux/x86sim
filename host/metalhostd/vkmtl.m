@@ -35,6 +35,7 @@
 #import <string.h>
 #import <unistd.h>
 #include "vkmtl_send.h"
+#include "vkmtl_cmd.h"
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
@@ -157,6 +158,10 @@ static int vk_connect(void) {
 	const char* full = a.sun_path;
 	for (int attempt = 0; attempt < 50; attempt++) {
 		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		// x86Sim: a write to a peer that went away fails with EPIPE (vk_send_parts shuts the socket down, the reader sees
+		// the loss) instead of raising SIGPIPE, whose default action terminates metalhostd and every client's Metal with it
+		int one = 1;
+		if (s >= 0 && setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0 && attempt == 0) VKLOG("SO_NOSIGPIPE: errno %d", errno);
 		if (connect(s, (struct sockaddr*)&a, sizeof(a)) == 0) {
 			g_sock = s;
 			pthread_t t;
@@ -171,14 +176,7 @@ static int vk_connect(void) {
 	return -1;
 }
 
-// little-endian payload builder
-typedef struct { char* p; size_t n, cap; } wbuf;
-static void wb_put(wbuf* b, const void* v, size_t n) {
-	if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = realloc(b->p, b->cap); }
-	memcpy(b->p + b->n, v, n); b->n += n;
-}
-static void wb_u32(wbuf* b, uint32_t v) { wb_put(b, &v, 4); }
-static void wb_u64(wbuf* b, uint64_t v) { wb_put(b, &v, 8); }
+// little-endian payload builder (wbuf, wb_put, wb_u32, wb_u64) and in-place commands (wb_cmd): vkmtl_cmd.h
 
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding base: logs selectors we don't implement (answering zero) instead of raising
@@ -827,6 +825,7 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 }
 - (void)vkSend;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
+- (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n;
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count;
 - (void)keep:(id)o;
 @end
@@ -867,14 +866,11 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
 	destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opt {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u64(&b, so); wb_u64(&b, bpr); wb_u64(&b, bpi);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u32(&b, (uint32_t)slice); wb_u32(&b, (uint32_t)level);
-	wb_u64(&b, o.x); wb_u64(&b, o.y); wb_u64(&b, o.z); wb_u64(&b, opt);
+	struct { uint64_t src, so, bpr, bpi, w, h, d, dst; uint32_t slice, level; uint64_t x, y, z, opt; } c = { vid(src), so, bpr, bpi,
+		size.width, size.height, size.depth, vid(dst), (uint32_t)slice, (uint32_t)level, o.x, o.y, o.z, opt };
+	_Static_assert(sizeof(c) == 104, "C_COPY_BT wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_BT data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_BT data:&c size:sizeof(c)];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
@@ -885,14 +881,11 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)o
 	sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
 	destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u32(&b, (uint32_t)slice); wb_u32(&b, (uint32_t)level);
-	wb_u64(&b, o.x); wb_u64(&b, o.y); wb_u64(&b, o.z);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u64(&b, dof); wb_u64(&b, bpr); wb_u64(&b, bpi); wb_u64(&b, opt);
+	struct { uint64_t src; uint32_t slice, level; uint64_t x, y, z, w, h, d, dst, dof, bpr, bpi, opt; } c = { vid(src), (uint32_t)slice,
+		(uint32_t)level, o.x, o.y, o.z, size.width, size.height, size.depth, vid(dst), dof, bpr, bpi, opt };
+	_Static_assert(sizeof(c) == 104, "C_COPY_TB wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_TB data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_TB data:&c size:sizeof(c)];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)o
 	sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
@@ -903,15 +896,12 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
 	destinationOrigin:(MTLOrigin)dor {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u32(&b, (uint32_t)ss); wb_u32(&b, (uint32_t)sl);
-	wb_u64(&b, so.x); wb_u64(&b, so.y); wb_u64(&b, so.z);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u32(&b, (uint32_t)ds); wb_u32(&b, (uint32_t)dl);
-	wb_u64(&b, dor.x); wb_u64(&b, dor.y); wb_u64(&b, dor.z);
+	struct { uint64_t src; uint32_t ss, sl; uint64_t sx, sy, sz, w, h, d, dst; uint32_t ds, dl; uint64_t dx, dy, dz; } c = { vid(src),
+		(uint32_t)ss, (uint32_t)sl, so.x, so.y, so.z, size.width, size.height, size.depth, vid(dst), (uint32_t)ds, (uint32_t)dl,
+		dor.x, dor.y, dor.z };
+	_Static_assert(sizeof(c) == 104, "C_COPY_TT wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_TT data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_TT data:&c size:sizeof(c)];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
 	destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)sc levelCount:(NSUInteger)lc {
@@ -1247,10 +1237,9 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 	[_cb addCommand:VKMTL_C_CS_BUFFER_OFFSET data:c size:sizeof(c)];
 }
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
-	wbuf b = { 0 };
-	wb_u32(&b, (uint32_t)i); wb_u32(&b, (uint32_t)n); wb_put(&b, p, n);
-	[_cb addCommand:VKMTL_C_CS_BYTES data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	// x86Sim: {index, len} and the caller's bytes go into the command buffer's list in one copy (no temporary buffer)
+	uint32_t c[2] = { (uint32_t)i, (uint32_t)n };
+	[_cb addCommand:VKMTL_C_CS_BYTES prefix:c size:sizeof(c) body:p length:n];
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
 	uint64_t c[2] = { vid(t), (uint32_t)i };
@@ -1392,10 +1381,12 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	return self;
 }
 - (void)dealloc { free(_rc.p); [_vis release]; [_visOffsets release]; [super dealloc]; }
-- (void)cmd:(uint32_t)kind data:(const void*)d size:(uint32_t)n {
-	wb_u32(&_rc, kind); wb_u32(&_rc, n); wb_put(&_rc, d, n);
+// x86Sim: one command, its fixed fields (prefix) and the caller's bytes (body) written into the list in one copy each
+- (void)cmd:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
+	if (wb_cmd(&_rc, kind, p, pn, d, n) < 0) { VKLOG("render command %u: %zu bytes do not fit a command", kind, n); return; }
 	_rcount++;
 }
+- (void)cmd:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self cmd:kind prefix:d size:n body:NULL length:0]; }
 - (void)endEncoding {
 	if (_ended) return;
 	_ended = YES;
@@ -1451,10 +1442,9 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	[self cmd:VKMTL_C_RE_BUFFER_OFFSET data:&c size:sizeof(c)];
 }
 - (void)vkBytes:(const void*)p length:(NSUInteger)n stage:(uint32_t)st index:(NSUInteger)i {
-	wbuf b = { 0 };
-	wb_u32(&b, st); wb_u32(&b, (uint32_t)i); wb_u32(&b, (uint32_t)n); wb_u32(&b, 0); wb_put(&b, p, n);
-	[self cmd:VKMTL_C_RE_BYTES data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	// x86Sim: setVertexBytes:/setFragmentBytes: (per-draw constants) need no temporary buffer: one copy into the list
+	uint32_t c[4] = { st, (uint32_t)i, (uint32_t)n, 0 };
+	[self cmd:VKMTL_C_RE_BYTES prefix:c size:sizeof(c) body:p length:n];
 }
 - (void)vkTexture:(id<MTLTexture>)t stage:(uint32_t)st index:(NSUInteger)i {
 	struct { uint64_t t; uint32_t st, i; } c = { vid(t), st, (uint32_t)i };
@@ -1665,10 +1655,12 @@ static _Atomic uint32_t* vk_pending(void) {
 	[super dealloc];
 }
 - (void)keep:(id)o { if (o) [_keep addObject:o]; }
-- (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n {
-	wb_u32(&_cmds, kind); wb_u32(&_cmds, n); wb_put(&_cmds, d, n);
+// x86Sim: {u32 kind, u32 size, prefix, body} reserved once at the end of the list and filled in place
+- (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
+	if (wb_cmd(&_cmds, kind, p, pn, d, n) < 0) { VKLOG("command %u: %zu bytes do not fit a command", kind, n); return; }
 	_count++;
 }
+- (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self addCommand:kind prefix:d size:n body:NULL length:0]; }
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count {
 	if (n) wb_put(&_cmds, d, n);
 	_count += count;
