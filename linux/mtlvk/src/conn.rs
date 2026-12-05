@@ -484,8 +484,67 @@ type VramKey = (u64, u64, u64, u64, u64, u64, u32);
 
 pub type Sink = Arc<dyn Fn(u32, u64, Vec<u8>) + Send + Sync>;
 
+#[derive(Default)]
+struct SurfaceDiag {
+    tex_new_buf_calls: u64,
+    over_buffer_textures: u64,
+    proxy_eligible: u64,
+    proxy_textures: u64,
+    proxy_reuses: u64,
+    seed: ProxyBlits,
+    writeback: ProxyBlits,
+    udmabuf_imports: u64,
+    host_pointer_imports: u64,
+    mirror_buffers: u64,
+    getbytes_calls: u64,
+    getbytes_bytes: u64,
+}
+
+#[derive(Default)]
+struct ProxyBlits {
+    count: u64,
+    bytes: u64,
+    unknown_bytes: u64,
+}
+
+impl ProxyBlits {
+    fn record(&mut self, texture: &Texture) {
+        self.count += 1;
+        if let Some(bytes) = texture.surface_diagnostic_blit_bytes() {
+            self.bytes += bytes;
+        } else {
+            self.unknown_bytes += 1;
+        }
+    }
+}
+
+impl SurfaceDiag {
+    fn report(&self, conn: usize, final_report: bool) {
+        eprintln!(
+            concat!(
+                "{{\"event\":\"mtlvk_surface_bridge\",\"pid\":{},\"conn\":{},\"final\":{},",
+                "\"tex_new_buf_calls\":{},\"over_buffer_textures\":{},\"proxy_eligible\":{},",
+                "\"proxy_textures\":{},\"proxy_reuses\":{},",
+                "\"proxy_seed_calls\":{},\"proxy_seed_bytes\":{},\"proxy_seed_unknown_bytes_calls\":{},",
+                "\"proxy_writeback_calls\":{},\"proxy_writeback_bytes\":{},",
+                "\"proxy_writeback_unknown_bytes_calls\":{},",
+                "\"udmabuf_imports\":{},\"host_pointer_imports\":{},\"mirror_buffers\":{},",
+                "\"tex_getbytes_calls\":{},\"tex_getbytes_bytes\":{}}}"
+            ),
+            std::process::id(), conn, final_report,
+            self.tex_new_buf_calls, self.over_buffer_textures, self.proxy_eligible,
+            self.proxy_textures, self.proxy_reuses,
+            self.seed.count, self.seed.bytes, self.seed.unknown_bytes,
+            self.writeback.count, self.writeback.bytes, self.writeback.unknown_bytes,
+            self.udmabuf_imports, self.host_pointer_imports, self.mirror_buffers,
+            self.getbytes_calls, self.getbytes_bytes,
+        );
+    }
+}
+
 pub struct State {
     device: Device,
+    surface_diag: Option<SurfaceDiag>,
     objs: HashMap<u64, Obj>,
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
     skip_draws: Cell<bool>,
@@ -562,6 +621,9 @@ fn tex_bytes(d: &TextureDescriptor) -> u64 {
 
 impl Drop for State {
     fn drop(&mut self) {
+        if let Some(diag) = &self.surface_diag {
+            diag.report(self.conn, true);
+        }
         self.objs.clear();
         for (_, (class, i)) in self.idx.drain() {
             release_index(class, i);
@@ -630,6 +692,10 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!("mtlvk metrics: {:?}", self.device.counters().metrics());
+        if let Some(diag) = &self.surface_diag {
+            diag.report(self.conn, false);
+            self.device.log_surface_diagnostics(false);
+        }
     }
 }
 
@@ -669,6 +735,7 @@ impl State {
         }
         Ok(State {
             device,
+            surface_diag: None,
             objs: HashMap::new(),
             skip_draws: Cell::new(false),
             mirrors: HashMap::new(),
@@ -837,8 +904,14 @@ impl State {
                 None
             }
             TEX_GETBYTES => {
+                if let Some(diag) = &mut self.surface_diag {
+                    diag.getbytes_calls += 1;
+                }
                 match self.tex_getbytes(&mut r) {
                     Ok(data) => {
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.getbytes_bytes += data.len() as u64;
+                        }
                         w.i32(0).u32(0).u64(data.len() as u64).bytes(&data);
                     }
                     Err(e) => {
@@ -1015,6 +1088,9 @@ impl State {
                 Some(w.0)
             }
             TEX_NEW_BUF => {
+                if let Some(diag) = &mut self.surface_diag {
+                    diag.tex_new_buf_calls += 1;
+                }
                 let (id, buf) = (r.u64(), r.u64());
                 let (status, rid) = match self.tex_new_buf(id, buf, &mut r) {
                     Ok(rid) => (0, rid),
@@ -1114,7 +1190,15 @@ impl State {
             drop(fd);
             match r {
                 Ok((b, how)) => {
-                    crate::bufstate::imported(how == "a udmabuf");
+                    let is_udmabuf = how == "a udmabuf";
+                    crate::bufstate::imported(is_udmabuf);
+                    if let Some(diag) = &mut self.surface_diag {
+                        if is_udmabuf {
+                            diag.udmabuf_imports += 1;
+                        } else {
+                            diag.host_pointer_imports += 1;
+                        }
+                    }
                     if self.log {
                         eprintln!("mtlvk: buffer {id:#x}: {length} bytes imported without a copy, as {how}");
                     }
@@ -1136,6 +1220,9 @@ impl State {
         self.objs.insert(id, Obj::Buf(b));
         self.kinds.insert(id, (if shared { Kind::BufMirror } else { Kind::BufCopy }, length));
         if shared {
+            if let Some(diag) = &mut self.surface_diag {
+                diag.mirror_buffers += 1;
+            }
             self.mirrors.insert(id, m);
             Ok(false)
         } else {
@@ -1305,7 +1392,11 @@ impl State {
             && desc.width as u64 * desc.height as u64 >= *VRAM_MIN_PIXELS
         {
             let key = self.buf_keys.get(&buf).map(|k| (k.0, k.1, k.2 + offset, bpr, desc.width as u64, desc.height as u64, desc.pixel_format.as_raw()));
+            if let Some(diag) = &mut self.surface_diag {
+                diag.proxy_eligible += 1;
+            }
             let shared = key.and_then(|k| self.shared_vram.get(&k).cloned());
+            let reused = shared.is_some();
             let vram = match shared {
                 Some(v) => {
                     // the VRAM texture's own index stays with the proxy that made it; this one needs none of its own
@@ -1329,6 +1420,14 @@ impl State {
             };
             match vram {
                 Ok(v) => {
+                    if let Some(diag) = &mut self.surface_diag {
+                        diag.proxy_textures += 1;
+                        if reused {
+                            diag.proxy_reuses += 1;
+                        } else {
+                            diag.seed.record(&v);
+                        }
+                    }
                     if let Some(k) = key {
                         self.shared_vram.insert(k, v.clone());
                         self.proxy_keys.insert(id, k);
@@ -1349,6 +1448,9 @@ impl State {
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
+        if let Some(diag) = &mut self.surface_diag {
+            diag.over_buffer_textures += 1;
+        }
         Ok(rid)
     }
 
@@ -1753,6 +1855,7 @@ impl State {
         }
         enc.end()?;
         let written = std::mem::take(&mut *self.written.borrow_mut());
+        let mut writebacks = self.surface_diag.as_ref().map(|_| ProxyBlits::default());
         if !written.is_empty() {
             sum.proxy_copies = written.len();
             let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
@@ -1761,7 +1864,12 @@ impl State {
                 if let (Some(p), Ok(v)) = (self.proxies.get(&id), self.tex(id)) {
                     let (w, h) = (v.descriptor().width, v.descriptor().height);
                     let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
-                    r = r.and(be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back")));
+                    let copy = be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back"));
+                    r = r.and(copy);
+                    if let Some(diag) = &mut writebacks {
+                        // These totals are published only if every blit and the commit succeed.
+                        diag.record(v);
+                    }
                 }
             }
             be.end_encoding();
@@ -1812,6 +1920,11 @@ impl State {
         let _ = token.set(t);
         // a commit that fails runs no handler: its entry goes now
         cb.commit().inspect_err(|_| crate::hang::done(t, false)).map_err(err("commit"))?;
+        if let (Some(diag), Some(blits)) = (&mut self.surface_diag, writebacks) {
+            diag.writeback.count += blits.count;
+            diag.writeback.bytes += blits.bytes;
+            diag.writeback.unknown_bytes += blits.unknown_bytes;
+        }
         Ok(())
     }
 
@@ -2464,7 +2577,7 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
     format!("pid {} {prog}", cred.pid)
 }
 
-pub fn serve(n: usize, device: Device, stream: UnixStream) {
+pub fn serve(n: usize, device: Device, stream: UnixStream, surface_diag: bool) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
         let mut m = Vec::with_capacity(16 + payload.len());
@@ -2482,6 +2595,7 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         }
     };
     state.conn = n;
+    state.surface_diag = surface_diag.then(SurfaceDiag::default);
     let fd = stream.as_raw_fd();
     state.peer = peer_of(fd);
     let mut reader = &stream;
