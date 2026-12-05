@@ -59,6 +59,7 @@ struct Plane {
     id: u64,
     desc: TextureDescriptor,
     pitch: u64,
+    logical: Option<u64>,
     length: usize,
 }
 
@@ -68,6 +69,8 @@ impl Plane {
         let id = r.u64();
         let (width, height, format, usage) = (r.u32(), r.u32(), r.u32(), r.u32());
         let pitch = r.u64();
+        // Broker requests append logical and mapped lengths to the legacy request.
+        let sizes = (payload.len() == 48).then(|| (r.u64(), r.u64()));
         if r.short || r.at != payload.len() || id == 0 || width == 0 || height == 0 {
             return Err("invalid surface allocation request".into());
         }
@@ -81,51 +84,35 @@ impl Plane {
         let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
         desc.storage_mode = StorageMode::Shared;
         desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
-        let length = pitch
+        let span = pitch
             .checked_mul(height.into())
-            .and_then(|n| n.checked_add(PAGE - 1))
-            .map(|n| n & !(PAGE - 1))
-            .filter(|&n| n <= metal2vulkan_runtime::MAX_BUFFER_LENGTH)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n <= isize::MAX as usize)
             .ok_or("surface size exceeds buffer limit")?;
+        let minimum = span
+            .checked_add(PAGE - 1)
+            .ok_or("surface size exceeds buffer limit")?
+            & !(PAGE - 1);
+        let (bytes, mapped) = sizes.unwrap_or((minimum, minimum));
+        if bytes < span || bytes > mapped || mapped < minimum || mapped % PAGE != 0
+            || mapped - bytes >= 65536 || bytes - span >= 65536
+            || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH || mapped > isize::MAX as u64
+        {
+            return Err("invalid logical IOSurface length".into());
+        }
         Ok(Self {
             id,
             desc,
             pitch,
-            length,
+            logical: sizes.map(|(bytes, _)| bytes),
+            length: mapped as usize,
         })
     }
 }
 
 impl State {
     pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File)> {
-        // The broker supplies its logical IOSurface allocation size after the original request.
-        let (request, logical) = if payload.len() == 48 {
-            let bytes = u64::from_le_bytes(payload[32..40].try_into().unwrap());
-            (&payload[..32], Some(bytes))
-        } else {
-            (payload, None)
-        };
-        let Plane {
-            id,
-            desc,
-            pitch,
-            length,
-        } = Plane::decode(request)?;
-        let bytes = logical.unwrap_or(length as u64);
-        let mapped = if logical.is_some() {
-            u64::from_le_bytes(payload[40..].try_into().unwrap())
-        } else {
-            length as u64
-        };
-        if bytes < pitch * u64::from(desc.height) || bytes > mapped || mapped < length as u64
-            || mapped - bytes >= 65536 || bytes - pitch * u64::from(desc.height) >= 65536 || mapped % PAGE != 0
-            || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH || mapped > isize::MAX as u64
-        {
-            return Err("invalid logical IOSurface length".into());
-        }
-        let length = mapped as usize;
+        let Plane { id, desc, pitch, logical, length } = Plane::decode(payload)?;
+        let mapped = length as u64;
+        let bytes = logical.unwrap_or(mapped);
         if self.objs.contains_key(&id) {
             return Err("surface id already in use".into());
         }
@@ -327,24 +314,53 @@ mod tests {
     }
 
     #[test]
+    fn broker_accepts_whole_texel_compose_rows() {
+        let request = |height, pitch, logical, mapped| {
+            let mut w = Wr::default();
+            w.u64(1).u32(1206).u32(height).u32(80).u32(5)
+                .u64(pitch).u64(logical).u64(mapped);
+            dispatch(TEX_ALLOC_SURFACE, 1, false, || Plane::decode(&w.0)).unwrap()
+        };
+        for (height, pitch) in [(8, 4864), (8, 4868), (2622, 4864)] {
+            let bytes = u64::from(height) * pitch;
+            let mapped = (bytes + PAGE - 1) & !(PAGE - 1);
+            let plane = request(height, pitch, bytes, mapped).unwrap();
+            assert_eq!((plane.pitch, plane.logical, plane.length), (pitch, Some(bytes), mapped as usize));
+        }
+        assert!(request(8, 4820, 38912, 40960).is_err());
+        assert!(request(8, 4865, 38920, 40960).is_err());
+        assert!(request(8, 4864, 38911, 40960).is_err());
+        assert!(request(8, 4864, 38912, 36864).is_err());
+        assert!(request(8, 4864, 38912, 40959).is_err());
+    }
+
+    #[test]
     #[ignore = "requires the qualification lavapipe ICD with coherent host imports"]
     fn lavapipe_publishes_initialized_direct_and_staged_planes() {
         use std::os::unix::fs::FileExt;
         let (device, _) = crate::open_device().unwrap();
         let mut state = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
-        for (id, pitch, length) in [(1, 256, 4096), (2, 260, 4096)] {
+        for (id, width, pitch, length, direct) in [
+            (1, 64, 256, 4096, true),
+            (2, 64, 260, 4096, false),
+            (3, 1206, 4864, 40960, true),
+            (4, 1206, 4868, 40960, false),
+        ] {
             let mut w = Wr::default();
-            w.u64(id).u32(64).u32(8).u32(70).u32(5).u64(pitch);
+            w.u64(id).u32(width).u32(8).u32(70).u32(5).u64(pitch);
+            if width == 1206 {
+                w.u64(pitch * 8).u64(length as u64);
+            }
             let before = device.counters().metrics();
             let (_, file) = state.alloc_surface(&w.0).unwrap();
             let after = device.counters().metrics();
             assert_eq!(
                 after.fresh_host_textures - before.fresh_host_textures,
-                u64::from(id == 1)
+                u64::from(direct)
             );
             assert_eq!(
                 after.unpublished_textures_staged - before.unpublished_textures_staged,
-                u64::from(id == 2)
+                u64::from(!direct)
             );
             let mut pages = vec![0xff; length];
             file.read_exact_at(&mut pages, 0).unwrap();

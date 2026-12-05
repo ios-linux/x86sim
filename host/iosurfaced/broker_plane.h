@@ -125,7 +125,8 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical) {
 	uint32_t format = st->pixelFormat == 'BGRA' ? 80 : st->pixelFormat == 'RGBA' ? 70 : 0;
 	uint64_t span = (uint64_t)st->bytesPerRow * st->height;
 	if (!format || !st->width || !st->height || st->planeCount || st->offset || st->bytesPerElement != 4 ||
-	    st->elementWidth != 1 || st->elementHeight != 1 || st->bytesPerRow != (uint64_t)st->width * 4 ||
+	    st->elementWidth != 1 || st->elementHeight != 1 ||
+	    st->bytesPerRow < (uint64_t)st->width * st->bytesPerElement || st->bytesPerRow % st->bytesPerElement ||
 	    logical < span || logical > UINT32_MAX || logical - span >= (size_t)getpagesize() || !connectGPU()) return false;
 	uint64_t id = nextGPUObject++;
 	struct { uint64_t id; uint32_t w, h, format, usage; uint64_t pitch, logical, mapped; } request =
