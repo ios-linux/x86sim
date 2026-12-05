@@ -94,6 +94,7 @@ def ensure_conflict_issue(
     upstream_branch: str,
     maintained_branch: str,
     raw_branch: str,
+    sync_branch: str,
     conflicts: list[str],
     commit_lines: list[str],
     releases: list[dict[str, Any]],
@@ -102,7 +103,14 @@ def ensure_conflict_issue(
         f"repos/{repo}/issues?state=open&labels=upstream-sync,merge-conflict&per_page=20",
         token=token,
     )
-    existing = issues[0] if status == 200 and isinstance(issues, list) and issues else None
+    existing = next(
+        (
+            issue for issue in issues
+            if "pull_request" not in issue
+            and f"- **Maintained branch:** `{maintained_branch}`" in (issue.get("body") or "").splitlines()
+        ),
+        None,
+    ) if status == 200 and isinstance(issues, list) else None
     short_sha = upstream_sha[:12]
     title = f"[Upstream Sync Conflict] {upstream_repo}@{short_sha}"
     conflict_bullets = "\n".join(f"- `{path}`" for path in conflicts) or "- (unable to enumerate files)"
@@ -127,22 +135,22 @@ def ensure_conflict_issue(
         f"### Manual Resolution Steps\n"
         f"```bash\n"
         f"git fetch origin {maintained_branch} {raw_branch}\n"
-        f"git checkout -B sync/upstream-{upstream_branch} origin/{maintained_branch}\n"
+        f"git checkout -b resolve/{sync_branch}-{short_sha} origin/{maintained_branch}\n"
         f"git merge --no-ff origin/{raw_branch}\n"
         f"# Resolve conflicts while preserving ios-linux patches and optimizations\n"
-        f"git push --force-with-lease origin sync/upstream-{upstream_branch}\n"
+        f"git push origin HEAD:refs/heads/resolve/{sync_branch}-{short_sha}\n"
         f"```\n\n"
         f"> Automated sync never force-overwrites maintained patches or auto-merges unverified upstream commits.\n"
     )
     if existing:
         number = existing["number"]
-        gh_api(
+        code, _ = gh_api(
             f"repos/{repo}/issues/{number}",
             method="PATCH",
             token=token,
             payload={"title": title, "body": body},
         )
-        return number
+        return number if code == 200 else None
     code, created = gh_api(
         f"repos/{repo}/issues",
         method="POST",
@@ -169,6 +177,7 @@ def main() -> int:
         else f"sync/upstream-raw-{upstream_branch}-to-{safe_maintained}"
     )
     token = os.environ.get("SYNC_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+    tracking_url = os.environ["SYNC_TRACKING_URL"]
     state_path = Path(".github/upstream-sync-state.json")
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -257,6 +266,8 @@ def main() -> int:
                 if line.strip()
             ]
             run(["git", "merge", "--abort"], check=False)
+            if not conflicts:
+                raise RuntimeError(f"Upstream merge failed: {merge_proc.stderr.strip()}")
             # Push raw upstream mirror so engineers can inspect and resolve immediately.
             run(["git", "push", "--force", "origin", f"upstream/{upstream_branch}:refs/heads/{raw_branch}"])
             issue_num = ensure_conflict_issue(
@@ -267,6 +278,7 @@ def main() -> int:
                 upstream_branch,
                 maintained_branch,
                 raw_branch,
+                sync_branch,
                 conflicts,
                 commit_lines,
                 releases,
@@ -275,14 +287,15 @@ def main() -> int:
             set_output("has_changes", "true")
             set_output("conflict", "true")
             set_output("issue_number", str(issue_num or ""))
+            tracking = f"#{issue_num}" if issue_num else f"Record this conflict in {tracking_url}"
             append_summary(
                 f"### Upstream Sync: MERGE CONFLICT\n"
                 f"- **Upstream:** `{upstream_repo}@{upstream_sha[:12]}` ({ahead_count} new commits)\n"
                 f"- **Conflicting files ({len(conflicts)}):** {', '.join(f'`{c}`' for c in conflicts)}\n"
                 f"- **Raw upstream branch:** `{raw_branch}`\n"
-                f"- **Tracking issue:** #{issue_num}\n"
+                f"- **Tracking:** {tracking}\n"
             )
-            print(f"Merge conflict detected across {len(conflicts)} file(s); tracking issue #{issue_num}.")
+            print(f"Merge conflict detected across {len(conflicts)} file(s); {tracking}.")
             return 1
 
     # Record durable sync metadata on the sync branch (never collides with upstream files).
@@ -432,9 +445,12 @@ def main() -> int:
         f"### Upstream Sync Complete\n"
         f"- **Upstream:** `{upstream_repo}@{upstream_sha[:12]}` ({ahead_count} commits)\n"
         f"- **Sync branch:** `{sync_branch}`\n"
-        f"- **PR:** {pr_url or 'Pending org PR permission (see tracking issue)'}\n"
+        f"- **PR:** {pr_url or 'Creation blocked (see details below)'}\n"
         f"- **Latest release:** `{latest_release or 'none'}`\n"
-        + (f"\n> {pr_note}\n" if pr_note else "")
+        + (
+            f"\n{pr_note}\n\nIf the fork tracker is unavailable, record the blocked PR in {tracking_url}.\n"
+            if pr_note else ""
+        )
     )
     print(f"Sync branch {sync_branch} pushed. PR: {pr_url or 'blocked by org Actions PR policy'}")
     return 0

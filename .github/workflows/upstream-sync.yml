@@ -51,6 +51,7 @@ jobs:
           MAINTAINED_BRANCH: ${{ inputs.maintained_branch || 'main' }}
           SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          SYNC_TRACKING_URL: https://github.com/ios-linux/ios-linux-qualification/issues/9
         run: python3 .github/scripts/upstream-sync.py
 
   compatibility-check:
@@ -60,25 +61,15 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - name: Checkout synced ref
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || (inputs.maintained_branch || 'main') }}
+          persist-credentials: false
 
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal && rustup default stable
-
-      - name: Restore Cargo cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            tools/launcher/target
-          key: sync-compat-cargo-${{ runner.os }}-${{ hashFiles('tools/launcher/Cargo.lock') }}
-          restore-keys: sync-compat-cargo-${{ runner.os }}-
 
       - name: Run launcher unit tests
         id: compat
@@ -86,12 +77,26 @@ jobs:
           cd tools/launcher
           cargo test --lib
 
+  report:
+    needs: [sync, compatibility-check]
+    if: ${{ !cancelled() && needs.sync.result == 'success' && needs.sync.outputs.has_changes == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Require an open sync PR
+        if: ${{ needs.sync.outputs.pr_number == '' }}
+        run: |
+          echo "::error::The sync branch was pushed, but PR creation was blocked. See the sync summary."
+          exit 1
+
       - name: Report compatibility result on sync PR
-        if: ${{ always() && needs.sync.outputs.pr_number != '' }}
+        if: ${{ needs.sync.outputs.pr_number != '' }}
         env:
-          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.sync.outputs.pr_number }}
-          RESULT: ${{ steps.compat.outcome }}
+          RESULT: ${{ needs.compatibility-check.result }}
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
         run: |
-          gh pr comment "$PR_NUMBER" --body "Automated Rust launcher compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}** (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Automated Rust launcher compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}** (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
