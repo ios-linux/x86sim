@@ -28,6 +28,16 @@ pub fn focus_of(inst: &Instance, pid: u32) -> Option<Value> {
     (v["focused"].as_bool() == Some(true)).then(|| with_pid(v, pid))
 }
 
+fn focus_for(inst: &Instance, e: &El) -> Option<Value> {
+    if engine_field(e) && e.focused && e.role == "textfield" {
+        return Some(json!({"kind":"engine", "expected_oid":e.oid, "pid":e.pid}));
+    }
+    let sock = ax::foreground_socket(inst, e.pid)?;
+    let req = json!({"op":"focus", "expected_oid":e.oid});
+    let reply = ax::ask(&sock, &req, FIRST_FOCUS_WAIT).ok()??;
+    (reply["focused"] == true && reply["pid"].as_u64() == Some(u64::from(e.pid))).then_some(reply)
+}
+
 fn with_pid(mut v: Value, pid: u32) -> Value {
     v["pid"] = json!(pid);
     v
@@ -76,6 +86,9 @@ fn holds_focus(e: &El, f: &Value) -> bool {
     if f["text_input"].as_bool() != Some(true) || (e.role == "securefield" && f["privacy"] == "plain") {
         return false;
     }
+    if !e.web && f["expected_oid"].as_str() == Some(e.oid.as_str()) && f["input_binding"].is_string() {
+        return true;
+    }
     if e.web {
         return f["kind"] == "web" && e.focused;
     }
@@ -100,41 +113,45 @@ fn target_has_focus(e: &El, f: &Value) -> bool {
 /// A field an engine reader in simax made (Unity's uGUI: key "unity:<instance id>"): its focus is the engine's, with
 /// no UIKit first responder; UIKit's and the web's fields keep the first-responder checks
 fn engine_field(e: &El) -> bool {
-    !e.web && e.key.as_deref().is_some_and(|k| k.starts_with("unity:"))
+    !e.web && e.key.as_deref().is_some_and(|k| k.starts_with("unity:") || k.starts_with("uitk:"))
 }
 
 /// Taps a target (ref, id:, text) and waits on frames until it has the focus. Answers the element and simax's
 /// `focus`. A web field: WebKit's content view is the first responder, the DOM's activeElement is the field.
 pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
-    let e0 = field_el(inst, target)?;
+    let original = field_el(inst, target)?;
+    anyhow::ensure!(editor(&original), "target is not a focusable editor");
+    let same_target = |x: &El| x.pid == original.pid && x.oid == original.oid && x.role == original.role && x.key == original.key;
+    let e0 = original.clone();
     // already focused (a second `type` into the same field): no tap, which would move the caret
-    if let Some(f) = focus_of(inst, e0.pid).filter(|f| !e0.web && holds_focus(&e0, f)) {
+    if let Some(f) = focus_for(inst, &e0).filter(|f| !e0.web && input_mode(&e0, f).is_ok()) {
         return Ok((e0, f));
     }
     let e0 = clear_of_keyboard(inst, e0)?;
+    anyhow::ensure!(same_target(&e0), "target changed");
     ax::tap(inst, &format!("@{}", e0.r), 80, After::None)?;
     // a field that was scrolled into view by the tap is somewhere else now
-    let mut e = if e0.offscreen { ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e0.r).cloned()).unwrap_or(e0) } else { e0 };
+    let mut e = if e0.offscreen { ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e0.r).filter(|x| same_target(x)).cloned()).unwrap_or(e0) } else { e0 };
     let t0 = Instant::now();
     let mut ring = Ring::new(&ax::screen_ring(inst));
     let mut last: Option<Value> = None;
     let mut n = 0;
     loop {
         let seq = ring.seq();
-        if let Some(f) = focus_of(inst, e.pid) {
+        if let Some(f) = focus_for(inst, &e) {
             if e.web {
                 if f["kind"] == "web" {
                     // the DOM's focus: the element (by its ref) is focused in a fresh snapshot
                     if let Ok(s) = ax::snapshot(inst, SnapOpts::default()) {
-                        if let Some(x) = s.get(&e.r) {
-                            if target_has_focus(x, &f) {
+                        if let Some(x) = s.get(&e.r).filter(|x| same_target(x)) {
+                            if target_has_focus(x, &f) && input_mode(x, &f).is_ok() {
                                 return Ok((x.clone(), f));
                             }
                             e = x.clone();
                         }
                     }
                 }
-            } else if target_has_focus(&e, &f) {
+            } else if target_has_focus(&e, &f) && input_mode(&e, &f).is_ok() {
                 return Ok((e, f));
             }
             last = Some(f);
@@ -142,11 +159,11 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
         n += 1;
         if n % 4 == 0 && !e.web {
             // it may have moved (a keyboard coming up scrolls a form)
-            if let Some(x) = ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).cloned()) {
+            if let Some(x) = ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).filter(|x| same_target(x)).cloned()) {
                 // an engine's own field (Unity's uGUI InputField via simax's reader) says it is focused, with no
                 // UIKit first responder behind it: that is the focus there is
-                if x.focused && last.is_none() && engine_field(&x) {
-                    let f = json!({"pid": x.pid, "kind": "engine", "oid": x.key.clone().unwrap_or_default(), "text_input": true, "label": x.label.clone()});
+                if x.focused && x.role == "textfield" && engine_field(&x) {
+                    let f = json!({"pid": x.pid, "kind": "engine", "expected_oid": x.oid});
                     return Ok((x, f));
                 }
                 e = x;
@@ -160,10 +177,10 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
         ring.wait(seq, left.min(Duration::from_millis(250)));
     }
     // Refresh the ref first. A slow snapshot can span the first responder transition.
-    let current = ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).cloned());
-    let observed = focus_of(inst, e.pid).or_else(|| focus_any(inst));
+    let current = ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).filter(|x| same_target(x)).cloned());
+    let observed = focus_for(inst, &e).or_else(|| focus_any(inst));
     if let (Some(x), Some(f)) = (current, observed.as_ref()) {
-        if x.pid == e.pid && target_has_focus(&x, f) {
+        if x.pid == e.pid && target_has_focus(&x, f) && input_mode(&x, f).is_ok() {
             return Ok((x, f.clone()));
         }
     }
@@ -177,98 +194,193 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
     }
 }
 
-/// `type` with an optional target: the target is tapped and must take the focus first; without one a field must
-/// already have it. The text goes in as ax::type_text sends it; the answer names the field that got it and its value.
-/// The focus moving elsewhere while typing (an app moving it on its own) is an error, not silent.
-pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<Outcome> {
-    let (el, f) = match target.filter(|t| !t.trim().is_empty()) {
-        Some(t) => {
-            let (e, f) = tap_focus(inst, t)?;
-            (Some(e), f)
-        }
-        None => match focus_any(inst) {
-            Some(f) => (None, f),
-            None => {
-                // an engine's own field (Unity's uGUI InputField, read by simax's engine readers) is focused in the
-                // snapshot but is no UIKit first responder: type into it as the keyboard does, without the focus checks
-                let snap = ax::snapshot(inst, SnapOpts::default()).ok();
-                let Some(e) = snap.as_ref().and_then(|s| s.elements.iter().find(|e| e.focused && engine_field(e) && matches!(e.role.as_str(), "textfield" | "securefield" | "textview")).cloned())
-                else {
-                    bail!("cannot type: no focused text field (tap one first, or pass target)");
-                };
-                let mut o = ax::type_text(inst, text, clear, submit, keys, After::None)?;
-                let ret_suffix = {
-                    let n_ret = text.chars().filter(|c| *c == '\n').count() + usize::from(submit);
-                    match n_ret {
-                        0 => String::new(),
-                        1 => ", Return pressed".to_string(),
-                        n => format!(", Return pressed {n} times"),
-                    }
-                };
-                o.did = format!(
-                    "typed {} into @{} {} {}{}",
-                    if e.role == "securefield" { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { ax::quote(text) },
-                    e.r,
-                    e.role,
-                    e.label.as_deref().map(ax::quote).unwrap_or_default(),
-                    ret_suffix
-                );
-                return Ok(ax::outcome(inst, o.did, ax::last(inst), after));
-            }
-        },
-    };
-    let pid = f["pid"].as_u64().unwrap_or(0) as u32;
-    let is_protected = |v: &Value| v["kind"] == "securefield" || v["privacy"].as_str().is_some_and(|p| p != "plain");
-    let pre_protected = is_protected(&f) || el.as_ref().is_some_and(|e| e.role == "securefield");
-    let ret_suffix = {
-        let n_ret = text.chars().filter(|c| *c == '\n').count() + usize::from(submit);
-        match n_ret {
-            0 => String::new(),
-            1 => ", Return pressed".to_string(),
-            n => format!(", Return pressed {n} times"),
-        }
-    };
-    let mut o = match ax::type_text(inst, text, clear, submit, keys, After::None) {
-        Ok(o) => o,
-        Err(_) if pre_protected => bail!("failed to type into protected field ({} characters)", text.chars().filter(|c| *c != '\n').count()),
-        Err(e) => return Err(e),
-    };
-    // where it went: the same object still focused, and its value now (a submit may end editing: then the field as it
-    // was is all there is to say)
-    let now = focus_of(inst, pid);
-    let protected = pre_protected || now.as_ref().is_some_and(is_protected);
-    let field = el.as_ref().map_or_else(|| describe_focus(&f), El::brief);
-    let shown_txt = if protected { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { shown(text, &f) };
-    match &now {
-        Some(n) if n["oid"] != f["oid"] && !submit && !text.contains('\n') => {
-            if protected {
-                bail!("typed {} into protected field, but the focus moved to {} while typing: check where the text went", shown_txt, n["kind"].as_str().unwrap_or("another element"))
-            }
-            bail!("typed, but the focus moved from {} to {} while typing: check where the text went", describe_focus(&f), describe_focus(n))
-        }
-        Some(n) if n["oid"] == f["oid"] && f["kind"] != "web" => {
-            let val = if protected {
-                String::new()
-            } else {
-                n["value"].as_str().map(|v| format!(" (now {})", ax::quote(v))).unwrap_or_default()
-            };
-            o.did = format!("typed {} into {}{}{}", shown_txt, field.trim_end(), val, ret_suffix);
-        }
-        _ if el.is_some() || protected => {
-            o.did = format!("typed {} into {}{}", shown_txt, field.trim_end(), ret_suffix);
-        }
-        _ => {}
-    }
-    Ok(ax::outcome(inst, o.did, ax::last(inst), after))
+fn editor(e: &El) -> bool {
+    matches!(e.role.as_str(), "securefield" | "textfield" | "textview" | "searchfield" | "textbox" | "searchbox")
 }
 
-/// The typed text as the answer repeats it: a secure field's as dots
-fn shown(text: &str, f: &Value) -> String {
-    if f["kind"] == "securefield" {
-        format!("{} characters", text.chars().filter(|c| *c != '\n').count())
-    } else {
-        ax::quote(text)
+fn input_mode(e: &El, f: &Value) -> Result<&'static str> {
+    if engine_field(e) && e.focused && e.enabled && !e.oid.is_empty() && e.role == "textfield"
+        && f["kind"] == "engine" && f["expected_oid"] == e.oid && f["pid"].as_u64() == Some(u64::from(e.pid)) {
+        return Ok("unity");
     }
+    if !editor(e) || e.oid.is_empty() || e.pid == 0 || f["pid"].as_u64() != Some(u64::from(e.pid))
+        || f["focused"] != true || f["text_input"] != true || f["expected_oid"].as_str() != Some(e.oid.as_str())
+        || !f["input_binding"].as_str().is_some_and(|s| !s.is_empty()) || !f["oid"].as_str().is_some_and(|s| !s.is_empty()) {
+        bail!("receiver could not bind the focused input");
+    }
+    if e.web {
+        if e.role != "securefield" && e.focused && f["kind"] == "web" && f["privacy"] == "unknown"
+            && e.oid.split_once("#dom:").is_some_and(|(view, key)| !view.is_empty() && !key.is_empty()) {
+            return Ok("web");
+        }
+    } else if f["kind"] != "web" {
+        if f["privacy"] == "secure" && f["kind"] == "securefield" {
+            return Ok("secure");
+        }
+        if e.role != "securefield" && f["kind"] != "securefield" && f["privacy"] == "plain" {
+            return Ok("plain");
+        }
+    }
+    bail!("cannot confirm input privacy");
+}
+
+fn guarded_insert(e: &El, f: &Value, text: &str, clear: bool, submit: bool, keys: bool,
+                  send: impl FnOnce(&Value) -> Option<Value>) -> Result<bool> {
+    let mode = input_mode(e, f)?;
+    if submit || (mode == "secure" && (keys || text.contains(['\r', '\n']))) {
+        bail!("requested key operation cannot be bound to this field");
+    }
+    let req = json!({"op":"insert_bound", "pid":e.pid, "oid":f["oid"], "expected_oid":e.oid,
+                     "check":keys, "component":e.key, "mode":mode, "binding":f["input_binding"], "text":text, "clear":clear, "submit":submit});
+    let reply = send(&req).ok_or_else(|| anyhow::anyhow!("input delivery outcome unknown"))?;
+    if reply["inserted"] == false { bail!("input rejected"); }
+    if mode == "unity" {
+        anyhow::ensure!(reply["inserted"] == true && reply["expected_oid"] == req["expected_oid"], "engine delivery outcome unknown");
+    } else if reply["inserted"] != true || reply["pid"] != req["pid"] || reply["oid"] != req["oid"]
+        || reply["expected_oid"] != req["expected_oid"] {
+        bail!("input delivery outcome unknown");
+    }
+    Ok(mode == "secure" || reply["protected"].as_bool() != Some(false))
+}
+
+fn route_untargeted<T>(snap: &Snapshot, focus: impl FnOnce(&El) -> Option<Value>,
+                       write: impl FnOnce(&El, &Value) -> Result<T>) -> Result<T> {
+    if snap.foreground_incomplete || snap.overlay || snap.locked {
+        bail!("cannot establish foreground input ownership");
+    }
+    let front = snap.front.iter().find(|b| b.as_str() != "com.apple.InputUI");
+    let mut editors = snap.elements.iter().filter(|e| e.focused && editor(e) && Some(&e.app) == front);
+    let e = editors.next().ok_or_else(|| anyhow::anyhow!("no confirmed foreground editor"))?;
+    if editors.next().is_some() || e.covered || e.offscreen || !e.enabled {
+        bail!("cannot establish a unique foreground editor");
+    }
+    let f = focus(e).ok_or_else(|| anyhow::anyhow!("missing owner focus reply"))?;
+    input_mode(e, &f)?;
+    if snap.elements.iter().any(|x| x.focused && editor(x) && x.pid != e.pid) {
+        bail!("another process also reports a focused editor");
+    }
+    write(e, &f)
+}
+
+pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<Outcome> {
+    type_result(inst, target, text, clear, submit, keys, after).map(|(o, _)| o)
+}
+
+#[derive(Debug)]
+struct ProtectedDeliveryError;
+
+impl std::fmt::Display for ProtectedDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("protected input delivery unconfirmed")
+    }
+}
+
+impl std::error::Error for ProtectedDeliveryError {}
+
+fn deliver_protected(e: &El, f: &Value, text: &str, clear: bool, submit: bool, keys: bool,
+                     send: impl FnOnce(&Value) -> Option<Value>) -> Result<(Outcome, bool)> {
+    guarded_insert(e, f, text, clear, submit, keys, send).map_err(|_| anyhow::Error::new(ProtectedDeliveryError))?;
+    Ok((protected_reply(e, text), true))
+}
+
+fn protected_reply(e: &El, text: &str) -> Outcome {
+    Outcome { did: format!("typed {} characters into @{}", text.chars().count(), e.r), ..Default::default() }
+}
+
+fn deliver_plain(mode: &str, text: &str, clear: bool, submit: bool, keys: bool,
+                 mut step: impl FnMut(&str, bool) -> Result<bool>,
+                 mut key: impl FnMut(Option<char>, bool) -> Result<()>) -> Result<bool> {
+    let actions = ax::type_steps(text, clear, submit);
+    let mut redact = keys;
+    for (i, action) in actions.iter().enumerate() {
+        match *action {
+            ax::TypeStep::Text { text, clear } if keys => {
+                if clear && step("", true)? {
+                    if !text.is_empty() || i + 1 < actions.len() { return Err(ProtectedDeliveryError.into()); }
+                }
+                for c in text.chars() { key(Some(c), true)?; }
+            }
+            ax::TypeStep::Text { text, clear } => {
+                if step(text, clear)? {
+                    if i + 1 < actions.len() { return Err(ProtectedDeliveryError.into()); }
+                    redact = true;
+                }
+            }
+            ax::TypeStep::Return => {
+                key(None, keys || mode == "web")?;
+                redact = true;
+            }
+        }
+    }
+    Ok(redact)
+}
+
+fn type_result(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<(Outcome, bool)> {
+    let write = |e: &El, f: &Value| {
+        let sock = ax::foreground_socket(inst, e.pid).ok_or_else(|| anyhow::anyhow!("missing foreground endpoint"))?;
+        let mode = input_mode(e, f)?;
+        let send = |req: &Value| ax::ask(&sock, req, FOCUS_WAIT).ok().flatten();
+        if mode == "secure" {
+            return deliver_protected(e, f, text, clear, submit, keys, send);
+        }
+        // A leading Return consumes a fresh grant during its key check.
+        let mut grant = (!text.starts_with('\n') || clear).then(|| f.clone());
+        let step = |data: &str, clear: bool| -> Result<bool> {
+            let fresh = grant.take().or_else(|| focus_for(inst, e)).ok_or_else(|| anyhow::anyhow!("focus changed"))?;
+            anyhow::ensure!(input_mode(e, &fresh)? == mode && fresh["oid"] == f["oid"], "input changed");
+            guarded_insert(e, &fresh, data, clear, false, false, send).map_err(|_| anyhow::Error::new(ProtectedDeliveryError))
+        };
+        let redact = deliver_plain(mode, text, clear, submit, keys, step, |c, hardware| {
+            let chars = c.map(|c| c.to_string()).unwrap_or_default();
+            anyhow::ensure!(crate::health::probe_socket(&inst.sock, Duration::from_millis(500)).ready(), "keyboard unavailable");
+            ax::type_text_checked(inst, &chars, false, c.is_none(), hardware, After::None, || {
+                let scene = ax::snapshot(inst, SnapOpts::default()).map_err(|_| anyhow::anyhow!("key ownership unknown"))?;
+                let current = scene.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid && x.role == e.role && x.key == e.key && x.web == e.web)
+                    .ok_or_else(|| anyhow::anyhow!("key destination changed"))?;
+                anyhow::ensure!(!scene.foreground_incomplete && !scene.overlay && !scene.locked && current.enabled
+                    && scene.front.iter().find(|b| b.as_str() != "com.apple.InputUI") == Some(&e.app)
+                    && !current.covered && !current.offscreen && current.focused
+                    && !scene.elements.iter().any(|x| x.focused && editor(x) && (x.pid != e.pid || x.oid != e.oid)),
+                    "key ownership unknown");
+                let fresh = focus_for(inst, current).ok_or_else(|| anyhow::anyhow!("key destination lost focus"))?;
+                anyhow::ensure!(fresh["oid"] == f["oid"] && input_mode(e, &fresh)? == mode, "key destination changed");
+                anyhow::ensure!(!guarded_insert(e, &fresh, "", false, false, true, send)?, "key destination protected");
+                Ok(())
+            })
+                .map_err(|_| anyhow::anyhow!("key delivery failed"))?;
+            if hardware && c.is_none() {
+                // The OS dispatches the key asynchronously. Let its handler run before binding the next chunk.
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(())
+        })?;
+        if redact {
+            let mut reply = protected_reply(e, text);
+            if submit || text.contains('\n') { reply.did.push_str(", Return pressed"); }
+            return Ok((reply, true));
+        }
+        let returns = text.matches('\n').count() + usize::from(submit);
+        let suffix = match returns {
+            0 => String::new(),
+            1 => ", Return pressed".into(),
+            n => format!(", Return pressed {n} times"),
+        };
+        let did = format!("typed {} into {}{}", ax::quote(text), e.brief().trim_end(), suffix);
+        Ok((ax::outcome(inst, did, ax::last(inst), after), false))
+    };
+    if let Some(t) = target.filter(|t| !t.trim().is_empty()) {
+        let (e, _) = tap_focus(inst, t).map_err(|_| anyhow::anyhow!("could not confirm focus on target"))?;
+        let snap = ax::snapshot(inst, SnapOpts::default()).map_err(|_| anyhow::anyhow!("foreground snapshot unavailable"))?;
+        let current = snap.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid && x.key == e.key && x.role == e.role && x.web == e.web
+            && x.enabled && !x.covered && !x.offscreen).ok_or_else(|| anyhow::anyhow!("target changed"))?;
+        if snap.foreground_incomplete || snap.overlay || snap.locked || snap.elements.iter().any(|x| (x.pid != e.pid || x.oid != e.oid) && x.focused && editor(x)) {
+            bail!("cannot establish target ownership");
+        }
+        let f = focus_for(inst, current).ok_or_else(|| anyhow::anyhow!("missing target focus reply"))?;
+        return write(current, &f);
+    }
+    let snap = ax::snapshot(inst, SnapOpts::default()).map_err(|_| anyhow::anyhow!("foreground snapshot unavailable"))?;
+    route_untargeted(&snap, |e| focus_for(inst, e), write)
 }
 
 /// ", Return pressed..." of type_text's line
@@ -330,6 +442,7 @@ pub fn find_field(snap: &Snapshot, target: &str) -> Result<El> {
 /// The field for a target on screen now; one scrolled out of view (`snapshot all`) is scrolled into view first
 pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     let snap = ax::snapshot(inst, SnapOpts::default())?;
+    anyhow::ensure!(!snap.foreground_incomplete, "incomplete foreground tree");
     let here = find_field(&snap, target);
     if here.as_ref().is_ok_and(is_field) || !matches!(ax::parse_target(target), Target::Text(_)) {
         return here;
@@ -337,6 +450,7 @@ pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     // no field on screen matches: a field scrolled out of view does (also over a text on screen that only contains
     // the words, as a form's summary line does)
     let all = ax::snapshot(inst, SnapOpts { all: true, ..Default::default() })?;
+    anyhow::ensure!(!all.foreground_incomplete, "incomplete foreground tree");
     let e = match find_field(&all, target) {
         Ok(e) if is_field(&e) => e,
         _ => return here,
@@ -346,7 +460,8 @@ pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     }
     ax::bring_into_view(inst, &e)?;
     let now = ax::snapshot(inst, SnapOpts::default())?;
-    now.get(&e.r).cloned().or_else(|| find_field(&now, target).ok()).ok_or_else(|| anyhow::anyhow!("{target:?} scrolled into view, then not found"))
+    anyhow::ensure!(!now.foreground_incomplete, "incomplete foreground tree");
+    now.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid).cloned().ok_or_else(|| anyhow::anyhow!("{target:?} scrolled into view, then not found"))
 }
 
 fn is_control(e: &El) -> bool {
@@ -470,10 +585,15 @@ pub fn fill(inst: &Instance, fields: &[FillField], submit: &Submit, after: After
     anyhow::ensure!(!fields.is_empty(), "fill: fields required ([{{target, text}}, ...])");
     let before = ax::last(inst);
     let mut done: Vec<String> = vec![];
+    let mut protected = false;
     for (i, fl) in fields.iter().enumerate() {
-        let r = type_into(inst, Some(&fl.target), &fl.text, fl.clear.unwrap_or(true), false, false, After::None);
+        let r = type_result(inst, Some(&fl.target), &fl.text, fl.clear.unwrap_or(true), false, false, After::None);
         match r {
-            Ok(o) => done.push(format!("{}. {}: {}", i + 1, fl.target, o.did)),
+            Ok((o, sensitive)) => {
+                protected |= sensitive;
+                if !protected { done.push(format!("{}. {}: {}", i + 1, fl.target, o.did)); }
+            }
+            Err(e) if protected || e.is::<ProtectedDeliveryError>() => bail!("fill interrupted at field {}", i + 1),
             Err(e) => {
                 let so_far = if done.is_empty() { String::new() } else { format!("\nfilled before it:\n{}", done.join("\n")) };
                 bail!("fill: field {} ({:?}): {e:#}{so_far}", i + 1, fl.target);
@@ -483,15 +603,19 @@ pub fn fill(inst: &Instance, fields: &[FillField], submit: &Submit, after: After
     match submit {
         Submit::None => {}
         Submit::Return => {
-            ax::type_text(inst, "", false, true, false, After::None)?;
+            let (_, sensitive) = type_result(inst, None, "", false, true, false, After::None).map_err(|_| anyhow::anyhow!("fill Return failed"))?;
+            protected |= sensitive;
             done.push("Return pressed".into());
         }
         Submit::Tap(t) => {
-            let e = control_el(inst, t)?;
-            let e = clear_of_keyboard(inst, e)?;
-            let o = ax::tap(inst, &format!("@{}", e.r), 80, After::None)?;
+            let e = control_el(inst, t).map_err(|_| anyhow::anyhow!("fill submit target unavailable"))?;
+            let e = clear_of_keyboard(inst, e).map_err(|_| anyhow::anyhow!("fill submit target obstructed"))?;
+            let o = ax::tap(inst, &format!("@{}", e.r), 80, After::None).map_err(|_| anyhow::anyhow!("fill submit failed"))?;
             done.push(o.did);
         }
+    }
+    if protected {
+        return Ok(Outcome { did: format!("filled {} fields", fields.len()), ..Default::default() });
     }
     Ok(ax::outcome(inst, format!("filled {} field(s):\n{}", fields.len(), done.join("\n")), before, after))
 }
@@ -957,6 +1081,289 @@ mod tests {
         assert!(!target_has_focus(&field, &f));
         f["privacy"] = json!("unknown");
         assert!(target_has_focus(&field, &f));
+    }
+
+    fn secure_scene() -> Snapshot {
+        serde_json::from_str(include_str!("../tests/data/ios-27-2-secure-focus.json")).unwrap()
+    }
+
+    fn bound_secure(e: &El) -> Value {
+        json!({"focused":true, "pid":e.pid, "text_input":true, "privacy":"secure", "kind":"securefield",
+               "oid":"live-editor", "expected_oid":e.oid, "input_binding":"grant"})
+    }
+
+    #[test]
+    fn incomplete_owners_block_a_bindable_editor_and_final_insert_privacy_controls_attachments() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("ax-write-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let inst = Instance {
+            id: "fixture".into(), dir: dir.clone(), name: "fixture".into(), model: String::new(), model_id: String::new(),
+            runtime_dir: String::new(), runtime_root: dir.clone(), runtime_present: true, unavailable: None,
+            ios: String::new(), platform: "ios".into(), build: String::new(), screen: (100, 200), scale: 1.0, corner: 0.0,
+            ring: dir.join("ring"), inner: None, sock: dir.join("hid"), state_dir: dir.clone(), prefix: dir.clone(),
+            log_dir: dir.clone(), is_default: false, udid: "fixture".into(), created: 0,
+        };
+        let live = dir.join("x86sim-ax-fixture-42.sock");
+        let missing = dir.join("x86sim-ax-fixture-43.sock");
+        let listener = UnixListener::bind(&live).unwrap();
+        for sock in [&live, &missing] { std::fs::write(sock.with_extension("fg"), b"app").unwrap(); }
+        let secret = "private-input-marker";
+        let receiver = std::thread::spawn(move || {
+            // A missing, refused, legacy or malformed peer blocks typing before the focus request.
+            for round in 0..=12 {
+                let secure = matches!(round, 7 | 8);
+                let ops: &[&str] = match round {
+                    0..=5 => &["tree"],
+                    12 => &["tree", "focus"], // unknown initial privacy
+                    _ => &["tree", "focus", "insert_bound"],
+                };
+                for &op in ops {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(req["op"], op);
+                    let role = if secure { "securefield" } else { "textfield" };
+                    let reply = match op {
+                        "tree" => json!({"bundle":"app","pid":42,"state":"active","partial":false,"screen":[100,200],"elements":[
+                            {"oid":"x","role":role,"focused":true,"frame":[0,0,50,20]},
+                            {"oid":"mirror","role":"text","focused":false,"label":secret,"frame":[0,60,50,20]}]}),
+                        "focus" => json!({"kind":role,"privacy":if secure {"secure"} else if round == 12 {"unknown"} else {"plain"}, "pid":42,
+                            "focused":true,"text_input":true,"expected_oid":"x","oid":"x","input_binding":"grant"}),
+                        _ if round == 11 => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","value":secret}),
+                        _ => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","protected":secure || round >= 9,"value":secret}),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                }
+            }
+        });
+        for refused in [false, true] {
+            if refused { drop(UnixListener::bind(&missing).unwrap()); }
+            let error = type_into(&inst, None, secret, false, false, false, After::Full).unwrap_err();
+            assert!(error.to_string().contains("foreground input ownership"));
+            assert!(!error.to_string().contains(secret));
+            assert!(missing.with_extension("fg").exists());
+        }
+        // The other active owner used to disappear when its empty tree carried no capability.
+        std::fs::remove_file(&missing).unwrap();
+        let old = UnixListener::bind(&missing).unwrap();
+        let owner = std::thread::spawn(move || {
+            for flags in [json!({}), json!({"partial":"false"}), json!({"partial":true}),
+                          json!({"partial":false,"web_pending":"0"})] {
+                let (mut stream, _) = old.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "tree");
+                let mut answer = json!({"bundle":"old","pid":43,"state":"active","elements":[]});
+                answer.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        for _ in 0..4 {
+            let error = type_into(&inst, None, secret, false, false, false, After::Full).unwrap_err();
+            assert!(error.to_string().contains("foreground input ownership"));
+        }
+        owner.join().unwrap();
+        std::fs::remove_file(missing.with_extension("fg")).unwrap();
+        let plain = type_into(&inst, None, "ordinary", false, false, false, After::None).unwrap();
+        assert!(plain.did.contains("ordinary"));
+        // Initially secure, then initially plain with a protected final insert acknowledgment.
+        for after in [After::Full, After::Diff, After::Full, After::Diff, After::Full] {
+            let reply = ax::type_text(&inst, secret, false, false, false, after).unwrap();
+            assert!(reply.screen.is_none() && reply.diff.is_none());
+            assert!(!reply.text().contains(secret));
+            assert!(!serde_json::to_string(&reply).unwrap().contains(secret));
+        }
+        let err = ax::type_text(&inst, secret, false, false, false, After::Diff).unwrap_err();
+        assert!(err.to_string().contains("cannot confirm input privacy"));
+        assert!(!err.to_string().contains(secret));
+        receiver.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_reply_omits_mirrored_values_and_secure_deltas() {
+        let secret = "private-input-marker";
+        let mut scene = secure_scene();
+        let before = scene.clone();
+        let e = scene.elements.iter_mut().find(|e| e.r == "e11").unwrap();
+        e.label = Some(secret.into());
+        e.value = Some(secret.into());
+        let focus = bound_secure(e);
+        let (reply, sensitive) = deliver_protected(e, &focus, secret, false, false, false, |req| {
+            Some(json!({"inserted":true, "oid":req["oid"], "pid":e.pid, "expected_oid":e.oid,
+                        "value":secret, "screen":secret, "diff":secret}))
+        }).unwrap();
+        assert!(sensitive);
+        let error = deliver_protected(e, &focus, secret, false, false, false, |_| Some(json!({"error":secret}))).unwrap_err();
+        assert!(!error.to_string().contains(secret));
+        for (submit, keys) in [(true, false), (false, true)] {
+            assert!(deliver_protected(e, &focus, secret, false, submit, keys, |_| panic!("unexpected secure key")).is_err());
+        }
+        assert!(reply.diff.is_none() && reply.screen.is_none());
+        assert!(!reply.text().contains(secret));
+        assert!(!serde_json::to_string(&reply).unwrap().contains(secret));
+        assert!(!scene.diff(&before).contains(secret));
+        assert!(!before.diff(&scene).contains(secret));
+    }
+
+    #[test]
+    fn plain_transports_preserve_component_identity_return_and_hardware_keys() {
+        let scene = secure_scene();
+        let mut e = scene.get("e13").unwrap().clone();
+        e.focused = true;
+        e.key = Some("unity:123".into());
+        let focus = json!({"kind":"engine","pid":e.pid,"expected_oid":e.oid});
+        deliver_plain("unity", "Ada", true, false, false, |text, clear| {
+            guarded_insert(&e, &focus, text, clear, false, false, |req| {
+                assert_eq!(req["component"], "unity:123");
+                assert_eq!(req["text"], "Ada");
+                assert_eq!(req["clear"], true);
+                Some(json!({"inserted":true,"expected_oid":e.oid}))
+            })
+        }, |_, _| panic!("unbound engine write")).unwrap();
+        e.key = Some("uitk:17.0.1".into());
+        let mut toolkit = scene.clone();
+        toolkit.front = vec![e.app.clone()];
+        toolkit.elements = vec![e.clone()];
+        let mode = route_untargeted(&toolkit, |_| Some(focus.clone()), |row, grant| input_mode(row, grant)).unwrap();
+        assert_eq!(mode, "unity");
+        let protected = guarded_insert(&e, &focus, "", false, false, true, |req| {
+            assert_eq!(req["component"], "uitk:17.0.1");
+            assert_eq!(req["check"], true);
+            Some(json!({"inserted":true,"expected_oid":e.oid,"protected":false}))
+        }).unwrap();
+        assert!(!protected);
+        for (mode, hardware) in [("web", false), ("plain", false), ("unity", false), ("web", true), ("plain", true), ("unity", true)] {
+            let mut steps = Vec::new();
+            let mut keys = Vec::new();
+            deliver_plain(mode, "a\n", false, true, hardware, |s, _| {
+                steps.push(s.to_owned());
+                Ok(false)
+            }, |c, hid| { keys.push((c, hid)); Ok(()) }).unwrap();
+            if hardware {
+                assert_eq!(keys, vec![(Some('a'), true), (None, true), (None, true)]);
+                assert!(steps.is_empty());
+            } else {
+                assert_eq!(steps, vec!["a"]);
+                assert_eq!(keys, vec![(None, mode == "web"); 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_final_privacy_redacts_and_stops_following_steps() {
+        let scene = secure_scene();
+        let e = scene.get("e13").unwrap();
+        let f = json!({"pid":e.pid,"focused":true,"text_input":true,"oid":e.oid,
+                       "expected_oid":e.oid,"kind":"textfield","privacy":"plain","input_binding":"grant"});
+        for protected in [Value::Null, json!("false"), json!(true)] {
+            let step = |s: &str, clear| guarded_insert(e, &f, s, clear, false, false, |_| {
+                Some(json!({"inserted":true,"pid":e.pid,"oid":e.oid,"expected_oid":e.oid,"protected":protected}))
+            });
+            assert!(deliver_plain("plain", "x", false, false, false, step, |_, _| unreachable!()).unwrap());
+            let err = deliver_plain("plain", "x", false, true, false, step, |_, _| unreachable!()).unwrap_err();
+            assert!(err.is::<ProtectedDeliveryError>());
+        }
+    }
+
+    fn add_competing_editor(s: &mut Snapshot) {
+        let mut e = s.get("e13").unwrap().clone();
+        e.r = "engine".into();
+        e.focused = true;
+        e.pid = 42;
+        e.app = "other.app".into();
+        e.key = Some("unity:10".into());
+        s.elements.push(e);
+    }
+
+    #[test]
+    fn secure_wrapper_routes_with_receiver_verified_identity() {
+        let mut s = secure_scene();
+        s.front.insert(0, "com.apple.InputUI".into());
+        route_untargeted(&s, |e| Some(bound_secure(e)), |e, f| {
+            assert_eq!((e.r.as_str(), e.pid, e.oid.as_str()), ("e11", 3869, "302b0cd00"));
+            guarded_insert(e, f, "example", true, false, false, |req| {
+                assert_eq!(req["mode"], "secure");
+                assert_eq!(req["oid"], "live-editor");
+                assert_eq!(req["expected_oid"], "302b0cd00");
+                Some(json!({"inserted":true,"pid":3869,"oid":"live-editor","expected_oid":"302b0cd00"}))
+            })
+        }).unwrap();
+    }
+
+    #[test]
+    fn competing_editor_rejects_even_a_matching_secure_reply() {
+        let mut s = secure_scene();
+        add_competing_editor(&mut s);
+        let result = route_untargeted(&s, |e| Some(bound_secure(e)), |_, _| -> Result<()> { panic!("unexpected write") });
+        assert_eq!(result.unwrap_err().to_string(), "another process also reports a focused editor");
+    }
+
+    #[test]
+    fn missing_owner_tree_neither_writes_nor_echoes() {
+        let mut s = secure_scene();
+        add_competing_editor(&mut s);
+        s.elements.retain(|e| e.pid == 42);
+        s.front = vec!["other.app".into()];
+        s.elements[0].key = None;
+        let plain = |e: &El| {
+            let mut f = bound_secure(e);
+            f["kind"] = json!("textfield");
+            f["privacy"] = json!("plain");
+            Some(f)
+        };
+        assert!(route_untargeted(&s, plain, |_, _| Ok(())).is_ok());
+        s.foreground_incomplete = true;
+        let supplied = "private-input-marker";
+        let mut writes = 0;
+        let outcome = route_untargeted(&s, |_| panic!("unexpected focus query"), |_, _| {
+            writes += 1;
+            Ok(supplied.to_owned())
+        });
+        assert_eq!(writes, 0);
+        assert!(!outcome.unwrap_err().to_string().contains(supplied));
+    }
+
+    #[test]
+    fn bound_insert_requires_a_capability_and_complete_ack() {
+        let s = secure_scene();
+        let e = s.get("e11").unwrap();
+        let mut f = bound_secure(e);
+        for reply in [None, Some(json!({"inserted":false})),
+                      Some(json!({"inserted":true,"pid":3869,"oid":"live-editor","expected_oid":"another"}))] {
+            assert!(guarded_insert(e, &f, "example", false, false, false, |_| reply).is_err());
+        }
+        f["input_binding"] = Value::Null;
+        assert!(guarded_insert(e, &f, "example", false, false, false, |_| panic!("unexpected write")).is_err());
+    }
+
+    #[test]
+    fn arbitrary_container_never_authorizes_a_bound_editor() {
+        let scene = secure_scene();
+        let mut target = scene.get("e11").unwrap().clone();
+        target.role = "cell".into();
+        let focus = bound_secure(&target);
+        assert!(guarded_insert(&target, &focus, "secret", false, false, false, |_| panic!("container write")).is_err());
+    }
+
+    #[test]
+    fn web_requires_a_bound_nonsecure_dom_target() {
+        let s = secure_scene();
+        let mut e = s.get("e11").unwrap().clone();
+        e.web = true;
+        e.oid = "view#dom:doc.3".into();
+        let mut f = bound_secure(&e);
+        f["kind"] = json!("web");
+        f["privacy"] = json!("unknown");
+        assert!(input_mode(&e, &f).is_err());
+        e.role = "textfield".into();
+        assert_eq!(input_mode(&e, &f).unwrap(), "web");
+        f["expected_oid"] = json!("view#dom:doc.4");
+        assert!(input_mode(&e, &f).is_err());
     }
 
     fn lab(r: &str, role: &str, label: &str, frame: [f64; 4]) -> El {

@@ -296,6 +296,16 @@ impl Hid {
         self.send(&format!("key {} {usage}", if down { "down" } else { "up" }));
     }
 
+    /// Send the complete stroke once. A partial write has an unknown delivery outcome.
+    pub(crate) fn checked_stroke(&mut self, usage: u32, shift: bool) -> std::io::Result<()> {
+        self.connect()?;
+        let mut lines = String::new();
+        if shift { lines.push_str("key down 225\n"); }
+        lines.push_str(&format!("key down {usage}\nkey up {usage}\n"));
+        if shift { lines.push_str("key up 225\n"); }
+        self.sock.as_mut().unwrap().write_all(lines.as_bytes())
+    }
+
     /// A key pressed and let go after `ms`
     pub fn key_tap(&mut self, usage: u32, ms: u64) {
         self.key(true, usage);
@@ -404,6 +414,20 @@ pub fn edge_at(x: f32, y: f32, w: u32, h: u32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn return_writes_a_complete_hid_stroke_and_reports_transport_failure() {
+        use std::io::Read;
+        let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut hid = super::Hid::new(std::path::Path::new(""));
+        hid.sock = Some(tx);
+        hid.checked_stroke(0x28, false).unwrap();
+        let mut bytes = [0; b"key down 40\nkey up 40\n".len()];
+        rx.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"key down 40\nkey up 40\n");
+        drop(rx);
+        assert!(hid.checked_stroke(0x28, false).is_err());
+    }
+
     use super::*;
 
     #[test]

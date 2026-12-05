@@ -309,6 +309,7 @@ typedef struct {
 	id focus;                    // the first responder
 	id focus_item;               // the focus engine's focused item (tvOS: what the remote's select acts on; iPad: keyboard focus)
 	CGRect focus_frame;          // its rect on the screen (CGRectNull: none or unknown)
+	BOOL partial;
 	int budget;                  // max nodes visited
 	// full (the inspector): the containers above the element being walked, the views inside an element (covered) or
 	// holding one (holds): what is left of the interactive views is out of VoiceOver's reach
@@ -366,21 +367,22 @@ static BOOL view_hidden(UIView* v) {
 	return v.hidden || v.alpha < 0.01 || v.accessibilityElementsHidden;
 }
 
-static NSArray* children_of(id o, BOOL* from_subviews) {
+static NSArray* children_of(id o, BOOL* from_subviews, BOOL* partial) {
 	if (from_subviews) *from_subviews = NO;
 	if ([o respondsToSelector:@selector(accessibilityElements)]) {
 		NSArray* a = nil;
-		@try { a = [o accessibilityElements]; } @catch (id ex) { a = nil; }
+		@try { a = [o accessibilityElements]; } @catch (id ex) { *partial = YES; }
 		if (a.count) return a;
 	}
 	NSInteger n = 0;
-	@try { n = [o accessibilityElementCount]; } @catch (id ex) { n = 0; }
+	@try { if ([o respondsToSelector:@selector(accessibilityElementCount)]) n = [o accessibilityElementCount]; } @catch (id ex) { *partial = YES; }
 	if (n > 0 && n != NSNotFound) {
-		NSMutableArray* a = [NSMutableArray arrayWithCapacity:n];
+		if (n > 2000) *partial = YES;
+		NSMutableArray* a = [NSMutableArray arrayWithCapacity:MIN(n, 2000)];
 		for (NSInteger i = 0; i < n && i < 2000; i++) {
 			id c = nil;
-			@try { c = [o accessibilityElementAtIndex:i]; } @catch (id ex) { c = nil; }
-			if (c) [a addObject:c];
+			@try { c = [o accessibilityElementAtIndex:i]; } @catch (id ex) { *partial = YES; }
+			if (c) [a addObject:c]; else *partial = YES;
 		}
 		return a;
 	}
@@ -392,9 +394,12 @@ static NSArray* children_of(id o, BOOL* from_subviews) {
 	return @[];
 }
 
+// Objects from the latest tree. Looking up an OID never dereferences a stale address.
+static NSMapTable<NSString*, id>* snapshot_objects;
+
 static void emit(Walk* w, id e, int depth, NSString* container) {
 	CGRect f = CGRectZero;
-	@try { f = [e accessibilityFrame]; } @catch (id ex) { return; }
+	@try { f = [e accessibilityFrame]; } @catch (id ex) { w->partial = YES; return; }
 	if (CGRectIsNull(f) || CGRectIsInfinite(f)) return;
 	f = place(w, f);
 	BOOL on = CGRectIntersectsRect(f, w->clip) && f.size.width > 0.5 && f.size.height > 0.5;
@@ -410,6 +415,8 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 		hint = str([e accessibilityHint]);
 		if ([e respondsToSelector:@selector(accessibilityIdentifier)]) ident = str([e accessibilityIdentifier]);
 	} @catch (id ex) {
+		w->partial = YES;
+		return;
 	}
 	// the status bar's time as drawn: its label is the wall clock, also while a status bar override (simctl
 	// status_bar --time 9:41) draws another text. The label is kept when it says the shown time (with AM / PM).
@@ -428,6 +435,7 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 	if (is(e, @"UISwitch")) value = [[e valueForKey:@"on"] boolValue] ? @"1" : @"0";
 	NSMutableDictionary* d = [NSMutableDictionary dictionary];
 	d[@"oid"] = hex(e);
+	if (w->pixels) [snapshot_objects setObject:e forKey:d[@"oid"]];
 	d[@"role"] = role;
 	if (label) d[@"label"] = label.length > 400 ? [label substringToIndex:400] : label;
 	if (value) d[@"value"] = value.length > 400 ? [value substringToIndex:400] : value;
@@ -526,7 +534,8 @@ static void walk(Walk* w, id o, int depth, NSString* container) {
 }
 
 static void walk_in(Walk* w, id o, int depth, NSString* container) {
-	if (!o || depth > 80 || --w->budget < 0) return;
+	if (!o) return;
+	if (depth > 80 || --w->budget < 0) { w->partial = YES; return; }
 	if ([w->seen containsObject:[NSValue valueWithPointer:(__bridge void*)o]]) return;
 	[w->seen addObject:[NSValue valueWithPointer:(__bridge void*)o]];
 	if ([o isKindOfClass:[UIView class]]) {
@@ -552,7 +561,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		return;
 	}
 	BOOL leaf = NO;
-	@try { leaf = [o isAccessibilityElement]; } @catch (id ex) { leaf = NO; }
+	@try { leaf = [o isAccessibilityElement]; } @catch (id ex) { w->partial = YES; leaf = NO; }
 	if (leaf) {
 		emit(w, o, depth, container);
 		// UIKit leaves can still host editable / web content deeper (a cell with a text field): look inside views
@@ -563,7 +572,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		if (!deeper) return;
 	}
 	BOOL from_subviews = NO;
-	NSArray* kids = children_of(o, &from_subviews);
+	NSArray* kids = children_of(o, &from_subviews, &w->partial);
 	// a modal child hides its siblings (VoiceOver's rule). For physical UIView subviews
 	// (ordered back-to-front), find the frontmost visible modal subview and keep it along
 	// with any siblings stacked in front of it (e.g. UIDropShadowView above UIDimmingView
@@ -578,6 +587,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 					break;
 				}
 			} @catch (id ex) {
+				w->partial = YES;
 			}
 		}
 	} else {
@@ -589,6 +599,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 					break;
 				}
 			} @catch (id ex) {
+				w->partial = YES;
 			}
 		}
 	}
@@ -645,12 +656,28 @@ static NSString* const kDomWalker = @
 	"const shown = el => { const s = getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0.01; };"
 	"const visible = (el, r) => { if (r.width < 1 || r.height < 1) return false;"
 	"  if (!all && (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw)) return false; return shown(el); };"
+	// Track protected editors and their containers before reading text-backed names (including aria-labelledby).
+	"const protectedEditors = new Set(), containsProtected = new Set();"
+	"for (const el of document.querySelectorAll('input, textarea, [contenteditable], [contenteditable] *, [role]')) {"
+	"  const rl = role(el); if (!(el.matches('input,textarea') || el.isContentEditable ||"
+	"    ['securefield','textfield','searchfield','textbox','searchbox','textview'].includes(rl))) continue;"
+	"  if (el.type !== 'password' && rl !== 'securefield' && getComputedStyle(el).webkitTextSecurity === 'none' &&"
+	"    !(el.autocomplete || '').split(/\\s+/).some(t=>['new-password','current-password'].includes(t))) continue;"
+	"  protectedEditors.add(el); for (let n=el; n && !containsProtected.has(n); n=n.parentElement) containsProtected.add(n); }"
+	"const safeText = el => { if (protectedEditors.has(el)) return '';"
+	"  for (let n=el.parentElement; n; n=n.parentElement) if (protectedEditors.has(n)) return '';"
+	"  if (!containsProtected.has(el)) return (el.innerText || el.textContent || '').trim();"
+	"  const it = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode(n) {"
+	"    if (n.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;"
+	"    return protectedEditors.has(n) || !shown(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP; } });"
+	"  const parts = []; for (let n = it.nextNode(); n; n = it.nextNode()) parts.push(n.data);"
+	"  return parts.join('').trim(); };"
 	"const name = el => { const l = el.getAttribute('aria-label'); if (l) return l;"
-	"  const lb = el.getAttribute('aria-labelledby'); if (lb) { const n = document.getElementById(lb); if (n) return n.innerText; }"
-	"  if (el.labels && el.labels.length) return el.labels[0].innerText;"
+	"  const lb = el.getAttribute('aria-labelledby'); if (lb) { const n = document.getElementById(lb); if (n) return safeText(n); }"
+	"  if (el.labels && el.labels.length) return safeText(el.labels[0]);"
 	"  if (el.tagName === 'IMG') return el.alt; if (el.tagName === 'INPUT' && ['button','submit','reset'].includes(el.type)) return el.value;"
 	"  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return el.placeholder || el.name || '';"
-	"  return (el.innerText || el.textContent || '').trim(); };"
+	"  return safeText(el); };"
 	// an <iframe>: where its document's viewport sits (its content box), for the frame's own walk
 	"const frame = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);"
 	"  const pl = parseFloat(s.paddingLeft) || 0, pt = parseFloat(s.paddingTop) || 0, pr = parseFloat(s.paddingRight) || 0, pb = parseFloat(s.paddingBottom) || 0;"
@@ -660,24 +687,23 @@ static NSString* const kDomWalker = @
 	"const walk = (root) => { const it = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT); let el = it.currentNode;"
 	"  while (el && out.length < 600) { let skip = false;"
 	"    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') { frame(el); skip = true; }"
-	"    const r0 = skip ? null : role(el);"
+	"    const isPwd = protectedEditors.has(el); const r0 = isPwd ? 'securefield' : (skip ? null : role(el));"
 	"    if (!skip && (r0 !== null || (el.childElementCount === 0 || [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim().length > 1)))) {"
 	"      const r = el.getBoundingClientRect();"
 	"      if (visible(el, r)) {"
-	"        let rl = r0; let label = name(el);"
+	"        let rl = r0; let label = rl && !isPwd ? name(el) : '';"
 	"        if (!rl) { const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').replace(/\\s+/g, ' ').trim();"
 	"          if (own.length > 1) { rl = 'text'; label = own; } }"
-	"        if (rl) { const isPwd = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';"
-	"          if (isPwd) rl = 'securefield';"
+	"        if (rl) {"
 	"          const e = { role: rl, label: (label || '').replace(/\\s+/g, ' ').trim().slice(0, 300), x: r.left, y: r.top, w: r.width, h: r.height, key: key(el) };"
-	"          if (el.id) e.id = el.id; if (!isPwd && 'value' in el && rl !== 'button' && el.value !== undefined && el.value !== '') e.value = String(el.value).slice(0, 300);"
+	"          if (el.id) e.id = el.id; if (!containsProtected.has(el) && 'value' in el && rl !== 'button' && el.value !== undefined && el.value !== '') e.value = String(el.value).slice(0, 300);"
 	"          if (el.disabled) e.enabled = false; if (el.checked) e.selected = true; if (document.activeElement === el) e.focused = true;"
 	"          if (rl === 'link') e.href = el.href; out.push(e);"
 	"          if (r0 && rl !== 'text' && rl !== 'heading') skip = true; }"
 	"      } }"
-	"    if (skip) { let n = it.nextSibling(); while (!n && it.parentNode()) n = it.nextSibling(); el = n; } else el = it.nextNode(); } };"
+	"    if (skip || isPwd) { let n = it.nextSibling(); while (!n && it.parentNode()) n = it.nextSibling(); el = n; } else el = it.nextNode(); } };"
 	"walk(document.body || document.documentElement);"
-	"return JSON.stringify({ url: location.href, title: document.title, sx: scrollX, sy: scrollY, vw, vh, items: out, frames });"
+	"return JSON.stringify({ partial: out.length >= 600, url: location.href, title: document.title, sx: scrollX, sy: scrollY, vw, vh, items: out, frames });"
 	"})()";
 
 // The frames of a web view, parents before children: [{info: WKFrameInfo, parent: index or -1}]
@@ -696,8 +722,11 @@ static NSString* frame_url(id info) {
 }
 
 // Places every frame's items in the main frame's client coordinates and converts them to screen points.
+static char web_frame_map_key;
 static NSArray* web_compose(WKWebView* v, NSArray* nodes, NSArray* results, BOOL all, NSDictionary* wv) {
 	NSMutableArray* out = [NSMutableArray array];
+	NSMutableDictionary* frames = [NSMutableDictionary dictionary];
+	objc_setAssociatedObject(v, &web_frame_map_key, frames, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 	if (!results.count || ![results[0] isKindOfClass:[NSDictionary class]]) return out;
 	NSDictionary* page = results[0];
 	UIScrollView* sv = v.scrollView;
@@ -760,6 +789,7 @@ static NSArray* web_compose(WKWebView* v, NSArray* nodes, NSArray* results, BOOL
 			for (NSString* k in @[ @"role", @"label", @"value", @"id", @"enabled", @"selected", @"focused", @"href", @"key" ])
 				if (it[k]) d[k] = it[k];
 			d[@"oid"] = [NSString stringWithFormat:@"%@#%@", hex(v), it[@"key"] ?: @(count)];
+			if ([it[@"focused"] boolValue]) frames[d[@"oid"]] = nodes[i][@"info"];
 			count++;
 			d[@"frame"] = @[ @(round(f.origin.x * 10) / 10), @(round(f.origin.y * 10) / 10), @(round(f.size.width * 10) / 10),
 				@(round(f.size.height * 10) / 10) ];
@@ -789,11 +819,11 @@ static void walk_web(NSDictionary* wv, BOOL all, double deadline, void (^done)(N
 	__block BOOL finished = NO;
 	__block NSArray* nodes = @[ @{ @"info": [NSNull null], @"parent": @(-1) } ];
 	NSMutableArray* results = [NSMutableArray arrayWithObject:[NSNull null]];
-	__block int waiting = 1;
+	__block int waiting = 1, failed = 0;
 	void (^finish)(void) = ^{
 		if (finished) return;
 		finished = YES;
-		done(web_compose(v, nodes, results, all, wv), waiting);
+		done(web_compose(v, nodes, results, all, wv), waiting + failed);
 	};
 	void (^eval)(id, NSUInteger) = ^(id info, NSUInteger i) {
 		void (^got)(id, NSError*) = ^(id res, NSError* err) {
@@ -804,6 +834,7 @@ static void walk_web(NSDictionary* wv, BOOL all, double deadline, void (^done)(N
 			} else {
 				alog("web frame %lu: %s", (unsigned long)i, err.description.UTF8String ?: "no result");
 			}
+			if (results[i] == NSNull.null || [results[i][@"partial"] boolValue]) failed++;
 			if (--waiting == 0) finish();
 		};
 		if (@available(iOS 14.0, *))
@@ -823,6 +854,7 @@ static void walk_web(NSDictionary* wv, BOOL all, double deadline, void (^done)(N
 		if (finished) return;
 		NSMutableArray* fl = [NSMutableArray array];
 		flatten_frames(root, -1, fl);
+		if (fl.count > 40) failed++;
 		if (fl.count < 2) {
 			eval(nil, 0);
 			return;
@@ -1434,6 +1466,7 @@ static CGRect focus_frame_of(id item) {
 	return ff;
 }
 
+static id input_target(UIResponder* responder, NSString* oid);
 static void tree(NSDictionary* req, void (^reply)(NSDictionary*));
 
 // The walk once the accessibility bundles load_ax() asked for are in (they load on the main queue, after this
@@ -1494,6 +1527,7 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	w.all = [req[@"all"] boolValue];
 	w.focus = first_responder();
 	w.budget = 20000;
+	snapshot_objects = [NSMapTable strongToWeakObjectsMapTable];
 	w.pixels = [NSMutableArray array];
 	if ([req[@"full"] boolValue]) {
 		w.full = YES;
@@ -1514,6 +1548,7 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		w.clip = CGRectIntersection(w.screen, place(&w, to_screen(wins[i], [wins[i] bounds])));
 		walk(&w, wins[i], 0, nil);
 	}
+	d[@"partial"] = (w.budget < 0 || w.partial) ? @YES : @NO;
 	if (w.focus) d[@"focus"] = hex(w.focus);
 	if (w.pixels.count) d[@"pixels"] = w.pixels;
 	if (w.focus_item) {
@@ -1537,9 +1572,30 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 			if (g_anim_what) d[@"animating_what"] = g_anim_what;
 			break;
 		}
-	if (!w.webviews.count) {
-		d[@"elements"] = w.out;
+	UIResponder* treeResponder = w.focus;
+	BOOL needsEditor = [treeResponder conformsToProtocol:@protocol(UIKeyInput)];
+	void (^finish_tree)(NSArray*) = ^(NSArray* elements) {
+		BOOL sawEditor = NO;
+		NSMutableArray* rows = [NSMutableArray arrayWithCapacity:elements.count];
+		for (NSDictionary* element in elements) {
+			NSMutableDictionary* row = [element mutableCopy];
+			BOOL editor = [@[@"textfield", @"securefield", @"searchfield", @"textview", @"textbox", @"searchbox"] containsObject:row[@"role"]];
+			if (treeResponder && editor && !row[@"focused"] && ![row[@"web"] boolValue] &&
+				![row[@"engine"] length]) {
+				@try {
+					if (input_target(treeResponder, row[@"oid"])) row[@"focused"] = @YES;
+				} @catch (id ex) { d[@"partial"] = @YES; }
+			}
+			if (!row[@"focused"]) row[@"focused"] = @NO;
+			if (editor && [row[@"focused"] boolValue]) sawEditor = YES;
+			[rows addObject:row];
+		}
+		if (needsEditor && !sawEditor) d[@"partial"] = @YES;
+		d[@"elements"] = rows;
 		reply(d);
+	};
+	if (!w.webviews.count) {
+		finish_tree(w.out);
 		return;
 	}
 #if SIMAX_WEB
@@ -1554,13 +1610,11 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 			[out addObjectsFromArray:items];
 			pending += pend;
 			if (--left) return;
-			d[@"elements"] = out;
 			if (pending) d[@"web_pending"] = @(pending);
-			reply(d);
+			finish_tree(out);
 		});
 #else
-	d[@"elements"] = w.out;
-	reply(d);
+	finish_tree(w.out);
 #endif
 }
 
@@ -1592,6 +1646,232 @@ id simax_find_oid(NSString* oid) { return find_oid(oid); }
 UIResponder* simax_first_responder(void) { return first_responder(); }
 NSString* simax_hex(id o) { return hex(o); }
 BOOL simax_actions_handle(NSString* op, NSDictionary* req, void (^reply)(NSDictionary*));
+
+// The focus reply names both the snapshot element and the live first responder.
+static __weak UIResponder* bound_responder;
+static __weak id bound_target;
+static NSString *input_token, *bound_oid;
+
+static BOOL ancestor(id parent, id child) {
+	if (!parent || !child) return NO;
+	NSMutableArray* pending = [NSMutableArray arrayWithObject:child];
+	NSHashTable* seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+	while (pending.count && seen.count < 128) {
+		id node = pending.lastObject;
+		[pending removeLastObject];
+		if (node == parent) return YES;
+		if ([seen containsObject:node]) continue;
+		[seen addObject:node];
+		UIView* up = [node isKindOfClass:UIView.class] ? [(UIView*)node superview] : nil;
+		if (up) [pending addObject:up];
+		id container = [node respondsToSelector:@selector(accessibilityContainer)] ? [node accessibilityContainer] : nil;
+		if (container && container != up) [pending addObject:container];
+	}
+	return NO;
+}
+
+static BOOL unique_editor(UIView* root, UIResponder* responder, NSString* ident, id coordinator) {
+	NSMutableArray<UIView*>* pending = [NSMutableArray arrayWithObject:root];
+	BOOL found = NO;
+	NSUInteger visits = 0;
+	while (pending.count) {
+		if (++visits > 2048) return NO;
+		UIView* v = pending.lastObject;
+		[pending removeLastObject];
+		BOOL matches = coordinator ? ([v isKindOfClass:UITextField.class] && [(UITextField*)v delegate] == coordinator)
+			: ([v conformsToProtocol:@protocol(UIKeyInput)] && (!ident || [ident isEqual:v.accessibilityIdentifier]));
+		if (matches) {
+			if (v != responder) return NO;
+			found = YES;
+		}
+		[pending addObjectsFromArray:v.subviews];
+	}
+	return found;
+}
+
+static id input_target(UIResponder* r, NSString* oid) {
+	if (![oid isKindOfClass:NSString.class] || !oid.length) return nil;
+#if SIMAX_WEB
+	if ([NSStringFromClass(r.class) containsString:@"WKContentView"] && [r isKindOfClass:UIView.class]) {
+		for (UIView* v = (UIView*)r; v; v = v.superview) {
+			if (![v isKindOfClass:WKWebView.class]) continue;
+			NSDictionary* frames = objc_getAssociatedObject(v, &web_frame_map_key);
+			return frames[oid] && [oid hasPrefix:[hex(v) stringByAppendingString:@"#dom:"]] ? v : nil;
+		}
+		return nil;
+	}
+#endif
+	id target = [snapshot_objects objectForKey:oid];
+	if (!target) return nil;
+	uint64_t traits = [target accessibilityTraits];
+	if (!(traits & (kTraitTextEntry | UIAccessibilityTraitSearchField)) &&
+		![target isKindOfClass:UITextField.class] && ![target isKindOfClass:UITextView.class]) return nil;
+	if (target == r) return target;
+	// A shared text-field delegate cannot identify one SwiftUI editor.
+	UITextField* field = nil;
+	id coordinator = nil;
+	if ([r isKindOfClass:UITextField.class] && [(UITextField*)r delegate] == target) {
+		field = (UITextField*)r;
+		coordinator = target;
+	} else if ([target isKindOfClass:UITextField.class] && [(UITextField*)target delegate] == (id)r) {
+		field = target;
+		coordinator = r;
+	}
+	if (field) return field.window && unique_editor(field.window, field, nil, coordinator) ? target : nil;
+	if (ancestor(r, target)) return target;
+	if (![r isKindOfClass:UIView.class]) return nil;
+	UIView* scope = nil;
+	if ([target isKindOfClass:UIView.class]) scope = target;
+	else if ([target respondsToSelector:@selector(accessibilityContainer)]) {
+		id node = target;
+		for (NSUInteger i = 0; i < 32 && [node respondsToSelector:@selector(accessibilityContainer)]; i++) {
+			id parent = [node accessibilityContainer];
+			if ([parent isKindOfClass:UIView.class]) { scope = parent; break; }
+			if (!parent || parent == node) break;
+			node = parent;
+		}
+	}
+	if (!scope || ![(UIView*)r isDescendantOfView:scope]) return nil;
+	NSString* ident = nil;
+	if (scope != target && scope != r) {
+		// Sibling proxies sharing a hosting view need a field-specific identity.
+		ident = [target respondsToSelector:@selector(accessibilityIdentifier)] ? [target accessibilityIdentifier] : nil;
+		if (!ident.length || ![ident isEqual:((UIView*)r).accessibilityIdentifier]) return nil;
+	}
+	return unique_editor(scope, r, ident, nil) ? target : nil;
+}
+
+// A SwiftUI coordinator can own first-responder status while its associated
+// UITextField implements the traits and text-storage operations.
+static UIResponder* native_writer(UIResponder* responder, id target) {
+	if ([target isKindOfClass:UITextField.class] && [(UITextField*)target delegate] == (id)responder)
+		return target;
+	return responder;
+}
+
+static BOOL active_input(UIResponder* r) {
+	return UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+		r && r == first_responder() && r.isFirstResponder;
+}
+
+NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy) {
+	input_token = nil;
+	if (!active_input(r)) return nil;
+	id target = input_target(r, oid);
+	if (!target) return nil;
+#if SIMAX_WEB
+	if ([target isKindOfClass:WKWebView.class]) {
+		if (![r conformsToProtocol:@protocol(UIKeyInput)] || obj_secure_signal(r) == 1) return nil;
+	} else
+#endif
+	{
+		UIResponder* writer = native_writer(r, target);
+		if (![writer conformsToProtocol:@protocol(UIKeyInput)] || ![writer respondsToSelector:@selector(isSecureTextEntry)]) return nil;
+		BOOL secure = [(id<UITextInputTraits>)writer isSecureTextEntry];
+		if (!secure && (obj_secure_signal(r) == 1 || simax_input_privacy(target, [target accessibilityTraits]) != 0)) return nil;
+		*verifiedPrivacy = secure ? 1 : 0;
+	}
+	bound_responder = r;
+	bound_target = target;
+	bound_oid = [oid copy];
+	input_token = NSUUID.UUID.UUIDString;
+	return input_token;
+}
+
+static NSDictionary* rejected(void) {
+	return @{ @"inserted": @NO };
+}
+
+static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
+	NSString* oid = req[@"expected_oid"];
+	if ([req[@"mode"] isEqual:@"unity"]) {
+		if (![oid isKindOfClass:NSString.class] || ![req[@"pid"] isEqual:@(getpid())] ||
+			UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+			[first_responder() conformsToProtocol:@protocol(UIKeyInput)]) { reply(rejected()); return; }
+		reply(simax_unity_type(req) ?: rejected());
+		return;
+	}
+	UIResponder* r = bound_responder;
+	id target = bound_target;
+	if (!input_token || ![input_token isEqual:req[@"binding"]] || ![bound_oid isEqual:oid] ||
+		![req[@"pid"] isEqual:@(getpid())]) { reply(rejected()); return; }
+	input_token = nil;
+	NSString* text = req[@"text"];
+	if (![text isKindOfClass:NSString.class] || !active_input(r) || ![req[@"oid"] isEqual:hex(r)] ||
+		!target || target != input_target(r, oid)) { reply(rejected()); return; }
+	NSDictionary* ack = @{ @"inserted": @YES, @"pid": @(getpid()), @"oid": hex(r), @"expected_oid": oid };
+#if SIMAX_WEB
+	if ([target isKindOfClass:WKWebView.class]) {
+		if (![req[@"mode"] isEqual:@"web"] || [req[@"submit"] boolValue] || obj_secure_signal(r) == 1) { reply(rejected()); return; }
+		if (@available(iOS 14.0, *)) {
+			NSDictionary* frames = objc_getAssociatedObject(target, &web_frame_map_key);
+			id frame = frames[oid];
+			NSString* key = [oid substringFromIndex:([hex(target) length] + 1)];
+			NSString* js = @"const e=document.activeElement, s=window.__simax; const plain=()=>{"
+				"if (!document.hasFocus() || document.activeElement!==e || !e || !s || !s.ids.has(e) || key!=='dom:'+s.tag+'.'+s.ids.get(e)) return false;"
+				"if (e.closest('[aria-readonly=true],[aria-disabled=true],[role=securefield]') || "
+				"['new-password','current-password'].some(t=>(e.autocomplete||'').split(' ').includes(t)) || "
+				"e.disabled || e.readOnly || e.matches(':disabled') || "
+				"getComputedStyle(e).webkitTextSecurity!=='none') return false;"
+				"const input=e instanceof HTMLInputElement, area=e instanceof HTMLTextAreaElement;"
+				"if (!area && !(input && ['text','search','tel','url','email'].includes(e.type)) && !(!input && e.isContentEditable)) return false;"
+				"return true; }; if (!plain()) return false; if (check) return 'plain';"
+				"const input=e instanceof HTMLInputElement, area=e instanceof HTMLTextAreaElement;"
+				"if (!area && !input && e.isContentEditable) {"
+				" const sel=getSelection(); if (!sel || !sel.rangeCount) return false;"
+				" const range=sel.getRangeAt(0); if (!e.contains(range.commonAncestorContainer)) return false;"
+				" if (clear) range.selectNodeContents(e); range.deleteContents(); const node=document.createTextNode(text);"
+				" range.insertNode(node); range.setStartAfter(node); range.collapse(true); sel.removeAllRanges(); sel.addRange(range);"
+				"} else { if (!area && !(input && ['text','search','tel','url','email'].includes(e.type))) return false;"
+				"const start=clear?0:(e.selectionStart??e.value.length), end=clear?e.value.length:(e.selectionEnd??start);"
+				"if (e.selectionStart!==null) e.setRangeText(text,start,end,'end');"
+				"else e.value=e.value.slice(0,start)+text+e.value.slice(end); }"
+				"e.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertText',data:text}));"
+				"return plain()?'plain':'protected';";
+			[(WKWebView*)target callAsyncJavaScript:js arguments:@{ @"key":key, @"text":text,
+				@"clear":req[@"clear"], @"check":req[@"check"] ?: @NO } inFrame:frame == NSNull.null ? nil : frame
+				inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError* err) {
+					if (err || !([result isEqual:@"plain"] || [result isEqual:@"protected"])) { reply(rejected()); return; }
+					NSMutableDictionary* response = [ack mutableCopy];
+					response[@"protected"] = (![result isEqual:@"plain"] || !active_input(r) || obj_secure_signal(r) == 1) ? @YES : @NO;
+					reply(response);
+				}];
+			return;
+		}
+		reply(rejected()); return;
+	}
+#endif
+	BOOL secure = [req[@"mode"] isEqual:@"secure"];
+	if ([req[@"submit"] boolValue] || (!secure && ![req[@"mode"] isEqual:@"plain"])) { reply(rejected()); return; }
+	UIResponder* writer = native_writer(r, target);
+	BOOL (^valid)(void) = ^BOOL{
+		if (!active_input(r) || target != input_target(r, oid) ||
+			native_writer(r, target) != writer || ![writer conformsToProtocol:@protocol(UIKeyInput)] ||
+			![writer respondsToSelector:@selector(isSecureTextEntry)] || [(id<UITextInputTraits>)writer isSecureTextEntry] != secure) return NO;
+		return secure || (obj_secure_signal(r) != 1 && simax_input_privacy(target, [target accessibilityTraits]) == 0);
+	};
+	if (!valid() || (secure && [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound)) {
+		reply(rejected()); return;
+	}
+	if ([req[@"check"] boolValue]) {
+		NSMutableDictionary* check = [ack mutableCopy];
+		check[@"protected"] = @(secure);
+		reply(check);
+		return;
+	}
+	if ([req[@"clear"] boolValue]) {
+		if (![writer conformsToProtocol:@protocol(UITextInput)]) { reply(rejected()); return; }
+		id<UITextInput> input = (id<UITextInput>)writer;
+		UITextRange* all = [input textRangeFromPosition:input.beginningOfDocument toPosition:input.endOfDocument];
+		if (!all || !valid()) { reply(rejected()); return; }
+		[input replaceRange:all withText:text];
+	} else {
+		[(id<UIKeyInput>)writer insertText:text];
+	}
+	NSMutableDictionary* response = [ack mutableCopy];
+	response[@"protected"] = (secure || !valid()) ? @YES : @NO;
+	reply(response);
+}
 
 static NSDictionary* type_text(NSDictionary* req) {
 	// a Unity input field with the focus: through the component (insertText: does not reach it)
@@ -1912,6 +2192,11 @@ static void handle(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		return;
 	}
 	if ([op isEqualToString:@"ax"]) { load_ax(); reply(@{ @"ax": @YES }); return; }
+	if ([op isEqualToString:@"insert_bound"]) {
+		@try { insert_bound(req, reply); }
+		@catch (id ex) { reply(@{ @"error": @"secure insertion outcome unknown" }); }
+		return;
+	}
 	if ([op isEqualToString:@"type"]) { reply(type_text(req)); return; }
 	if ([op isEqualToString:@"action"]) { reply(perform_action(req)); return; }
 	if (simax_actions_handle(op, req, reply)) return;   // focus, control, setvalue (simax_actions.m)
@@ -2031,6 +2316,8 @@ static void serve(int fd) {
 				dispatch_async(dispatch_get_main_queue(), ^{
 					uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 					@try {
+						// Let the socket worker return its timeout if this write is already overdue.
+						if ([req[@"op"] isEqual:@"insert_bound"] && (t1 - t0) >= timeout * NSEC_PER_SEC) return;
 						handle(req, ^(NSDictionary* r) {
 							NSMutableDictionary* m = [r mutableCopy];
 							m[@"wait_ms"] = @((t1 - t0) / 1000000);
@@ -2043,10 +2330,12 @@ static void serve(int fd) {
 						dispatch_semaphore_signal(sem);
 					}
 				});
+				NSData* response;
 				if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0)
-					answer = [NSJSONSerialization dataWithJSONObject:@{ @"error": @"busy: the main thread did not answer in time",
+					response = [NSJSONSerialization dataWithJSONObject:@{ @"error": @"busy: the main thread did not answer in time",
 						@"pid": @(getpid()), @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"" } options:0 error:nil];
-				if (!write_all(fd, answer.bytes, answer.length) || !write_all(fd, "\n", 1)) goto out;
+				else response = answer;
+				if (!write_all(fd, response.bytes, response.length) || !write_all(fd, "\n", 1)) goto out;
 			}
 		}
 	}

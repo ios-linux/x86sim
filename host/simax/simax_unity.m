@@ -395,6 +395,13 @@ static NSString* inst_key(Obj* comp) {
 	return ok ? [NSString stringWithFormat:@"unity:%d", u_i32(id_, 0)] : [@"unity:" stringByAppendingString:hexp(comp)];
 }
 
+// Treat unavailable traits as protected. Password and Pin are content types 7 and 8.
+static BOOL plain_component(Obj* field) {
+	int content = u_i32(u_get(field, "contentType"), -1);
+	int input = u_i32(u_get(field, "inputType"), -1);
+	return content >= 0 && content != 7 && content != 8 && (input == 0 || input == 1);
+}
+
 // uGUI / TextMeshPro
 static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 	Klass *button = u_class("UnityEngine.UI", "Button"), *toggle = u_class("UnityEngine.UI", "Toggle"),
@@ -412,8 +419,8 @@ static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 			value = fmtf(u_f32(u_get(c, "value"), 0));
 			cls = @"UnityEngine.UI.Slider";
 		} else if (u_is(c, input) || u_is(c, tmpin)) {
-			role = @"textfield";
-			value = u_str(u_get(c, "text"));
+			role = plain_component(c) ? @"textfield" : @"securefield";
+			if ([role isEqual:@"textfield"]) value = u_str(u_get(c, "text"));
 			label = text_of(u_get(c, "placeholder"));
 			cls = u_is(c, input) ? @"UnityEngine.UI.InputField" : @"TMPro.TMP_InputField";
 		} else if (u_is(c, text) || u_is(c, tmptext)) {
@@ -438,7 +445,7 @@ static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 		if (out.count == before) continue;
 		NSMutableDictionary* d = out.lastObject;
 		if (![role isEqualToString:@"text"] && !u_b(u_call(c, "IsInteractable", 0, NULL, NULL, NULL), YES)) d[@"enabled"] = @NO;
-		if ([role isEqualToString:@"textfield"] && u_b(u_get(c, "isFocused"), NO)) d[@"focused"] = @YES;
+		if (([role isEqual:@"textfield"] || [role isEqual:@"securefield"]) && u_b(u_get(c, "isFocused"), NO)) d[@"focused"] = @YES;
 		if ([role isEqualToString:@"adjustable"]) {
 			d[@"min"] = @(u_f32(u_get(c, "minValue"), 0));
 			d[@"max"] = @(u_f32(u_get(c, "maxValue"), 1));
@@ -458,6 +465,17 @@ static BOOL named_like(Obj* o, const char* const* names, const char** which) {
 
 typedef struct { float x, y; } UV2;
 typedef struct { float x, y, w, h; } URect;
+
+// TextField can delegate focus to its inner text editor.
+static Obj* focused_text_field(Obj* panel) {
+	static const char* const types[] = { "TextField", NULL };
+	Obj* node = u_get(u_get(panel, "focusController"), "focusedElement");
+	for (int i = 0; node && i <= 48; i++, node = u_get(node, "parent")) {
+		const char* kind = NULL;
+		if (named_like(node, types, &kind)) return node;
+	}
+	return NULL;
+}
 
 static void uitk_walk(Geo* g, Obj* ve, UV2 p0, UV2 k, NSString* path, NSMutableArray* out, int depth) {
 	if (!ve || depth > 48 || out.count > 2000) return;
@@ -479,13 +497,21 @@ static void uitk_walk(Geo* g, Obj* ve, UV2 p0, UV2 k, NSString* path, NSMutableA
 				label = u_str(u_get(ve, "label"));
 				Obj* val = u_get(ve, "value");
 				if (!strcmp(kind, "Toggle")) { role = @"switch"; value = u_b(val, NO) ? @"1" : @"0"; }
-				else if (!strcmp(kind, "TextField")) { role = @"textfield"; value = u_str(val); }
+				else if (!strcmp(kind, "TextField")) {
+					BOOL protected = u_b(u_get(ve, "isPasswordField"), YES);
+					role = protected ? @"securefield" : @"textfield";
+					if (!protected) value = u_str(val);
+				}
 				else { role = @"adjustable"; value = !strcmp(kind, "SliderInt") ? [NSString stringWithFormat:@"%d", u_i32(val, 0)] : fmtf(u_f32(val, 0)); }
 			}
 			if (!label) label = u_str(u_get(ve, "name"));
-			if (label || value) {
+			if (label || value || !strcmp(kind, "TextField")) {
+				NSUInteger before = out.count;
 				add(out, ve, role, label, value, vr, [@"uitk:" stringByAppendingString:path], [NSString stringWithFormat:@"UnityEngine.UIElements.%s", kind]);
-				if (!u_b(u_get(ve, "enabledInHierarchy"), YES) && out.count) ((NSMutableDictionary*)out.lastObject)[@"enabled"] = @NO;
+				if (out.count == before) return;
+				NSMutableDictionary* row = out.lastObject;
+				if (!u_b(u_get(ve, "enabledInHierarchy"), YES)) row[@"enabled"] = @NO;
+				if (!strcmp(kind, "TextField")) row[@"focused"] = focused_text_field(u_get(ve, "panel")) == ve ? @YES : @NO;
 			}
 			return;   // a control's insides (its label, text input) are part of it
 		}
@@ -632,6 +658,12 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 		for (NSValue* v in u_objects(@[ [NSValue valueWithPointer:k] ])) {
 			Obj* f = v.pointerValue;
 			if (!u_b(u_get(f, "isFocused"), NO)) continue;
+			if (req[@"expected_oid"] && (![req[@"expected_oid"] isEqual:hexp(f)] ||
+				![req[@"component"] isEqual:inst_key(f)] || !plain_component(f) ||
+				u_b(u_get(f, "readOnly"), YES) || !u_b(u_get(f, "isActiveAndEnabled"), NO) ||
+				!u_b(u_call(f, "IsInteractable", 0, NULL, NULL, NULL), NO))) continue;
+			if (req[@"expected_oid"] && [req[@"check"] boolValue])
+				return @{ @"inserted": @YES, @"expected_oid": hexp(f), @"protected": @NO };
 			NSString* old = clear ? @"" : (u_str(u_get(f, "text")) ?: @"");
 			NSString* now = [old stringByAppendingString:t];
 			void* a[] = { u_mkstr(now) };
@@ -643,6 +675,8 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			if (kb) u_call(kb, "set_text", 1, NULL, a, NULL);
 			Obj* ev = u_get(f, "onEndEdit");
 			if (ev) u_call(ev, "Invoke", 1, NULL, a, NULL);
+			if (req[@"expected_oid"]) return @{ @"inserted": @YES, @"expected_oid": hexp(f),
+				@"protected": ((!plain_component(f) || !u_b(u_get(f, "isFocused"), NO)) ? @YES : @NO) };
 			BOOL pwd = (u_i32(u_get(f, "contentType"), 0) == 7);  // ContentType.Password
 			NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{
 				@"typed": @(t.length),
@@ -656,15 +690,37 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 	Klass* doc = u_class("UnityEngine.UIElements", "UIDocument");
 	if (doc)
 		for (NSValue* v in u_objects(@[ [NSValue valueWithPointer:doc] ])) {
-			Obj* fe = u_get(u_get(u_get(u_get(v.pointerValue, "rootVisualElement"), "panel"), "focusController"), "focusedElement");
-			static const char* const tf[] = { "TextField", NULL };
-			const char* kind = NULL;
-			if (!fe || !named_like(fe, tf, &kind)) continue;
+			Obj* root = u_get(v.pointerValue, "rootVisualElement");
+			Obj* panel = u_get(root, "panel");
+			Obj* fe = focused_text_field(panel);
+			if (!fe) continue;
+			if (req[@"expected_oid"]) {
+				if (![req[@"expected_oid"] isEqual:hexp(fe)] || u_b(u_get(fe, "isPasswordField"), YES) ||
+					u_b(u_get(fe, "isReadOnly"), YES) || !u_b(u_get(fe, "enabledInHierarchy"), NO)) continue;
+				// Resolve the same document + child-index key emitted by uitk_walk.
+				BOOL ok = NO;
+				Obj* ident = u_call(v.pointerValue, "GetInstanceID", 0, NULL, NULL, &ok);
+				if (!ok || ![req[@"component"] isKindOfClass:NSString.class]) continue;
+				NSArray* parts = [req[@"component"] componentsSeparatedByString:@"."];
+				if (![parts.firstObject isEqual:[NSString stringWithFormat:@"uitk:%d", u_i32(ident, 0)]] || parts.count > 49) continue;
+				Obj* node = root;
+				for (NSUInteger j = 1; node && j < parts.count; j++) {
+					int32_t index = [parts[j] intValue];
+					if (index < 0 || index >= u_i32(u_get(node, "childCount"), 0) ||
+						![parts[j] isEqual:[NSString stringWithFormat:@"%d", index]]) { node = NULL; break; }
+					void* args[] = { &index };
+					node = u_call(node, "ElementAt", 1, NULL, args, NULL);
+				}
+				if (node != fe) continue;
+				if ([req[@"check"] boolValue]) return @{ @"inserted": @YES, @"expected_oid": hexp(fe), @"protected": @NO };
+			}
 			NSString* old = clear ? @"" : (u_str(u_get(fe, "value")) ?: @"");
 			void* a[] = { u_mkstr([old stringByAppendingString:t]) };
 			BOOL ok = NO;
 			u_call(fe, "set_value", 1, NULL, a, &ok);   // a ChangeEvent, as typing sends
 			if (!ok) return @{ @"error": @"the UI Toolkit text field did not take the text" };
+			if (req[@"expected_oid"]) return @{ @"inserted": @YES, @"expected_oid": hexp(fe),
+				@"protected": ((focused_text_field(panel) != fe || u_b(u_get(fe, "isPasswordField"), YES)) ? @YES : @NO) };
 			BOOL pwd = u_b(u_get(fe, "isPasswordField"), NO);
 			NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{
 				@"typed": @(t.length),
