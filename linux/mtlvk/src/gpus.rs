@@ -141,6 +141,9 @@ pub fn prepare_loader(listing: bool) {
         return;
     }
     ensure_loader();
+    if std::env::var_os("VK_DRIVER_FILES").is_some_and(|p| !p.is_empty()) {
+        return;
+    }
     let Some(icd) = lavapipe_icd() else { return };
     let mut v = std::env::var("VK_ADD_DRIVER_FILES").unwrap_or_default();
     if !v.split(':').any(|p| p == icd) {

@@ -78,6 +78,8 @@ struct Flight {
     reported: bool,
 }
 
+static COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+static LAST_RETIRED: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static FLIGHT: Mutex<BTreeMap<u64, Flight>> = Mutex::new(BTreeMap::new());
 static ON: AtomicBool = AtomicBool::new(false);
@@ -98,6 +100,8 @@ pub fn committed(conn: usize, cb: u64, summary: Summary) -> u64 {
 
 /// The command buffer of `token` completed (`ok`) or failed.
 pub fn done(token: u64, ok: bool) {
+    COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+    LAST_RETIRED.store(token, Ordering::Relaxed);
     let Some(f) = FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) else { return };
     if f.reported || !ok {
         eprintln!("mtlvk hang: conn{} cb {:#x} {} after {:.1} s", f.conn, f.cb, if ok { "completed" } else { "FAILED" }, f.at.elapsed().as_secs_f64());
@@ -116,9 +120,16 @@ pub fn start(device: Device) {
         eprintln!("mtlvk: command buffers not complete {:.1} s after commit are logged (MTLVK_HANG_SECS)", limit.as_secs_f64());
     }
     let _ = std::thread::Builder::new().name("hang-watch".into()).spawn(move || {
+        let diagnostics = std::env::var_os("MTLVK_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let mut sample = Instant::now();
         let mut loss_logged = false;
         loop {
             std::thread::sleep(Duration::from_millis(500));
+            if diagnostics && sample.elapsed() >= Duration::from_secs(5) {
+                eprintln!("mtlvk progress: commits={} completions={} last_retired={}",
+                    NEXT.load(Ordering::Relaxed) - 1, COMPLETIONS.load(Ordering::Relaxed), LAST_RETIRED.load(Ordering::Relaxed));
+                sample = Instant::now();
+            }
             if !loss_logged {
                 if let Some(loss) = device.loss() {
                     loss_logged = true;
@@ -179,6 +190,21 @@ fn log_driver(device: &Device) {
     let p = props.properties;
     let name = driver.driver_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
     let info = driver.driver_info_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    if std::env::var("MTLVK_DIAGNOSTICS").as_deref() == Ok("1") {
+        eprintln!("mtlvk diag: driver={name} info={info} version={} pipeline_uuid={:02x?} threads={:?} manifest={:?}",
+            p.driver_version, p.pipeline_cache_uuid, std::env::var_os("LP_NUM_THREADS"), std::env::var_os("VK_DRIVER_FILES"));
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            let paths: std::collections::BTreeSet<_> = maps.lines().filter_map(|line| line.split_once('/').map(|(_, path)| path))
+                .filter(|path| path.rsplit('/').next() == Some("libvulkan_lvp.so")).collect();
+            for path in paths {
+                let path = format!("/{path}");
+                let note = std::process::Command::new("readelf").env("LC_ALL", "C").args(["-n", &path]).output().ok();
+                let notes = note.as_ref().map(|out| String::from_utf8_lossy(&out.stdout)).unwrap_or_default();
+                let id = notes.lines().find_map(|line| line.trim().strip_prefix("Build ID: ")).unwrap_or("unknown");
+                eprintln!("mtlvk diag: mapped={path} build_id={id}");
+            }
+        }
+    }
     eprintln!(
         "mtlvk: Vulkan driver {name} (id {}) {info}, API {}.{}.{}, vendor {:#06x} device {:#06x}",
         driver.driver_id.as_raw(),
