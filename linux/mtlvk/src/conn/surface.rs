@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn validate_bind_fd_enforces_sealable_memfd_invariants() {
-        let make_memfd = |flags, size, seals| {
+        let make_memfd = |flags: libc::c_uint, size: u64, seals: libc::c_int| {
             let raw = unsafe { libc::memfd_create(c"darling-memory-entry".as_ptr(), flags) };
             assert!(raw >= 0);
             let file = unsafe { File::from_raw_fd(raw) };
