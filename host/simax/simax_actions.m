@@ -19,6 +19,7 @@
 id simax_find_oid(NSString* oid);
 UIResponder* simax_first_responder(void);
 NSString* simax_hex(id o);
+int simax_input_privacy(id e, uint64_t t);
 
 static BOOL isa_(id o, NSString* cls) {
 	Class c = NSClassFromString(cls);
@@ -54,13 +55,15 @@ static NSDictionary* focus_info(void) {
 	BOOL input = [r conformsToProtocol:@protocol(UIKeyInput)];
 	d[@"text_input"] = @(input);
 	NSString* kind = @"other";
-	BOOL secure = NO;
+	uint64_t rt = 0;
+	@try { rt = [r accessibilityTraits]; } @catch (id ex) { rt = 0; }
+	int privacy = simax_input_privacy(r, rt);
+	BOOL secure = (privacy == 1);
 	if ([cls containsString:@"WKContentView"]) kind = @"web";
+	else if (secure) kind = @"securefield";
 	else if (isa_(r, @"UISearchTextField")) kind = @"searchfield";
-	else if (isa_(r, @"UITextField")) {
-		secure = [kv(r, @"secureTextEntry") boolValue];
-		kind = secure ? @"securefield" : @"textfield";
-	} else if (isa_(r, @"UITextView")) kind = @"textview";
+	else if (isa_(r, @"UITextField")) kind = @"textfield";
+	else if (isa_(r, @"UITextView")) kind = @"textview";
 	else if (input) kind = @"keyinput";
 	d[@"kind"] = kind;
 	if ([r isKindOfClass:[UIView class]]) {
@@ -71,8 +74,10 @@ static NSDictionary* focus_info(void) {
 		d[@"inside"] = up;
 	}
 	if (![kind isEqualToString:@"web"] && ![kind isEqualToString:@"other"]) {
-		NSString* t = s_(kv(r, @"text"));
-		if (t) d[@"value"] = secure ? [@"" stringByPaddingToLength:t.length withString:@"•" startingAtIndex:0] : t;
+		if (privacy == 0) {
+			NSString* t = s_(kv(r, @"text"));
+			if (t) d[@"value"] = t;
+		}
 		NSString* ph = [r respondsToSelector:@selector(placeholder)] ? s_(((id(*)(id, SEL))objc_msgSend)(r, @selector(placeholder))) : nil;
 		if (ph) d[@"placeholder"] = ph;
 		NSString* l = s_([r accessibilityLabel]);

@@ -491,6 +491,8 @@ static NSDictionary* set_value(NSDictionary* req) {
 	return after;
 }
 
+extern int simax_input_privacy(id e, uint64_t t);
+
 static NSDictionary* control_info(NSDictionary* req) {
 	id e = simax_find_oid(req[@"oid"] ?: @"");
 	if (!e) return err(@"element gone");
@@ -498,7 +500,10 @@ static NSDictionary* control_info(NSDictionary* req) {
 	if (c) return describe(c, e);
 	uint64_t t = 0;
 	@try { t = [e accessibilityTraits]; } @catch (id ex) { t = 0; }
-	if (t & UIAccessibilityTraitAdjustable) return @{ @"kind": @"adjustable", @"value": s_([e accessibilityValue]) ?: @"" };
+	if (t & UIAccessibilityTraitAdjustable) {
+		NSString* val = simax_input_privacy(e, t) == 0 ? (s_([e accessibilityValue]) ?: @"") : @"";
+		return @{ @"kind": @"adjustable", @"value": val };
+	}
 	return @{ @"kind": @"none", @"class": NSStringFromClass([e class]) };
 }
 

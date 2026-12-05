@@ -201,20 +201,35 @@ pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool,
         },
     };
     let pid = f["pid"].as_u64().unwrap_or(0) as u32;
+    let is_secure = f["kind"] == "securefield" || el.as_ref().is_some_and(|e| e.role == "securefield");
+    let ret_suffix = {
+        let n_ret = text.chars().filter(|c| *c == '\n').count() + usize::from(submit);
+        match n_ret {
+            0 => String::new(),
+            1 => ", Return pressed".to_string(),
+            n => format!(", Return pressed {n} times"),
+        }
+    };
     let mut o = ax::type_text(inst, text, clear, submit, keys, After::None)?;
     // where it went: the same object still focused, and its value now (a submit may end editing: then the field as it
     // was is all there is to say)
     let now = focus_of(inst, pid);
     let field = el.as_ref().map_or_else(|| describe_focus(&f), El::brief);
+    let shown_txt = if is_secure { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { shown(text, &f) };
     match &now {
         Some(n) if n["oid"] != f["oid"] && !submit && !text.contains('\n') => {
             bail!("typed, but the focus moved from {} to {} while typing: check where the text went", describe_focus(&f), describe_focus(n))
         }
         Some(n) if n["oid"] == f["oid"] && f["kind"] != "web" => {
-            o.did = format!("typed {} into {}{}{}", shown(text, &f), field.trim_end(), n["value"].as_str().map(|v| format!(" (now {})", ax::quote(v))).unwrap_or_default(), returns(&o.did));
+            let val = if is_secure || n["kind"] == "securefield" {
+                String::new()
+            } else {
+                n["value"].as_str().map(|v| format!(" (now {})", ax::quote(v))).unwrap_or_default()
+            };
+            o.did = format!("typed {} into {}{}{}", shown_txt, field.trim_end(), val, ret_suffix);
         }
-        _ if el.is_some() => {
-            o.did = format!("typed {} into {}{}", shown(text, &f), field.trim_end(), returns(&o.did));
+        _ if el.is_some() || is_secure => {
+            o.did = format!("typed {} into {}{}", shown_txt, field.trim_end(), ret_suffix);
         }
         _ => {}
     }
