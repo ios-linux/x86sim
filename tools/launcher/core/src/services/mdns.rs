@@ -46,6 +46,8 @@ const RELEASE: u32 = 18;
 const CONNECTION_DELEGATE: u32 = 19;
 const CANCEL: u32 = 63;
 
+const IF_LOCAL_ONLY: u32 = u32::MAX; // kDNSServiceInterfaceIndexLocalOnly
+const LOOPBACK_IFINDEX: u32 = 1; // Linux lo
 const PRIMARY_TXT_REG_INDEX: u32 = 0xffff_ffff;
 const CONN_QUEUE_CAP: usize = 256;
 const BROKER_MAX_LINE: usize = 65_536;
@@ -204,22 +206,37 @@ fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
     std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex")).ok()?.trim().parse::<u32>().ok().filter(|&i| i != 0)
 }
 
-/// Resolves the Linux egress interface index for a non-loopback peer IP in the responder's network namespace.
-/// Queries NETLINK_ROUTE (RTM_GETROUTE -> RTA_OIF) directly so Linux policy routing tables, WireGuard tunnels,
-/// and preferred source addresses on different links all yield the true egress interface index.
-/// Falls back to longest-prefix + lowest-metric /proc/net/route if netlink is unavailable.
-/// Returns None for loopback addresses or unroutable peers so callers fall back to the default interface.
-pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
+#[derive(Clone, Copy, Debug)]
+struct PeerRoute {
+    ifindex: u32,
+    same_machine: bool,
+}
+
+fn advertised_route(ip: IpAddr, oif: Option<u32>, interfaces: &[crate::host::HostInterface]) -> Option<PeerRoute> {
+    // Every runner owns loopback literals. A peer advertising one supplies no evidence of locality.
     if ip.is_loopback() {
         return None;
     }
-    if let Some(oif) = netlink_route_oif(ip) {
-        return Some(oif);
-    }
-    match ip {
+    let owner = interfaces
+        .iter()
+        .filter(|i| i.ifindex != 0 && i.addr_info.iter().any(|a| a.local == ip))
+        .min_by_key(|i| (i.has_flag("LOOPBACK"), i.ifindex))
+        .map(|i| i.ifindex);
+    let ifindex = owner.or(oif.filter(|&idx| idx != 0))?;
+    Some(PeerRoute { ifindex, same_machine: owner.is_some() || oif == Some(LOOPBACK_IFINDEX) })
+}
+
+fn resolve_peer_route(ip: IpAddr) -> Option<PeerRoute> {
+    let oif = netlink_route_oif(ip).or_else(|| match ip {
         IpAddr::V4(v4) => proc_route_ifindex_v4(v4),
         IpAddr::V6(_) => None,
-    }
+    });
+    advertised_route(ip, oif, &crate::host::ip_json(&["addr", "show"]))
+}
+
+/// DNS-SD interface for a peer address in the responder's network namespace.
+pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
+    resolve_peer_route(ip).map(|route| route.ifindex)
 }
 
 #[derive(Debug)]
@@ -328,6 +345,7 @@ struct Reg {
     ifindex: u32,
     live: bool,
     advertise_ip: Option<IpAddr>,
+    same_machine: bool,
 }
 
 impl Reg {
@@ -358,9 +376,12 @@ fn default_ttl() -> u32 {
 }
 
 impl BrokerReg {
-    fn from_local(peer_id: &str, r: &Reg, fallback_ip: Option<IpAddr>) -> Self {
+    fn from_local(peer_id: &str, r: &Reg, fallback_ip: Option<IpAddr>) -> Option<Self> {
+        if r.ifindex == IF_LOCAL_ONLY {
+            return None;
+        }
         let port = if r.port.len() >= 2 { [r.port[0], r.port[1]] } else { [0, 0] };
-        BrokerReg {
+        Some(BrokerReg {
             peer_id: peer_id.to_string(),
             reg_id: r.reg_id,
             generation: r.generation,
@@ -372,11 +393,12 @@ impl BrokerReg {
             txt: r.txt.clone(),
             ttl: if r.ttl > 0 { r.ttl } else { 120 },
             advertise_ip: r.advertise_ip.or(fallback_ip).map(|ip| ip.to_string()),
-        }
+        })
     }
 
-    fn into_remote_reg(self, ifindex: u32) -> Reg {
+    fn into_remote_reg(self, srv: &Server) -> Reg {
         let advertise_ip = self.advertise_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
+        let route = advertise_ip.filter(|ip| !ip.is_loopback()).and_then(|ip| (srv.route_resolver)(ip));
         Reg {
             reg_id: self.reg_id,
             generation: self.generation,
@@ -387,9 +409,10 @@ impl BrokerReg {
             port: self.port.to_vec(),
             txt: if self.txt.is_empty() { vec![0] } else { self.txt },
             ttl: if self.ttl > 0 { self.ttl } else { 120 },
-            ifindex,
+            ifindex: route.map_or(srv.ifindex, |r| r.ifindex),
             live: true,
             advertise_ip,
+            same_machine: route.is_some_and(|r| r.same_machine),
         }
     }
 }
@@ -520,7 +543,7 @@ pub struct Server {
     local_hostname: String,
     advertise_ip: Option<IpAddr>,
     probe_delay: Duration,
-    route_resolver: Arc<dyn Fn(IpAddr) -> Option<u32> + Send + Sync>,
+    route_resolver: Arc<dyn Fn(IpAddr) -> Option<PeerRoute> + Send + Sync>,
     reg: Mutex<Registry>,
     next: AtomicU64,
     next_reg_id: AtomicU64,
@@ -538,7 +561,7 @@ fn rr(name: &str, t: u16, class: u16, rdata: &[u8], ttl: u32) -> Vec<u8> {
 
 impl Server {
     pub fn new(ifindex: u32, cfg: BrokerConfig) -> Arc<Self> {
-        Self::new_with_route_resolver(ifindex, cfg, Arc::new(resolve_route_ifindex))
+        Self::with_peer_routes(ifindex, cfg, Arc::new(resolve_peer_route))
     }
 
     pub fn new_with_route_resolver(
@@ -546,6 +569,12 @@ impl Server {
         cfg: BrokerConfig,
         route_resolver: Arc<dyn Fn(IpAddr) -> Option<u32> + Send + Sync>,
     ) -> Arc<Self> {
+        Self::with_peer_routes(ifindex, cfg, Arc::new(move |ip| {
+            route_resolver(ip).filter(|&idx| idx != 0).map(|ifindex| PeerRoute { ifindex, same_machine: ifindex == LOOPBACK_IFINDEX })
+        }))
+    }
+
+    fn with_peer_routes(ifindex: u32, cfg: BrokerConfig, route_resolver: Arc<dyn Fn(IpAddr) -> Option<PeerRoute> + Send + Sync>) -> Arc<Self> {
         let pid = std::process::id();
         static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -574,17 +603,6 @@ impl Server {
             srv.start_broker_client(addr, cfg.token);
         }
         srv
-    }
-
-    fn resolve_remote_ifindex(&self, br: &BrokerReg) -> u32 {
-        let resolved = br
-            .advertise_ip
-            .as_deref()
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .filter(|ip| !ip.is_loopback())
-            .and_then(|ip| (self.route_resolver)(ip))
-            .filter(|&idx| idx != 0);
-        resolved.unwrap_or(self.ifindex)
     }
 
     fn start_broker_client(self: &Arc<Self>, addr: String, token: Option<String>) {
@@ -674,7 +692,7 @@ impl Server {
         rg.regs
             .iter()
             .filter(|(_, r)| r.live)
-            .map(|(_, r)| BrokerReg::from_local(&self.peer_id, r, self.advertise_ip))
+            .filter_map(|(_, r)| BrokerReg::from_local(&self.peer_id, r, self.advertise_ip))
             .collect()
     }
 
@@ -711,14 +729,14 @@ impl Server {
                         continue;
                     }
                     let key = (br.peer_id.clone(), br.reg_id);
-                    let remote_if = self.resolve_remote_ifindex(&br);
-                    let reg = br.into_remote_reg(remote_if);
+                    let reg = br.into_remote_reg(self);
                     let prev = rg.remote_regs.get(&key).cloned();
                     if epoch == cur_epoch && prev.as_ref().is_some_and(|p| p.generation > reg.generation) {
                         continue;
                     }
                     let is_new_or_renamed = prev.as_ref().is_none_or(|p| {
                         p.name != reg.name || p.rtype != reg.rtype || p.domain != reg.domain || p.ifindex != reg.ifindex
+                            || p.same_machine != reg.same_machine
                     });
                     if is_new_or_renamed {
                         if let Some(old) = &prev {
@@ -745,14 +763,14 @@ impl Server {
                     rg.remote_epoch.insert(peer_id.clone(), epoch);
                 }
                 let key = (br.peer_id.clone(), br.reg_id);
-                let remote_if = self.resolve_remote_ifindex(&br);
-                let reg = br.into_remote_reg(remote_if);
+                let reg = br.into_remote_reg(self);
                 let prev = rg.remote_regs.get(&key).cloned();
                 if epoch == cur_epoch && prev.as_ref().is_some_and(|p| p.generation > reg.generation) {
                     return;
                 }
                 let is_new_or_renamed = prev.as_ref().is_none_or(|p| {
                     p.name != reg.name || p.rtype != reg.rtype || p.domain != reg.domain || p.ifindex != reg.ifindex
+                        || p.same_machine != reg.same_machine
                 });
                 debug!(
                     "broker upsert peer={peer_id} name={:?} ifindex={} gen={} new={is_new_or_renamed} txt_len={}",
@@ -824,14 +842,25 @@ impl Server {
         }
     }
 
+    fn matches_scope(&self, reg: &Reg, ifindex: u32) -> bool {
+        match ifindex {
+            0 => true,
+            IF_LOCAL_ONLY => reg.same_machine,
+            _ => ifindex == self.iface(reg.ifindex),
+        }
+    }
+
+    fn scoped_reply_iface(&self, reg: &Reg, ifindex: u32) -> u32 {
+        if ifindex == 0 { self.iface(reg.ifindex) } else { ifindex }
+    }
+
     /// Enqueues non-blocking in-memory browse frames in exact mutation order (socket writes happen on each Conn's writer thread).
     fn enqueue_browse(&self, rg: &Registry, reg: &Reg, add: bool) {
         let body = browse_body(reg);
         let flags = if add { F_ADD } else { 0 };
-        let iface = self.iface(reg.ifindex);
         for (k, (t, d, b_if), conn) in &rg.browses {
-            if *t == reg.rtype && *d == reg.domain && (*b_if == 0 || *b_if == iface) {
-                conn.reply(reply_op(BROWSE), &k.1, flags, iface, ERR_NONE, &body);
+            if *t == reg.rtype && *d == reg.domain && self.matches_scope(reg, *b_if) {
+                conn.reply(reply_op(BROWSE), &k.1, flags, self.scoped_reply_iface(reg, *b_if), ERR_NONE, &body);
             }
         }
     }
@@ -843,8 +872,8 @@ impl Server {
         let reg_iface = self.iface(reg.ifindex);
         let mut delivered = 0usize;
         for q in &rg.txt_queries {
-            if q.rrtype == T_TXT && q.name_lc == full_lc && (q.ifindex == 0 || q.ifindex == reg_iface) {
-                let reply_iface = if q.ifindex != 0 { q.ifindex } else { reg_iface };
+            if q.rrtype == T_TXT && q.name_lc == full_lc && self.matches_scope(reg, q.ifindex) {
+                let reply_iface = self.scoped_reply_iface(reg, q.ifindex);
                 // Match Apple mDNSResponder: remove the replaced TXT record before adding the new one
                 // so NWBrowser / libsystem_dnssd updates its cached metadata immediately.
                 if let Some(old) = prev_txt.filter(|o| *o != reg.txt.as_slice()) {
@@ -862,10 +891,9 @@ impl Server {
     fn enqueue_txt_remove(&self, rg: &Registry, old: &Reg) {
         let full = old.full_name();
         let full_lc = full.to_lowercase();
-        let old_iface = self.iface(old.ifindex);
         for q in &rg.txt_queries {
-            if q.rrtype == T_TXT && q.name_lc == full_lc && (q.ifindex == 0 || q.ifindex == old_iface) {
-                let reply_iface = if q.ifindex != 0 { q.ifindex } else { old_iface };
+            if q.rrtype == T_TXT && q.name_lc == full_lc && self.matches_scope(old, q.ifindex) {
+                let reply_iface = self.scoped_reply_iface(old, q.ifindex);
                 let rm_body = rr(&full, T_TXT, q.rrclass, &old.txt, 0);
                 q.conn.reply(reply_op(QUERY), &q.key.1, 0, reply_iface, ERR_NONE, &rm_body);
             }
@@ -888,7 +916,7 @@ impl Server {
                     if prev.live {
                         self.enqueue_browse(&rg, &prev, false);
                         self.enqueue_txt_remove(&rg, &prev);
-                        old_removed = Some(prev.reg_id);
+                        old_removed = (prev.ifindex != IF_LOCAL_ONLY).then_some(prev.reg_id);
                     }
                 }
                 None => rg.regs.push((key, reg)),
@@ -924,7 +952,9 @@ impl Server {
             self.enqueue_txt(&rg, &reg, None);
             BrokerReg::from_local(&self.peer_id, &reg, self.advertise_ip)
         };
-        self.emit_broker(BrokerMsg::Upsert { peer_id: self.peer_id.clone(), epoch: 0, reg: broker_reg });
+        if let Some(reg) = broker_reg {
+            self.emit_broker(BrokerMsg::Upsert { peer_id: self.peer_id.clone(), epoch: 0, reg });
+        }
         true
     }
 
@@ -955,7 +985,7 @@ impl Server {
             let updated = rg.regs[i].1.clone();
             if updated.live {
                 self.enqueue_txt(&rg, &updated, Some(&prev_txt));
-                Some(BrokerReg::from_local(&self.peer_id, &updated, self.advertise_ip))
+                BrokerReg::from_local(&self.peer_id, &updated, self.advertise_ip)
             } else {
                 None
             }
@@ -974,9 +1004,8 @@ impl Server {
             None => rg.browses.push((key, (regtype.clone(), domain.clone(), ifindex), conn.clone())),
         }
         for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
-            let reg_iface = self.iface(reg.ifindex);
-            if reg.live && reg.rtype == regtype && reg.domain == domain && (ifindex == 0 || ifindex == reg_iface) {
-                conn.reply(reply_op(BROWSE), &ctx, F_ADD, reg_iface, ERR_NONE, &browse_body(reg));
+            if reg.live && reg.rtype == regtype && reg.domain == domain && self.matches_scope(reg, ifindex) {
+                conn.reply(reply_op(BROWSE), &ctx, F_ADD, self.scoped_reply_iface(reg, ifindex), ERR_NONE, &browse_body(reg));
             }
         }
     }
@@ -995,10 +1024,9 @@ impl Server {
         rg.txt_queries.push(QuerySub { key, name_lc: name_lc.clone(), rrtype, rrclass, ifindex, conn: conn.clone() });
         let mut answered = false;
         for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
-            let reg_iface = self.iface(reg.ifindex);
-            if reg.live && reg.full_name().to_lowercase() == name_lc && (ifindex == 0 || reg_iface == ifindex) {
+            if reg.live && reg.full_name().to_lowercase() == name_lc && self.matches_scope(reg, ifindex) {
                 let ttl = if reg.ttl > 0 { reg.ttl } else { 120 };
-                let reply_iface = if ifindex != 0 { ifindex } else { reg_iface };
+                let reply_iface = self.scoped_reply_iface(reg, ifindex);
                 let body = rr(&dotted(name), T_TXT, rrclass, &reg.txt, ttl);
                 conn.reply(reply_op(QUERY), &ctx, F_ADD, reply_iface, ERR_NONE, &body);
                 answered = true;
@@ -1020,7 +1048,9 @@ impl Server {
                     if reg.live {
                         self.enqueue_browse(&rg, &reg, false);
                         self.enqueue_txt_remove(&rg, &reg);
-                        removed_ids.push(reg.reg_id);
+                        if reg.ifindex != IF_LOCAL_ONLY {
+                            removed_ids.push(reg.reg_id);
+                        }
                     }
                 } else {
                     i += 1;
@@ -1034,6 +1064,7 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn find(&self, name: &str, regtype: &str, domain: &str) -> Option<Reg> {
         self.find_scoped(name, regtype, domain, 0)
     }
@@ -1048,7 +1079,7 @@ impl Server {
                 r.name == name
                     && r.rtype == regtype
                     && r.domain == domain
-                    && (ifindex == 0 || self.iface(r.ifindex) == ifindex)
+                    && self.matches_scope(r, ifindex)
             })
             .cloned()
     }
@@ -1060,10 +1091,9 @@ impl Server {
         let mut addrs: Vec<(IpAddr, u32)> = Vec::new();
         let mut matched = false;
         for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
-            let reg_iface = self.iface(reg.ifindex);
-            if reg.host.to_lowercase() == host_dot_lc && (ifindex == 0 || reg_iface == ifindex) {
+            if reg.host.to_lowercase() == host_dot_lc && self.matches_scope(reg, ifindex) {
                 matched = true;
-                let reply_iface = if ifindex != 0 { ifindex } else { reg_iface };
+                let reply_iface = self.scoped_reply_iface(reg, ifindex);
                 match reg.advertise_ip {
                     Some(ip) => {
                         if !addrs.contains(&(ip, reply_iface)) {
@@ -1088,8 +1118,7 @@ impl Server {
         let n = dotted(name).to_lowercase();
         let rg = self.reg.lock().unwrap();
         rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()).any(|reg| {
-            let reg_iface = self.iface(reg.ifindex);
-            n == reg.full_name().to_lowercase() && (ifindex == 0 || reg_iface == ifindex)
+            n == reg.full_name().to_lowercase() && self.matches_scope(reg, ifindex)
         })
     }
 
@@ -1103,10 +1132,9 @@ impl Server {
                 continue;
             }
             let full = reg.full_name().to_lowercase();
-            let reg_iface = self.iface(reg.ifindex);
-            if n == full && (ifindex == 0 || reg_iface == ifindex) {
+            if n == full && self.matches_scope(reg, ifindex) {
                 let ttl = if reg.ttl > 0 { reg.ttl } else { 120 };
-                let reply_iface = if ifindex != 0 { ifindex } else { reg_iface };
+                let reply_iface = self.scoped_reply_iface(reg, ifindex);
                 return Some((
                     match rrtype {
                         T_TXT => vec![(reg.txt.clone(), reply_iface)],
@@ -1192,9 +1220,10 @@ fn do_addrinfo(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, pr
         return;
     }
     for &t in &want {
-        let recs = lookup(&host, t);
+        // A LocalOnly miss must stay local. Neither DNS nor NSS is interface-scoped.
+        let recs = if ifindex == IF_LOCAL_ONLY { Some(Vec::new()) } else { lookup(&host, t) };
         let mut got: Vec<(Vec<u8>, u32)> = recs.iter().flatten().filter(|x| x.rtype == t).map(|x| (x.rdata.clone(), x.ttl)).collect();
-        if (recs.is_some() && got.is_empty() && t == T_A) || recs.is_none() {
+        if ifindex != IF_LOCAL_ONLY && ((recs.is_some() && got.is_empty() && t == T_A) || recs.is_none()) {
             // not in DNS: /etc/hosts, localhost and the like (nsswitch), as the Mac's daemon also reads /etc/hosts
             got.extend(system_addrs(&host, t == T_AAAA).into_iter().map(|a| (a, 60)));
         }
@@ -1233,7 +1262,7 @@ fn do_query(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, (name
         }
         return;
     }
-    let recs = lookup(&name, rrtype);
+    let recs = if ifindex == IF_LOCAL_ONLY { Some(Vec::new()) } else { lookup(&name, rrtype) };
     let got: Vec<&Record> = recs.iter().flatten().filter(|x| x.rtype == rrtype || (flags & F_RETURN_INTERMEDIATES != 0 && x.rtype == T_CNAME)).collect();
     if !got.is_empty() {
         for x in &got {
@@ -1419,6 +1448,7 @@ impl Session {
                         ifindex,
                         live: false,
                         advertise_ip: None,
+                        same_machine: true,
                     },
                 );
                 if ipc_flags & IPC_FLAGS_NOREPLY == 0 {
@@ -1471,7 +1501,7 @@ impl Session {
                 if let Some(reg) = reg {
                     let full = reg.full_name();
                     let body = [s(&full), s(&reg.host), reg.port.clone(), (reg.txt.len() as u16).to_be_bytes().to_vec(), reg.txt.clone()].concat();
-                    conn.reply(reply_op(RESOLVE), &ctx, 0, if ifindex != 0 { ifindex } else { srv.iface(reg.ifindex) }, ERR_NONE, &body);
+                    conn.reply(reply_op(RESOLVE), &ctx, 0, srv.scoped_reply_iface(&reg, ifindex), ERR_NONE, &body);
                 }
             }
             ENUMERATION => {
@@ -1812,6 +1842,7 @@ mod tests {
                 ifindex: 2,
                 live: false,
                 advertise_ip: None,
+                same_machine: true,
             },
         );
         // Updating TXT before probe finishes must still allow publication with updated TXT, and invalid index must fail.
@@ -1908,6 +1939,57 @@ mod tests {
     }
 
     #[test]
+    fn local_only_resolves_same_machine_broker_addresses() {
+        let same_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 131, 250));
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(10, 204, 0, 2));
+        let interfaces = serde_json::from_value::<Vec<crate::host::HostInterface>>(serde_json::json!([
+            {"ifname":"eth0","ifindex":2,"flags":["UP"],"addr_info":[{"local":same_ip,"scope":"global","prefixlen":24}]}
+        ])).unwrap();
+        assert!(advertised_route(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(LOOPBACK_IFINDEX), &interfaces).is_none());
+        assert!(advertised_route(same_ip, Some(2), &interfaces).unwrap().same_machine);
+        assert!(advertised_route(same_ip, Some(LOOPBACK_IFINDEX), &[]).unwrap().same_machine);
+        let srv = Server::with_peer_routes(2, BrokerConfig::default(), Arc::new(move |ip| {
+            let oif = if ip == same_ip { LOOPBACK_IFINDEX } else { 4 };
+            advertised_route(ip, Some(oif), &interfaces)
+        }));
+        let host = "shared.local.";
+        for (peer, ip) in [("same-runner", same_ip), ("remote-runner", remote_ip)] {
+            srv.apply_broker_msg(BrokerMsg::Upsert {
+                peer_id: peer.into(),
+                epoch: 1,
+                reg: BrokerReg {
+                    peer_id: peer.into(),
+                    reg_id: 1,
+                    generation: 1,
+                    name: peer.into(),
+                    rtype: "_x86sim-mc._tcp.".into(),
+                    domain: "local.".into(),
+                    host: host.into(),
+                    port: 43000u16.to_be_bytes(),
+                    txt: vec![0],
+                    ttl: 120,
+                    advertise_ip: Some(ip.to_string()),
+                },
+            });
+        }
+
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let conn = Conn::new(1, writer);
+        for (scope, expected) in [(IF_LOCAL_ONLY, same_ip), (2, same_ip), (4, remote_ip)] {
+            // A shared hostname makes an out-of-scope address visible if filtering regresses.
+            assert_eq!(srv.host_addrs(host, scope), Some(vec![(expected, scope)]));
+            do_addrinfo(&srv, &conn, [0; 8], F_TIMEOUT, scope, 1, host.into());
+            let IpAddr::V4(expected) = expected else { unreachable!() };
+            assert_eq!(
+                read_reply(&mut reader),
+                (reply_op(ADDRINFO), F_ADD, scope, ERR_NONE, rr(host, T_A, 1, &expected.octets(), 120)),
+            );
+        }
+        conn.mark_closed();
+    }
+
+    #[test]
     fn broker_sync_resolves_per_peer_route_ifindex() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1991,6 +2073,7 @@ mod tests {
                 ifindex: 2,
                 live: false,
                 advertise_ip: None,
+                same_machine: true,
             },
         );
         let (lw, _lr) = UnixStream::pair().unwrap();
@@ -2011,6 +2094,7 @@ mod tests {
                 ifindex: 2,
                 live: false,
                 advertise_ip: None,
+                same_machine: true,
             },
         );
 
@@ -2075,6 +2159,28 @@ mod tests {
     }
 
     #[test]
+    fn local_only_registration_stays_off_the_broker() {
+        let srv = Server::new(2, BrokerConfig { probe_delay: Some(Duration::MAX), ..Default::default() });
+        let (tx, rx) = mpsc::sync_channel(8);
+        *srv.broker_tx.lock().unwrap() = Some(tx);
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let conn = Conn::new(1, writer);
+        let ctx = [1; 8];
+        srv.register(&conn, ctx, Reg {
+            reg_id: 0, generation: 0, name: "Private".into(), rtype: "_private._tcp.".into(),
+            domain: "local.".into(), host: srv.local_hostname.clone(), port: vec![0, 80], txt: vec![0],
+            ttl: 120, ifindex: IF_LOCAL_ONLY, live: false, advertise_ip: None, same_machine: true,
+        });
+        let id = srv.reg.lock().unwrap().regs[0].1.reg_id;
+        assert!(srv.publish_local_reg((conn.id, ctx), id));
+        assert_eq!(srv.update_txt(&conn, ctx, PRIMARY_TXT_REG_INDEX, vec![1, b'x'], 60), ERR_NONE);
+        assert_eq!(srv.find("Private", "_private._tcp.", "local.").unwrap().txt, vec![1, b'x']);
+        assert!(srv.live_local_broker_regs().is_empty());
+        srv.forget(&conn, Some(ctx));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn txt_query_during_probing_delivers_single_add_without_duplicate() {
         let srv = Server::new(
             2,
@@ -2106,6 +2212,7 @@ mod tests {
                 ifindex: 2,
                 live: false,
                 advertise_ip: None,
+                same_machine: true,
             },
         );
         let reg_id = srv.reg.lock().unwrap().regs[0].1.reg_id;

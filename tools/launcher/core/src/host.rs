@@ -6,6 +6,40 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Read iproute2 JSON in the launcher's network namespace.
+pub(crate) fn ip_json<T: serde::de::DeserializeOwned>(args: &[&str]) -> Vec<T> {
+    Command::new("ip")
+        .arg("-j")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HostInterface {
+    pub ifname: String,
+    pub ifindex: u32,
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub addr_info: Vec<HostAddress>,
+}
+
+impl HostInterface {
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HostAddress {
+    pub local: std::net::IpAddr,
+    pub prefixlen: u32,
+    pub scope: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Runtime {
     /// runtimes/ dir name
