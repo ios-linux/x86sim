@@ -366,7 +366,8 @@ static BOOL view_hidden(UIView* v) {
 	return v.hidden || v.alpha < 0.01 || v.accessibilityElementsHidden;
 }
 
-static NSArray* children_of(id o) {
+static NSArray* children_of(id o, BOOL* from_subviews) {
+	if (from_subviews) *from_subviews = NO;
 	if ([o respondsToSelector:@selector(accessibilityElements)]) {
 		NSArray* a = nil;
 		@try { a = [o accessibilityElements]; } @catch (id ex) { a = nil; }
@@ -385,6 +386,7 @@ static NSArray* children_of(id o) {
 	}
 	if ([o isKindOfClass:[UIView class]]) {
 		// front-most last in subviews; keep that order (top to bottom reading order is the host's business)
+		if (from_subviews) *from_subviews = YES;
 		return [(UIView*)o subviews];
 	}
 	return @[];
@@ -560,16 +562,34 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 			if (is(s, @"UITextField") || is(s, @"UISwitch")) deeper = YES;
 		if (!deeper) return;
 	}
-	NSArray* kids = children_of(o);
-	// a modal child hides its siblings (VoiceOver's rule)
-	for (id c in kids) {
-		@try {
-			if ([c respondsToSelector:@selector(accessibilityViewIsModal)] && [c accessibilityViewIsModal] &&
-			    !([c isKindOfClass:[UIView class]] && view_hidden(c))) {
-				kids = @[ c ];
-				break;
+	BOOL from_subviews = NO;
+	NSArray* kids = children_of(o, &from_subviews);
+	// a modal child hides its siblings (VoiceOver's rule). For physical UIView subviews
+	// (ordered back-to-front), find the frontmost visible modal subview and keep it along
+	// with any siblings stacked in front of it (e.g. UIDropShadowView above UIDimmingView
+	// inside UISheetPresentationController's UITransitionView).
+	if (from_subviews) {
+		for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
+			id c = kids[(NSUInteger)i];
+			@try {
+				if ([c respondsToSelector:@selector(accessibilityViewIsModal)] && [c accessibilityViewIsModal] &&
+				    !([c isKindOfClass:[UIView class]] && view_hidden(c))) {
+					kids = [kids subarrayWithRange:NSMakeRange((NSUInteger)i, kids.count - (NSUInteger)i)];
+					break;
+				}
+			} @catch (id ex) {
 			}
-		} @catch (id ex) {
+		}
+	} else {
+		for (id c in kids) {
+			@try {
+				if ([c respondsToSelector:@selector(accessibilityViewIsModal)] && [c accessibilityViewIsModal] &&
+				    !([c isKindOfClass:[UIView class]] && view_hidden(c))) {
+					kids = @[ c ];
+					break;
+				}
+			} @catch (id ex) {
+			}
 		}
 	}
 	NSString* here = container;
