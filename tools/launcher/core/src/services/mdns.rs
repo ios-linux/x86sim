@@ -151,10 +151,17 @@ fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
 }
 
 /// Resolves the Linux egress interface index for a non-loopback peer IP in the responder's network namespace.
+/// Prefers longest-prefix kernel route lookup for IPv4 (handles shared source IPs across links accurately)
+/// and falls back to connected UDP source-address + getifaddrs resolution for IPv6 and policy routes.
 /// Returns None for loopback addresses or unroutable peers so callers fall back to the default interface.
 pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
     if ip.is_loopback() {
         return None;
+    }
+    if let IpAddr::V4(v4) = ip {
+        if let Some(idx) = proc_route_ifindex_v4(v4) {
+            return Some(idx);
+        }
     }
     let bind_addr = match ip {
         IpAddr::V4(_) => "0.0.0.0:0",
@@ -169,10 +176,7 @@ pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
             }
         }
     }
-    match ip {
-        IpAddr::V4(v4) => proc_route_ifindex_v4(v4),
-        IpAddr::V6(_) => None,
-    }
+    None
 }
 
 #[derive(Debug)]
@@ -675,8 +679,12 @@ impl Server {
                     if is_new_or_renamed {
                         if let Some(old) = &prev {
                             self.enqueue_browse(&rg, old, false);
+                            self.enqueue_txt_remove(&rg, old);
                         }
                         self.enqueue_browse(&rg, &reg, true);
+                        if prev.is_some() {
+                            self.enqueue_txt(&rg, &reg, None);
+                        }
                     } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
                         self.enqueue_txt(&rg, &reg, Some(&old.txt));
                     }
@@ -714,8 +722,12 @@ impl Server {
                 if is_new_or_renamed {
                     if let Some(old) = &prev {
                         self.enqueue_browse(&rg, old, false);
+                        self.enqueue_txt_remove(&rg, old);
                     }
                     self.enqueue_browse(&rg, &reg, true);
+                    if prev.is_some() {
+                        self.enqueue_txt(&rg, &reg, None);
+                    }
                 } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
                     self.enqueue_txt(&rg, &reg, Some(&old.txt));
                 }
@@ -802,6 +814,19 @@ impl Server {
             }
         }
         debug!("enqueue_txt {full} -> {delivered} subscriber(s) (txt_len={} iface={reg_iface})", reg.txt.len());
+    }
+
+    fn enqueue_txt_remove(&self, rg: &Registry, old: &Reg) {
+        let full = old.full_name();
+        let full_lc = full.to_lowercase();
+        let old_iface = self.iface(old.ifindex);
+        for q in &rg.txt_queries {
+            if q.rrtype == T_TXT && q.name_lc == full_lc && (q.ifindex == 0 || q.ifindex == old_iface) {
+                let reply_iface = if q.ifindex != 0 { q.ifindex } else { old_iface };
+                let rm_body = rr(&full, T_TXT, q.rrclass, &old.txt, 0);
+                q.conn.reply(reply_op(QUERY), &q.key.1, 0, reply_iface, ERR_NONE, &rm_body);
+            }
+        }
     }
 
     fn register(self: &Arc<Self>, conn: &Arc<Conn>, ctx: Ctx, mut reg: Reg) {
@@ -970,13 +995,13 @@ impl Server {
                 let reply_iface = if ifindex != 0 { ifindex } else { reg_iface };
                 match reg.advertise_ip {
                     Some(ip) => {
-                        if !addrs.iter().any(|(existing, _)| *existing == ip) {
+                        if !addrs.contains(&(ip, reply_iface)) {
                             addrs.push((ip, reply_iface));
                         }
                     }
                     None => {
                         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
-                            if !addrs.iter().any(|(existing, _)| *existing == ip) {
+                            if !addrs.contains(&(ip, reply_iface)) {
                                 addrs.push((ip, reply_iface));
                             }
                         }
@@ -1927,13 +1952,18 @@ mod tests {
         assert_eq!((op_rm, flags_rm, if_rm), (reply_op(QUERY), F_MORE_COMING, 7));
         assert_eq!((op_add, flags_add, if_add), (reply_op(QUERY), F_ADD, 7));
 
-        // Route change on subsequent upsert withdraws old ifindex=7 and re-adds on new ifindex=9.
+        // Route change on subsequent upsert withdraws old ifindex=7 and re-adds on new ifindex=9
+        // for BOTH browse subscribers and TXT subscribers.
         wg_ifindex.store(9, Ordering::SeqCst);
         assert_eq!(srv_wg.update_txt(&conn_wg, ctx_wg, PRIMARY_TXT_REG_INDEX, b"\x04r=3!".to_vec(), 120), ERR_NONE);
         let (op1, f1, if1, _, _) = read_reply(&mut b_r);
         let (op2, f2, if2, _, _) = read_reply(&mut b_r);
         assert_eq!((op1, f1, if1), (reply_op(BROWSE), 0, 7));
         assert_eq!((op2, f2, if2), (reply_op(BROWSE), F_ADD, 9));
+        let (top1, tf1, tif1, _, _) = read_reply(&mut tr);
+        let (top2, tf2, tif2, _, _) = read_reply(&mut tr);
+        assert_eq!((top1, tf1, tif1), (reply_op(QUERY), 0, 7));
+        assert_eq!((top2, tf2, tif2), (reply_op(QUERY), F_ADD, 9));
 
         // Removal withdraws on the updated ifindex=9.
         srv_wg.forget(&conn_wg, Some(ctx_wg));
