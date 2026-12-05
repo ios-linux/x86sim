@@ -130,6 +130,7 @@ static uint32_t align_row(uint64_t x) { return (uint32_t)((x + 255) & ~255ull); 
 
 static _Atomic uint32_t* gPending;
 #include "broker_plane.h"
+#include "surface_memory.h"
 
 static void surfFree(Surf* s) {
 	LOG("free surface %u\n", s->id);
@@ -409,12 +410,12 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			if (MACH_PORT_VALID(p)) mach_port_deallocate(mach_task_self(), p);
 		}
 		if (!kr && s) {
-			xpc_object_t shm = s->memory;
-			if (shm) xpc_retain(shm);
-			else shm = xpc_shmem_create(s->mem, s->mapsize);
-			if (!shm) { kr = kIOReturnNoMemory; if (s->refs == 0) surfFree(s); s = NULL; break; }
-			xpc_dictionary_set_value(reply, "MemoryObject", shm);
-			xpc_release(shm);
+			if (!putSurfaceMemory(reply, s)) {
+				kr = kIOReturnNoMemory;
+				if (s->refs == 0) surfFree(s);
+				s = NULL;
+				break;
+			}
 			addRef(refs, s);
 			putState(reply, s);
 		}
