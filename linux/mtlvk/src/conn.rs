@@ -29,6 +29,57 @@ use std::sync::{Arc, Mutex};
 
 type Res<T> = Result<T, String>;
 
+/// Fast multiplicative hasher for `u64` object IDs (`IdMap`).
+///
+/// Default `HashMap` runs SipHash-1-3 on every `self.objs.get(&id)` (binds, draws, passes).
+/// Object IDs are dense sequential counters from our own `metalhostd` peer (not untrusted keys).
+/// Multiplying by the 64-bit Fibonacci constant spreads sequential IDs across both the low bits
+/// (hashbrown's `h1` bucket index) and the top 7 bits (hashbrown's `h2` control tag), avoiding
+/// the `h2` collisions that a raw identity hasher suffers on sequential IDs.
+#[derive(Clone, Copy, Default)]
+struct BuildIdHasher;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::BuildHasher for BuildIdHasher {
+    type Hasher = IdHasher;
+    #[inline]
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher(0)
+    }
+}
+
+impl std::hash::Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x9e37_79b9_7f4a_7c15;
+        let x = i ^ (i >> 32);
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(K);
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (chunk, rest) = bytes.split_at(8);
+            self.write_u64(u64::from_le_bytes(chunk.try_into().unwrap()));
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            self.write_u64(tail ^ (bytes.len() as u64));
+        }
+    }
+}
+
+type IdMap<V> = HashMap<u64, V, BuildIdHasher>;
+
 /// x86Sim: VKMTL_CPS_NEW's trailing stage input descriptor (MTLComputePipelineDescriptor.stageInputDescriptor):
 /// {u32 has, u32 indexType, u32 indexBufferIndex, u32 nlayouts, u32 nattrs, u32 pad, nlayouts x vkmtl_vlayout,
 ///  nattrs x vkmtl_vattr}; a layout's stride ~0 is MTLBufferLayoutStrideDynamic.
@@ -332,13 +383,27 @@ thread_local! {
     // x86Sim debug: the color attachment ids of the render pass last decoded (MTLVK_DUMP_IDS)
     static LAST_PASS_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // x86Sim debug: MTLVK_DUMP_SAMPLED_BY=<fragment function>: the textures its draws sample are dumped with the pass
-    static PIPE_NAMES: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+    static PIPE_NAMES: RefCell<IdMap<String>> = RefCell::new(IdMap::default());
     static SAMPLED_MATCH: Cell<bool> = const { Cell::new(false) };
     static SKIP_PASS: Cell<bool> = const { Cell::new(false) };
     static CUR_PSO: RefCell<String> = const { RefCell::new(String::new()) };
     static SKIP_PASS_RESOLVES: Cell<bool> = const { Cell::new(false) };
     static BOUND: RefCell<HashMap<(u32, u32), (u64, u64)>> = RefCell::new(HashMap::new());
     static SAMPLED: RefCell<Vec<(Texture, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// x86Sim perf: LAST_PASS_IDS is read only when MTLVK_DUMP_IDS is set; without that knob no pass clears or pushes
+/// into the thread-local Vec.
+fn last_pass_ids_clear(track: bool) {
+    if track {
+        LAST_PASS_IDS.with(|v| v.borrow_mut().clear());
+    }
+}
+
+fn last_pass_ids_push(track: bool, id: u64) {
+    if track && id != 0 {
+        LAST_PASS_IDS.with(|v| v.borrow_mut().push(id));
+    }
 }
 
 /// x86Sim perf: BOUND (the render buffer bindings) is read only at a draw while SAMPLED_MATCH is set, which only
@@ -574,17 +639,17 @@ pub struct State {
     device: Device,
     #[cfg(feature = "surface-diag")]
     surface_diag: Option<SurfaceDiag>,
-    objs: HashMap<u64, Obj>,
+    objs: IdMap<Obj>,
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
     skip_draws: Cell<bool>,
-    mirrors: HashMap<u64, Mirror>,
+    mirrors: IdMap<Mirror>,
     helper: CommandQueue,
     out: Sink,
     pub log: bool,
     /// x86Sim: library bytes (by library id) and (library id, name) by function id, kept so that a refused
     /// render pipeline can be written to var/metal/failed/ and replayed with the metal2vulkan CLI.
-    lib_bytes: HashMap<u64, Vec<u8>>,
-    func_src: HashMap<u64, (u64, String)>,
+    lib_bytes: IdMap<Vec<u8>>,
+    func_src: IdMap<(u64, String)>,
     /// x86Sim: VRAM render targets (default; MTLVK_VRAM_TARGETS=0 turns them off). A render-target texture over an IOSurface's host pages
     /// is drawn through a device-local texture (`proxies`: texture id -> the host texture), and the texels its
     /// command buffer wrote are copied to the host pages once, at the end of that command buffer. Drawing straight
@@ -592,22 +657,22 @@ pub struct State {
     /// Textures over the same surface pages (`buf_keys`: buffer -> memfd dev/inode/offset) share one VRAM texture;
     /// views of a proxied texture count as it (`proxy_views`).
     vram_targets: bool,
-    proxies: HashMap<u64, Proxy>,
+    proxies: IdMap<Proxy>,
     /// the set-1 index each texture or sampler object holds (given back at OBJ_DEL and when the connection ends)
-    idx: HashMap<u64, (IndexClass, u32)>,
-    proxy_views: HashMap<u64, u64>,
+    idx: IdMap<(IndexClass, u32)>,
+    proxy_views: IdMap<u64>,
     shared_vram: HashMap<VramKey, Texture>,
     /// x86Sim RAM 2: the `shared_vram` key of each proxied texture: the VRAM texture goes with the last proxy of its
     /// surface (it was kept for good: 8 full-screen surfaces, ~100 MB of VRAM, after Settings and Maps).
-    proxy_keys: HashMap<u64, VramKey>,
+    proxy_keys: IdMap<VramKey>,
     broker_views_created: u64,
-    broker_planes: HashMap<u64, Arc<surface::BrokerPlane>>,
-    buf_keys: HashMap<u64, (u64, u64, u64)>,
+    broker_planes: IdMap<Arc<surface::BrokerPlane>>,
+    buf_keys: IdMap<(u64, u64, u64)>,
     written: RefCell<std::collections::BTreeSet<u64>>,
     stats_seen: u32,
     /// x86Sim RAM 2: what each buffer/texture id is and roughly how many bytes of its own memory it holds
     /// ([`Kind`]), for the `mtlvk stats:` line.
-    kinds: HashMap<u64, (Kind, u64)>,
+    kinds: IdMap<(Kind, u64)>,
     /// x86Sim (issue #37): this connection's number, and the function names of each pipeline state, for the
     /// watchdog's summary of a command buffer not complete in time (`crate::hang`).
     pub conn: usize,
@@ -615,7 +680,7 @@ pub struct State {
     /// SIGUSR1 stats: which process keeps the GPU busy
     pub peer: String,
     commits: u64,
-    pso_names: HashMap<u64, String>,
+    pso_names: IdMap<Arc<str>>,
 }
 
 /// x86Sim RAM 2: where a buffer's or texture's bytes live.
@@ -784,30 +849,30 @@ impl State {
             device,
             #[cfg(feature = "surface-diag")]
             surface_diag: None,
-            objs: HashMap::new(),
+            objs: IdMap::default(),
             skip_draws: Cell::new(false),
-            mirrors: HashMap::new(),
+            mirrors: IdMap::default(),
             helper,
             out,
             log: std::env::var_os("MTLVK_LOG").is_some(),
-            lib_bytes: HashMap::new(),
-            func_src: HashMap::new(),
+            lib_bytes: IdMap::default(),
+            func_src: IdMap::default(),
             vram_targets,
-            proxies: HashMap::new(),
-            idx: HashMap::new(),
-            proxy_views: HashMap::new(),
+            proxies: IdMap::default(),
+            idx: IdMap::default(),
+            proxy_views: IdMap::default(),
             shared_vram: HashMap::new(),
-            proxy_keys: HashMap::new(),
+            proxy_keys: IdMap::default(),
             broker_views_created: 0,
-            broker_planes: HashMap::new(),
-            buf_keys: HashMap::new(),
+            broker_planes: IdMap::default(),
+            buf_keys: IdMap::default(),
             written: Default::default(),
             stats_seen: 0,
-            kinds: HashMap::new(),
+            kinds: IdMap::default(),
             conn: 0,
             peer: String::new(),
             commits: 0,
-            pso_names: HashMap::new(),
+            pso_names: IdMap::default(),
         })
     }
 
@@ -915,6 +980,7 @@ impl State {
                 self.lib_bytes.remove(&id);
                 self.func_src.remove(&id);
                 self.kinds.remove(&id);
+                self.pso_names.remove(&id);
                 let mut held = self.idx.remove(&id);
                 if let Some(k) = self.proxy_keys.remove(&id) {
                     match self.proxy_keys.iter().find(|(_, o)| **o == k).map(|(o, _)| *o) {
@@ -1329,7 +1395,7 @@ impl State {
 
     fn cps_new(&mut self, id: u64, f: u64, max_total: u32, multiple: bool, stage_input: Option<StageInputDescriptor>) -> Res<(u32, u32, u32)> {
         if let Some((_, name)) = self.func_src.get(&f) {
-            self.pso_names.insert(id, name.clone());
+            self.pso_names.insert(id, Arc::from(name.as_str()));
         }
         let f = self.func(f)?;
         let mut desc = ComputePipelineDescriptor::new(StageSource::Function(f.clone()));
@@ -1635,8 +1701,8 @@ impl State {
 
     fn rps_new(&mut self, id: u64, r: &mut Rd) -> Res<()> {
         let (vf, ff) = (r.u64(), r.u64());
-        let fname = |f: u64| self.func_src.get(&f).map_or("?", |(_, n)| n.as_str()).to_owned();
-        let names = if ff == 0 { fname(vf) } else { format!("{}/{}", fname(vf), fname(ff)) };
+        let fname = |f: u64| self.func_src.get(&f).map_or("?", |(_, n)| n.as_str());
+        let names: Arc<str> = if ff == 0 { Arc::from(fname(vf)) } else { Arc::from(format!("{}/{}", fname(vf), fname(ff))) };
         self.pso_names.insert(id, names);
         let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.func(vf)?.clone()));
         if ff != 0 {
@@ -1824,7 +1890,7 @@ impl State {
             _ => return Err(format!("no queue {queue:#x}")),
         };
         let flight = begin_flight();
-        let t_recv = std::time::Instant::now();
+        let t_recv = (*TIMING).then(std::time::Instant::now);
         let count = r.u32();
         r.u32();
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
@@ -1836,6 +1902,7 @@ impl State {
         let mut dump_targets: Vec<(Texture, u64)> = Vec::new();
         let mut dumps: Vec<(String, Buffer)> = Vec::new();
         let mut npass = 0u32;
+        let hang_on = crate::hang::enabled();
         let mut sum = crate::hang::Summary::default();
         for _ in 0..count {
             let (kind, size) = (r.u32(), r.u32());
@@ -1843,7 +1910,9 @@ impl State {
             if r.short {
                 return Err("truncated command".into());
             }
-            self.summarize(&mut sum, kind, body);
+            if hang_on {
+                self.summarize(&mut sum, kind, body);
+            }
             let mut c = Rd::new(body);
             if self.log {
                 eprintln!("mtlvk: cb {id:#x}: command {kind} ({size} bytes)");
@@ -1981,19 +2050,19 @@ impl State {
             DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let out = self.out.clone();
-        let t_commit = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
+        let t_commit = (*TIMING).then(|| std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new()));
         let t_commit2 = t_commit.clone();
-        let token = std::sync::Arc::new(std::sync::OnceLock::<u64>::new());
+        let token = hang_on.then(|| std::sync::Arc::new(std::sync::OnceLock::<u64>::new()));
         let token2 = token.clone();
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
             drop(flight);
-            if let Some(&t) = token2.get() {
+            if let Some(t) = token2.as_ref().and_then(|l| l.get().copied()) {
                 crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
             }
-            if *TIMING {
+            if let Some(t_recv) = t_recv {
                 let now = std::time::Instant::now();
-                let tc = *t_commit2.get().unwrap_or(&now);
+                let tc = t_commit2.as_ref().and_then(|l| l.get().copied()).unwrap_or(now);
                 let gpu = cb.gpu_end_time().saturating_sub(cb.gpu_start_time()) as f64 / 1e6;
                 timing_add((tc - t_recv).as_secs_f64() * 1000.0, (now - tc).as_secs_f64() * 1000.0, gpu);
             }
@@ -2012,10 +2081,14 @@ impl State {
             out(EV_CB_DONE, 0, w.0);
         })
         .map_err(err("completed handler"))?;
-        let _ = t_commit.set(std::time::Instant::now());
+        if let Some(tc) = &t_commit {
+            let _ = tc.set(std::time::Instant::now());
+        }
         // noted before the commit: the completed handler can run before commit() returns
-        let t = crate::hang::committed(self.conn, id, sum);
-        let _ = token.set(t);
+        let t = if hang_on { crate::hang::committed(self.conn, id, sum) } else { 0 };
+        if let Some(tok) = &token {
+            let _ = tok.set(t);
+        }
         // a commit that fails runs no handler: its entry goes now
         cb.commit().inspect_err(|_| crate::hang::done(t, false)).map_err(err("commit"))?;
         #[cfg(feature = "surface-diag")]
@@ -2035,13 +2108,13 @@ impl State {
             C_COPY_BB | C_COPY_BT | C_COPY_TB | C_COPY_TT | C_FILL | C_MIPMAPS => sum.blits += 1,
             C_RENDER_PASS => {
                 sum.passes += 1;
-                if sum.targets.len() < 6 {
+                if sum.can_add_target() {
                     // the first colour attachment named, or the depth one (MAX_COLOR + 1 records of 9 words + 4 f64)
                     let rec = 8 + 6 * 4 + 4 * 8 + 8 + 4 + 4;
                     let ids = (0..=MAX_COLOR).filter_map(|i| body.get(i * rec..i * rec + 8)).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
                     if let Some(t) = ids.filter(|&t| t != 0).find_map(|t| self.tex(t).ok()) {
                         let d = t.descriptor();
-                        sum.targets.push((d.width, d.height));
+                        sum.push_target(d.width, d.height);
                     }
                 }
             }
@@ -2055,7 +2128,7 @@ impl State {
             }
             C_CS_PIPELINE | C_RE_PIPELINE => {
                 let id = c.u64();
-                sum.pipeline(self.pso_names.get(&id).map(String::as_str));
+                sum.pipeline(self.pso_names.get(&id));
             }
             C_CS_DISPATCH => {
                 let (k, _) = (c.u32(), c.u32());
@@ -2350,10 +2423,13 @@ impl State {
                 // x86Sim perf: MTLVK_SKIP_PSO=a,b skips the draws of pipelines whose name ("vertex/fragment")
                 // holds any of them (what a pipeline costs the GPU, by leaving it out); MTLVK_DRAW_STATS=1
                 // counts draws by pipeline name
-                let name = self.pso_names.get(&id).map(String::as_str).unwrap_or("?");
-                let skip_pso = KNOBS.skip_pso.as_ref().is_some_and(|l| l.split(',').any(|x| !x.is_empty() && name.contains(x)));
-                if KNOBS.draw_stats {
-                    CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
+                let mut skip_pso = false;
+                if KNOBS.skip_pso.is_some() || KNOBS.draw_stats {
+                    let name: &str = self.pso_names.get(&id).map_or("?", |s| s);
+                    skip_pso = KNOBS.skip_pso.as_ref().is_some_and(|l| l.split(',').any(|x| !x.is_empty() && name.contains(x)));
+                    if KNOBS.draw_stats {
+                        CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
+                    }
                 }
                 self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
                 if !failed {
@@ -2527,28 +2603,28 @@ impl State {
     }
 
     fn pass(&self, c: &mut Rd) -> Res<RenderPassDescriptor> {
-        LAST_PASS_IDS.with(|v| v.borrow_mut().clear());
+        let track_ids = KNOBS.dump_ids.is_some();
+        last_pass_ids_clear(track_ids);
         let mut pass = RenderPassDescriptor::default();
         let att = |c: &mut Rd| -> Res<Att> {
-            let t = c.u64();
-            let (level, slice, plane, load, store, _pad) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
-            let clear = [c.f64(), c.f64(), c.f64(), c.f64()];
-            let (rt, rl, rs) = (c.u64(), c.u32(), c.u32());
-            if t != 0 {
-                LAST_PASS_IDS.with(|v| v.borrow_mut().push(t));
+            let raw = read_att(c);
+            last_pass_ids_push(track_ids, raw.tex);
+            if raw.tex != 0 && KNOBS.log_passes {
+                eprintln!(
+                    "mtlvk: pass attachment {:#x} level {} slice {} load {} store {} clear {:?} resolve {:#x}",
+                    raw.tex, raw.level, raw.slice, raw.load, raw.store, raw.clear, raw.resolve_tex
+                );
             }
-            if t != 0 && KNOBS.log_passes {
-                eprintln!("mtlvk: pass attachment {t:#x} level {level} slice {slice} load {load} store {store} clear {clear:?} resolve {rt:#x}");
-            }
-            self.mark(t);
-            self.mark(rt);
-            let tex = if t == 0 { None } else { Some(self.tex(t)?.clone()) };
-            let resolve = (if rt == 0 { None } else { Some(self.tex(rt)?.clone()) }, rl, rs);
-            Ok(Att { tex, level, slice, plane, load, store, clear, resolve })
+            self.mark(raw.tex);
+            self.mark(raw.resolve_tex);
+            let tex = if raw.tex == 0 { None } else { Some(self.tex(raw.tex)?.clone()) };
+            let resolve = (if raw.resolve_tex == 0 { None } else { Some(self.tex(raw.resolve_tex)?.clone()) }, raw.resolve_level, raw.resolve_slice);
+            Ok(Att { tex, level: raw.level, slice: raw.slice, plane: raw.plane, load: raw.load, store: raw.store, clear: raw.clear, resolve })
         };
-        let colors = (0..MAX_COLOR).map(|_| att(c)).collect::<Res<Vec<_>>>()?;
+        let colors = decode_color_atts(c, &att)?;
         let (depth, stencil) = (att(c)?, att(c)?);
         for (i, at) in colors.into_iter().enumerate() {
+            let Some(at) = at else { continue };
             if at.tex.is_none() || i >= pass.color_attachments.len() {
                 continue;
             }
@@ -2590,6 +2666,42 @@ impl State {
         pass.default_raster_sample_count = samples as u32;
         Ok(pass)
     }
+}
+
+/// One raw attachment record of C_RENDER_PASS (80 bytes on the wire), before texture lookup.
+#[derive(Debug, PartialEq)]
+struct RawAtt {
+    tex: u64,
+    level: u32,
+    slice: u32,
+    plane: u32,
+    load: u32,
+    store: u32,
+    clear: [f64; 4],
+    resolve_tex: u64,
+    resolve_level: u32,
+    resolve_slice: u32,
+}
+
+fn read_att(c: &mut Rd) -> RawAtt {
+    let tex = c.u64();
+    let (level, slice, plane, load, store, _pad) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+    let clear = [c.f64(), c.f64(), c.f64(), c.f64()];
+    let (resolve_tex, resolve_level, resolve_slice) = (c.u64(), c.u32(), c.u32());
+    RawAtt { tex, level, slice, plane, load, store, clear, resolve_tex, resolve_level, resolve_slice }
+}
+
+/// Decodes all `MAX_COLOR` color attachments onto the stack (eliminating the per-pass `Vec<Att>` heap allocation),
+/// preserving exact sequential decoding order and short-circuit error semantics.
+fn decode_color_atts<T, F>(c: &mut Rd, mut f: F) -> Res<[Option<T>; MAX_COLOR]>
+where
+    F: FnMut(&mut Rd) -> Res<T>,
+{
+    let mut colors: [Option<T>; MAX_COLOR] = [const { None }; MAX_COLOR];
+    for slot in &mut colors {
+        *slot = Some(f(c)?);
+    }
+    Ok(colors)
 }
 
 /// One attachment record of C_RENDER_PASS, its actions still raw (only an attachment with a texture reads them).
@@ -3473,5 +3585,132 @@ mod tests {
         // an offset for a slot never bound notes nothing
         bound_offset(true, 0, 9, 4);
         assert_eq!(BOUND.with(|m| m.borrow().clone()), HashMap::from([((1, 2), (0xb1, 64))]));
+    }
+
+    /// Multiplicative u64 hasher spreads sequential IDs across both low bits (h1) and top 7 bits (hashbrown h2 tag),
+    /// and IdMap supports standard insert/get/overwrite/remove semantics.
+    #[test]
+    fn id_map_hasher_distributes_h2_tags_and_supports_crud() {
+        use std::collections::HashSet;
+        use std::hash::BuildHasher;
+
+        let h2_128: HashSet<u8> = (1u64..=128).map(|id| (BuildIdHasher.hash_one(id) >> 57) as u8).collect();
+        let h2_256: HashSet<u8> = (1u64..=256).map(|id| (BuildIdHasher.hash_one(id) >> 57) as u8).collect();
+        let top8_256: HashSet<u8> = (1u64..=256).map(|id| (BuildIdHasher.hash_one(id) >> 56) as u8).collect();
+        let lo8_256: HashSet<u8> = (1u64..=256).map(|id| (BuildIdHasher.hash_one(id) & 0xff) as u8).collect();
+        let hi_stride_h2: HashSet<u8> = (1u64..=256).map(|id| (BuildIdHasher.hash_one(id << 32) >> 57) as u8).collect();
+
+        assert!(h2_128.len() >= 100, "sequential 1..=128 h2 diversity too low: {}", h2_128.len());
+        assert_eq!(h2_256.len(), 128, "sequential 1..=256 should cover all 128 h2 tags");
+        assert!(top8_256.len() >= 200, "top-byte diversity too low: {}", top8_256.len());
+        assert_eq!(lo8_256.len(), 256, "odd multiplier must be a bijection on low 8 bits");
+        assert!(hi_stride_h2.len() >= 100, "high-bit IDs h2 diversity too low: {}", hi_stride_h2.len());
+
+        let mut map: IdMap<u64> = IdMap::default();
+        for id in 1u64..=512 {
+            assert_eq!(map.insert(id, id * 10), None);
+        }
+        assert_eq!(map.len(), 512);
+        for id in 1u64..=512 {
+            assert_eq!(map.get(&id), Some(&(id * 10)));
+        }
+        assert_eq!(map.get(&0), None);
+        assert_eq!(map.get(&513), None);
+        for id in (2u64..=512).step_by(2) {
+            assert_eq!(map.insert(id, id * 20), Some(id * 10));
+        }
+        for id in (1u64..=512).step_by(2) {
+            assert_eq!(map.remove(&id), Some(id * 10));
+        }
+        assert_eq!(map.len(), 256);
+        for id in 1u64..=512 {
+            let expected = if id % 2 == 0 { Some(id * 20) } else { None };
+            assert_eq!(map.get(&id).copied(), expected);
+        }
+        map.clear();
+        assert!(map.is_empty());
+    }
+
+    /// Stack-array C_RENDER_PASS attachment decoding preserves exact 80-byte record layout, slot order, and
+    /// short-circuit error semantics without allocating a Vec<Att>.
+    #[test]
+    fn pass_color_attachments_decode_in_order_on_stack() {
+        let write_att = |w: &mut Wr, tex: u64, level: u32, slice: u32, plane: u32, load: u32, store: u32, clear: [f64; 4], rt: u64, rl: u32, rs: u32| {
+            w.u64(tex).u32(level).u32(slice).u32(plane).u32(load).u32(store).u32(0);
+            for c in clear {
+                w.f64(c);
+            }
+            w.u64(rt).u32(rl).u32(rs);
+        };
+
+        let mut w = Wr::default();
+        for i in 0..MAX_COLOR {
+            match i {
+                0 => write_att(&mut w, 0x10, 1, 2, 3, 2, 1, [0.25, 0.5, 0.75, 1.0], 0x20, 4, 5),
+                3 => write_att(&mut w, 0x30, 0, 1, 0, 1, 3, [0.0, 0.0, 0.0, 0.0], 0x31, 0, 1),
+                7 => write_att(&mut w, 0x70, 2, 0, 1, 0, 1, [1.0, 0.0, 0.0, 1.0], 0, 0, 0),
+                _ => write_att(&mut w, 0, 0, 0, 0, 0, 0, [0.0; 4], 0, 0, 0),
+            }
+        }
+        write_att(&mut w, 0xd0, 0, 0, 0, 2, 0, [1.0, 0.0, 0.0, 0.0], 0, 0, 0);
+        write_att(&mut w, 0xe0, 0, 0, 0, 2, 0, [0.0, 7.0, 0.0, 0.0], 0, 0, 0);
+        w.u64(1206).u64(2622).u64(1).u64(4);
+        assert_eq!(w.0.len(), 832);
+
+        let mut rd = Rd::new(&w.0);
+        let colors = decode_color_atts(&mut rd, |r| Ok(read_att(r))).unwrap();
+        let depth = read_att(&mut rd);
+        let stencil = read_att(&mut rd);
+        let dims = (rd.u64(), rd.u64(), rd.u64(), rd.u64());
+        assert!(!rd.short);
+        assert_eq!(dims, (1206, 2622, 1, 4));
+
+        assert_eq!(
+            colors[0].as_ref().unwrap(),
+            &RawAtt { tex: 0x10, level: 1, slice: 2, plane: 3, load: 2, store: 1, clear: [0.25, 0.5, 0.75, 1.0], resolve_tex: 0x20, resolve_level: 4, resolve_slice: 5 }
+        );
+        assert_eq!(colors[1].as_ref().unwrap().tex, 0);
+        assert_eq!(colors[3].as_ref().unwrap().tex, 0x30);
+        assert_eq!(colors[3].as_ref().unwrap().resolve_tex, 0x31);
+        assert_eq!(colors[7].as_ref().unwrap().tex, 0x70);
+        assert_eq!(depth.tex, 0xd0);
+        assert_eq!(stencil.tex, 0xe0);
+
+        // Short-circuit on error at slot 3: stops immediately without decoding slots 4..MAX_COLOR.
+        let mut rd2 = Rd::new(&w.0);
+        let mut seen = 0usize;
+        let err = decode_color_atts(&mut rd2, |r| {
+            let raw = read_att(r);
+            seen += 1;
+            if raw.tex == 0x30 {
+                return Err("bad tex 0x30".into());
+            }
+            Ok(raw)
+        })
+        .unwrap_err();
+        assert_eq!(err, "bad tex 0x30");
+        assert_eq!(seen, 4);
+    }
+
+    /// Without MTLVK_DUMP_IDS, LAST_PASS_IDS is neither cleared nor populated; with it, non-zero attachment IDs are kept.
+    #[test]
+    fn last_pass_ids_are_recorded_only_when_dump_ids_is_enabled() {
+        LAST_PASS_IDS.with(|v| v.borrow_mut().clear());
+        last_pass_ids_push(false, 0x51);
+        last_pass_ids_push(false, 0x52);
+        assert!(LAST_PASS_IDS.with(|v| v.borrow().is_empty()));
+
+        last_pass_ids_clear(true);
+        last_pass_ids_push(true, 0);
+        last_pass_ids_push(true, 0x51);
+        last_pass_ids_push(true, 0x52);
+        assert_eq!(LAST_PASS_IDS.with(|v| v.borrow().clone()), vec![0x51, 0x52]);
+
+        // Clearing with track=false leaves existing contents untouched.
+        last_pass_ids_clear(false);
+        assert_eq!(LAST_PASS_IDS.with(|v| v.borrow().clone()), vec![0x51, 0x52]);
+
+        last_pass_ids_clear(true);
+        assert!(LAST_PASS_IDS.with(|v| v.borrow().is_empty()));
     }
 }

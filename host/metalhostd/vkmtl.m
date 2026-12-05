@@ -797,10 +797,16 @@ static void vk_check_all_listeners(void) {
 	pthread_mutex_t _olock;
 	VKMTLCommandBuffer* _ohead;
 	VKMTLCommandBuffer* _otail;
+	// x86Sim: bounded free list of VKMTLCommandBuffer _cmds allocations, guarded by its own leaf lock so -vkFlush
+	// (which holds _olock while sending and releasing a CB) can never deadlock with -dealloc or block CB creation.
+	pthread_mutex_t _plock;
+	wb_pool _cmdPool;
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb;
 - (void)vkRemove:(VKMTLCommandBuffer*)cb;
 - (void)vkFlush;
+- (wbuf)vkTakeCmds;
+- (void)vkPutCmds:(wbuf*)b;
 @end
 
 typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
@@ -1665,8 +1671,8 @@ static _Atomic uint32_t* vk_pending(void) {
 	_queue = [q retain];
 	_retained = retained;
 	_status = MTLCommandBufferStatusNotEnqueued;
-	_scheduled = [[NSMutableArray alloc] init];
-	_completed = [[NSMutableArray alloc] init];
+	if (q) _cmds = [q vkTakeCmds];
+	// _scheduled and _completed are allocated lazily when a handler is registered.
 	_keep = [[NSMutableArray alloc] init];
 	pthread_mutex_init(&_lock, NULL);
 	pthread_cond_init(&_cond, NULL);
@@ -1674,7 +1680,11 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)dealloc {
 	if (_enqueued) [_queue vkRemove:self];   // enqueued and never committed: don't hold up the ones after it
-	free(_cmds.p); free(_surfs);
+	if (_cmds.p) {
+		if (_queue) [_queue vkPutCmds:&_cmds];
+		else free(_cmds.p);
+	}
+	free(_surfs);
 	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_error release];
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
@@ -1768,12 +1778,22 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v timeout:(uint64_t)t { (void)t; [self encodeWaitForEvent:e value:v]; }
 - (void)presentDrawable:(id<MTLDrawable>)d { (void)d; }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)b { @synchronized (self) { [_scheduled addObject:[[b copy] autorelease]]; } }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)b {
+	if (!b) return;
+	@synchronized (self) {
+		if (!_scheduled) _scheduled = [[NSMutableArray alloc] init];
+		[_scheduled addObject:[[b copy] autorelease]];
+	}
+}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)b {
+	if (!b) return;
 	BOOL now = NO;
 	@synchronized (self) {
 		if (_status >= MTLCommandBufferStatusCompleted) now = YES;
-		else [_completed addObject:[[b copy] autorelease]];
+		else {
+			if (!_completed) _completed = [[NSMutableArray alloc] init];
+			[_completed addObject:[[b copy] autorelease]];
+		}
 	}
 	if (now) b((id<MTLCommandBuffer>)self);
 }
@@ -1795,11 +1815,11 @@ static _Atomic uint32_t* vk_pending(void) {
 	// (message 101, the client drops the command buffer's ref) before "scheduled" (100), and the client crashed looking
 	// the ref up (SpringBoard SIGSEGV in -[MTLSimDevice commandBufferForReference:]). Metal always
 	// reports scheduled before completed.
-	NSArray* sched;
+	NSArray* sched = nil;
 	@synchronized (self) {
 		if (_status < MTLCommandBufferStatusScheduled) _status = MTLCommandBufferStatusScheduled;
-		sched = [_scheduled copy];
-		[_scheduled removeAllObjects];
+		sched = _scheduled;
+		_scheduled = nil;
 	}
 	for (MTLCommandBufferHandler h in sched) h((id<MTLCommandBuffer>)self);
 	[sched release];
@@ -1832,13 +1852,16 @@ static _Atomic uint32_t* vk_pending(void) {
 	_Static_assert(sizeof(prefix) == 24, "CB_COMMIT prefix wire size");
 	VKTRACE("commit cb %llu: %u commands, %zu bytes", _vkid, _count, _cmds.n);
 	vk_send_parts(VKMTL_CB_COMMIT, 0, &prefix, sizeof(prefix), _cmds.p, _cmds.n, -1);
+	// x86Sim: _cmds has been sent to mtlvk; return its backing storage to the queue pool immediately so the next CB
+	// can reuse it while this CB is still in flight on the GPU.
+	if (_cmds.p && _queue) [_queue vkPutCmds:&_cmds];
 	pthread_mutex_lock(&_lock);
 	pthread_cond_broadcast(&_cond);
 	pthread_mutex_unlock(&_lock);
 }
 - (void)finishWithStatus:(uint32_t)st error:(uint32_t)er start:(double)t0 end:(double)t1 {
 	vk_pull_copied();
-	NSArray* done;
+	NSArray* done = nil;
 	@synchronized (self) {
 		_start = t0; _end = t1;
 		if (st != MTLCommandBufferStatusCompleted) {
@@ -1846,8 +1869,8 @@ static _Atomic uint32_t* vk_pending(void) {
 			VKLOG("command buffer %llu failed (status %u error %u)", _vkid, st, er);
 		}
 		_status = st;
-		done = [_completed copy];
-		[_completed removeAllObjects];
+		done = _completed;
+		_completed = nil;
 	}
 	// the GPU is done with the surfaces: CPU locks may go ahead (before the handlers: they may read them too)
 	_Atomic uint32_t* pend = _nsurfs ? vk_pending() : NULL;
@@ -1901,7 +1924,21 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (instancetype)init {
 	self = [super init];
 	pthread_mutex_init(&_olock, NULL);
+	pthread_mutex_init(&_plock, NULL);
+	wb_pool_init(&_cmdPool);
 	return self;
+}
+- (wbuf)vkTakeCmds {
+	pthread_mutex_lock(&_plock);
+	wbuf b = wb_pool_take(&_cmdPool);
+	pthread_mutex_unlock(&_plock);
+	return b;
+}
+- (void)vkPutCmds:(wbuf*)b {
+	if (!b || !b->p) return;
+	pthread_mutex_lock(&_plock);
+	wb_pool_put(&_cmdPool, b);
+	pthread_mutex_unlock(&_plock);
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb {
 	pthread_mutex_lock(&_olock);
@@ -1945,7 +1982,13 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (void)insertDebugCaptureBoundary {}
 - (void)setMaxCommandBufferCount:(NSUInteger)n { _max = n; }
 - (NSUInteger)maxCommandBufferCount { return _max; }
-- (void)dealloc { vk_send(VKMTL_OBJ_DEL, &_vkid, 8); pthread_mutex_destroy(&_olock); [super dealloc]; }
+- (void)dealloc {
+	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
+	wb_pool_drain(&_cmdPool);
+	pthread_mutex_destroy(&_plock);
+	pthread_mutex_destroy(&_olock);
+	[super dealloc];
+}
 @end
 
 // ---------------------------------------------------------------------------------------------------------

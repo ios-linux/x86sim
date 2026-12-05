@@ -82,4 +82,52 @@ static inline int wb_recent_note(wb_recent* r, const void* p) {
 	return 0;
 }
 static inline void wb_recent_clear(wb_recent* r) { memset(r, 0, sizeof(*r)); }
+
+// x86Sim: bounded per-queue LIFO pool of wbuf allocations for VKMTLCommandBuffer _cmds.
+// Reuses command-list backing storage across frames instead of realloc-chaining from zero and freeing on every CB.
+// Buffers larger than WB_POOL_MAX_CAP are freed rather than retained so a one-off huge CB cannot pin memory.
+#define WB_POOL_MAX     8u
+#define WB_POOL_MAX_CAP ((size_t)256 * 1024)
+
+typedef struct {
+	wbuf slots[WB_POOL_MAX];
+	uint32_t count;
+} wb_pool;
+
+static inline void wb_pool_init(wb_pool* pool) { memset(pool, 0, sizeof(*pool)); }
+
+// Pops a reusable buffer (length reset to 0, capacity preserved), or returns an empty wbuf {NULL, 0, 0}.
+static inline wbuf wb_pool_take(wb_pool* pool) {
+	if (pool->count == 0) {
+		wbuf empty = { NULL, 0, 0 };
+		return empty;
+	}
+	wbuf b = pool->slots[--pool->count];
+	pool->slots[pool->count] = (wbuf){ NULL, 0, 0 };
+	b.n = 0;
+	return b;
+}
+
+// Returns b's backing buffer to the pool if non-NULL, within WB_POOL_MAX_CAP, and space remains; otherwise frees it.
+// Always zeroes *b so the caller cannot double-free or alias pooled storage.
+static inline void wb_pool_put(wb_pool* pool, wbuf* b) {
+	if (b->p) {
+		if (b->cap > 0 && b->cap <= WB_POOL_MAX_CAP && pool->count < WB_POOL_MAX) {
+			wbuf kept = { b->p, 0, b->cap };
+			pool->slots[pool->count++] = kept;
+		} else {
+			free(b->p);
+		}
+	}
+	*b = (wbuf){ NULL, 0, 0 };
+}
+
+// Frees all pooled buffers (called from VKMTLCommandQueue -dealloc).
+static inline void wb_pool_drain(wb_pool* pool) {
+	for (uint32_t i = 0; i < pool->count; i++) {
+		free(pool->slots[i].p);
+		pool->slots[i] = (wbuf){ NULL, 0, 0 };
+	}
+	pool->count = 0;
+}
 #endif

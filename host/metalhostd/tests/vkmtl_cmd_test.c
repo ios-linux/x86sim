@@ -151,11 +151,106 @@ static void test_recent_keeps_each_object_once(void) {
 	CHECK(wb_recent_note(&r, &objs[9]) == 0);
 }
 
+// Reusing a pooled wbuf resets length to 0, keeps capacity, avoids realloc on subsequent passes, and writes
+// byte-identical command lists.
+static void test_pool_reuse_and_reset(void) {
+	wb_pool pool;
+	wb_pool_init(&pool);
+	wbuf b = wb_pool_take(&pool);
+	CHECK(b.p == NULL && b.n == 0 && b.cap == 0);
+
+	// First frame grows the buffer.
+	uint32_t count = 0;
+	vkmtl_pass p = pass_with(1);
+	wb_pass at = wb_pass_open(&b, &count, &p, (uint32_t)sizeof(p));
+	draws(&b, &count, 0, 80);
+	wb_pass_patch(&b, at, &p, (uint32_t)sizeof(p));
+	CHECK(wb_cmd(&b, VKMTL_C_RE_END, NULL, 0, NULL, 0) == 0);
+	count++;
+	char* orig_p = b.p;
+	size_t orig_cap = b.cap;
+	CHECK(orig_p != NULL && orig_cap > 0 && orig_cap <= WB_POOL_MAX_CAP);
+
+	// Returning zeroes the caller's wbuf and stores the backing allocation.
+	wb_pool_put(&pool, &b);
+	CHECK(b.p == NULL && b.n == 0 && b.cap == 0 && pool.count == 1);
+
+	// Next CB reuses the exact allocation with n == 0 and no realloc for a smaller pass.
+	wbuf reused = wb_pool_take(&pool);
+	CHECK(reused.p == orig_p && reused.n == 0 && reused.cap == orig_cap && pool.count == 0);
+
+	wbuf fresh = { NULL, 0, 0 };
+	uint32_t nreused = 0, nfresh = 0;
+	draws(&reused, &nreused, 0, 20);
+	draws(&fresh, &nfresh, 0, 20);
+	CHECK(reused.p == orig_p && reused.cap == orig_cap);
+	CHECK(same(&reused, nreused, &fresh, nfresh));
+
+	wb_pool_put(&pool, &reused);
+	CHECK(pool.count == 1);
+	wb_pool_drain(&pool);
+	CHECK(pool.count == 0);
+	// Draining an empty pool is a safe no-op.
+	wb_pool_drain(&pool);
+	CHECK(pool.count == 0);
+	free(fresh.p);
+}
+
+// Capacity cap (WB_POOL_MAX_CAP) and slot bound (WB_POOL_MAX): oversized and overflow buffers are freed instead of
+// retained (verified leak-free under ASan).
+static void test_pool_cap_limit_and_bound(void) {
+	wb_pool pool;
+	wb_pool_init(&pool);
+
+	// Putting an empty buffer is a no-op.
+	wbuf empty = { NULL, 0, 0 };
+	wb_pool_put(&pool, &empty);
+	CHECK(pool.count == 0);
+
+	// Oversized buffer (> WB_POOL_MAX_CAP) is freed immediately, not pooled.
+	wbuf over = { (char*)malloc(WB_POOL_MAX_CAP + 1), 64, WB_POOL_MAX_CAP + 1 };
+	CHECK(over.p != NULL);
+	wb_pool_put(&pool, &over);
+	CHECK(over.p == NULL && over.n == 0 && over.cap == 0 && pool.count == 0);
+
+	// Exact WB_POOL_MAX_CAP buffer IS retained.
+	wbuf exact = { (char*)malloc(WB_POOL_MAX_CAP), 64, WB_POOL_MAX_CAP };
+	CHECK(exact.p != NULL);
+	char* exact_p = exact.p;
+	wb_pool_put(&pool, &exact);
+	CHECK(exact.p == NULL && pool.count == 1);
+	wbuf got = wb_pool_take(&pool);
+	CHECK(got.p == exact_p && got.n == 0 && got.cap == WB_POOL_MAX_CAP && pool.count == 0);
+	free(got.p);
+
+	// Filling past WB_POOL_MAX keeps the first WB_POOL_MAX in LIFO order and frees the overflow.
+	char* kept[WB_POOL_MAX];
+	for (uint32_t i = 0; i < WB_POOL_MAX + 4; i++) {
+		size_t cap = 128u * (i + 1u);
+		wbuf item = { (char*)malloc(cap), 32, cap };
+		CHECK(item.p != NULL);
+		if (i < WB_POOL_MAX) kept[i] = item.p;
+		wb_pool_put(&pool, &item);
+		CHECK(item.p == NULL && item.n == 0 && item.cap == 0);
+	}
+	CHECK(pool.count == WB_POOL_MAX);
+	for (uint32_t i = WB_POOL_MAX; i > 0; i--) {
+		wbuf item = wb_pool_take(&pool);
+		CHECK(item.p == kept[i - 1] && item.n == 0 && item.cap == 128u * i);
+		free(item.p);
+	}
+	CHECK(pool.count == 0);
+	wbuf none = wb_pool_take(&pool);
+	CHECK(none.p == NULL && none.n == 0 && none.cap == 0);
+}
+
 int main(void) {
 	test_in_place_matches_own_list();
 	test_detach_restores_own_list();
 	test_drop_leaves_list_as_before();
 	test_recent_keeps_each_object_once();
+	test_pool_reuse_and_reset();
+	test_pool_cap_limit_and_bound();
 	if (failures) {
 		fprintf(stderr, "vkmtl_cmd_test: %d failure(s)\n", failures);
 		return 1;
