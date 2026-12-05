@@ -2369,6 +2369,9 @@ static void* listen_thread(void* arg) {
 		// connection crashed apps when it exited (arm64jit's pthread_exit thunk, Preferences under the translator)
 		struct timeval tv = { 30, 0 };
 		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		// x86Sim: a client that times out a slow cold-launch snapshot closes its end; return EPIPE instead of killing the guest app with SIGPIPE
+		int nosigpipe = 1;
+		setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
 		@autoreleasepool { serve(c); }
 	}
 	return NULL;
