@@ -2,6 +2,7 @@
 //! (research/macref/launchd_bootstrap.xml): LaunchDaemons, its LaunchAngels dir, capabilities.plist,
 //! launchd_bootstrap.plist and sim.env. Run at every boot and by device create / erase / clone / restore / the pool.
 use crate::devlife::realpath;
+use crate::host::{HostInterface, ip_json};
 use crate::rundir::DARLING_VIEW as DV;
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
@@ -384,58 +385,80 @@ fn rwi_socket(ring: &str, udid: &str) -> PathBuf {
     Path::new(ring.strip_prefix(DV).unwrap_or(ring)).with_file_name(format!("x86sim-rwi-{udid}.sock"))
 }
 
-/// The host's network configuration as a Mac's configd publishes it (keys -> values), for host/netconfig's
-/// com.x86sim.host-configd store: the interface of the IPv4 default route with the lowest metric
+/// Snapshot the host configuration for the boot-time host-configd store.
 fn host_network() -> Dictionary {
-    let ip = |a: &[&str]| -> Vec<serde_json::Value> {
-        let o = std::process::Command::new("ip").arg("-j").args(a).output().map(|o| o.stdout).unwrap_or_default();
-        serde_json::from_slice(&o).unwrap_or_default()
-    };
-    let mut keys = Dictionary::new();
-    let route = ip(&["-4", "route", "show", "default"]).into_iter().filter(|r| r["gateway"].is_string()).min_by_key(|r| r["metric"].as_u64().unwrap_or(0));
-    let ifname = route.as_ref().and_then(|r| r["dev"].as_str()).map(String::from);
-    if let (Some(r), Some(ifn)) = (&route, &ifname) {
-        let (mut a4, mut m4, mut a6, mut p6) = (vec![], vec![], vec![], vec![]);
-        for a in ip(&["addr", "show", "dev", ifn]).iter().flat_map(|i| i["addr_info"].as_array().cloned().unwrap_or_default()) {
-            let (local, len) = (Value::from(a["local"].as_str().unwrap_or_default()), a["prefixlen"].as_u64().unwrap_or(0));
-            match a["family"].as_str() {
-                Some("inet") => {
-                    a4.push(local);
-                    m4.push(Value::from(std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - len as u32).unwrap_or(0)).to_string()));
-                }
-                Some("inet6") if a["scope"] == "global" => {
-                    a6.push(local);
-                    p6.push(Value::from(len));
-                }
-                _ => {}
-            }
+    network_keys(
+        &ip_json(&["-4", "route", "show", "default"]),
+        ip_json(&["addr", "show"]),
+        &std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
+        Value::from(format!("{:.6}", crate::services::now() - 978307200.0)),
+    )
+}
+
+fn network_keys(routes: &[serde_json::Value], mut interfaces: Vec<HostInterface>, resolv: &str, now: Value) -> Dictionary {
+    use std::net::IpAddr;
+
+    interfaces.retain(|i| {
+        i.has_flag("UP") && !i.has_flag("LOOPBACK") && i.addr_info.iter().any(|a| a.local.is_ipv4() && !a.local.is_loopback() && a.scope == "global")
+    });
+    let route = routes
+        .iter()
+        .filter(|r| r["gateway"].is_string() && interfaces.iter().any(|i| Some(i.ifname.as_str()) == r["dev"].as_str()))
+        .min_by_key(|r| r["metric"].as_u64().unwrap_or(0));
+    let primary = route.and_then(|r| r["dev"].as_str());
+    interfaces.sort_by_key(|i| (Some(i.ifname.as_str()) != primary, i.ifindex));
+
+    let (mut dns, mut search) = (vec![], vec![]);
+    for l in resolv.lines() {
+        let mut w = l.split_whitespace();
+        match w.next() {
+            Some("nameserver") => dns.extend(w.next().map(Value::from)),
+            Some("search" | "domain") => search.extend(w.map(Value::from)),
+            _ => {}
         }
-        let (mut dns, mut search) = (vec![], vec![]);
-        for l in std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines() {
-            let mut w = l.split_whitespace();
-            match w.next() {
-                Some("nameserver") => dns.extend(w.next().map(Value::from)),
-                Some("search" | "domain") => search.extend(w.map(Value::from)),
+    }
+    let mut sdns = dict([("ServerAddresses", dns.into())]);
+    if !search.is_empty() {
+        sdns.insert("SearchDomains".into(), search.into());
+    }
+    let mut keys = Dictionary::new();
+    let mut order = Vec::new();
+    // SCNetworkInterfaceCopyAll waits for InterfaceNamer to reach *QUIET*.
+    let mut namer: Dictionary = ["*START*", "*STACK*", "*QUIET*", "*QUIET&NAMED*"].into_iter().map(|k| (k.to_string(), now.clone())).collect();
+    for iface in interfaces {
+        let ifn = iface.ifname.as_str();
+        let (mut a4, mut m4, mut a6, mut p6) = (vec![], vec![], vec![], vec![]);
+        for a in iface.addr_info {
+            match a.local {
+                IpAddr::V4(ip) if !ip.is_loopback() && a.prefixlen <= 32 => {
+                    a4.push(Value::from(ip.to_string()));
+                    m4.push(Value::from(std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - a.prefixlen).unwrap_or(0)).to_string()));
+                }
+                IpAddr::V6(ip) if a.scope == "global" => {
+                    a6.push(Value::from(ip.to_string()));
+                    p6.push(Value::from(u64::from(a.prefixlen)));
+                }
                 _ => {}
             }
         }
         let sid = uuid5_url(format!("x86sim-net-{ifn}").as_bytes());
         let (svc, st, i) = (format!("Setup:/Network/Service/{sid}"), format!("State:/Network/Service/{sid}"), format!("State:/Network/Interface/{ifn}"));
-        let (eth, ifv) = (Value::from("Ethernet"), Value::from(ifn.as_str()));
-        let mut sdns = dict([("ServerAddresses", dns.into())]);
-        if !search.is_empty() {
-            sdns.insert("SearchDomains".into(), search.into());
-        }
+        let (eth, ifv) = (Value::from("Ethernet"), Value::from(ifn));
+        namer.insert(ifn.into(), now.clone());
+        order.push(Value::from(sid.as_str()));
         let mut set = |k: String, v: Dictionary| keys.insert(k, v.into());
-        set("Setup:/Network/Global/IPv4".into(), dict([("ServiceOrder", vec![Value::from(sid.clone())].into())]));
         set(svc.clone(), dict([("UserDefinedName", eth.clone())]));
         set(format!("{svc}/Interface"), dict([("DeviceName", ifv.clone()), ("Hardware", eth.clone()), ("Type", eth.clone()), ("UserDefinedName", eth)]));
         set(format!("{svc}/IPv4"), dict([("ConfigMethod", "DHCP".into())]));
         set(format!("{svc}/IPv6"), dict([("ConfigMethod", "Automatic".into())]));
         set(format!("{svc}/DNS"), Dictionary::new());
-        let router = Value::from(r["gateway"].as_str().unwrap_or_default());
-        set(format!("{st}/IPv4"), dict([("Addresses", a4.clone().into()), ("SubnetMasks", m4.clone().into()), ("Router", router), ("InterfaceName", ifv.clone())]));
-        set(format!("{st}/DNS"), sdns);
+        let mut state = dict([("Addresses", a4.clone().into()), ("SubnetMasks", m4.clone().into()), ("InterfaceName", ifv.clone())]);
+        if let Some(gateway) = route.filter(|_| Some(ifn) == primary).and_then(|r| r["gateway"].as_str()) {
+            state.insert("Router".into(), gateway.into());
+            set("State:/Network/Global/IPv4".into(), dict([("PrimaryInterface", ifv.clone()), ("PrimaryService", sid.into()), ("Router", gateway.into())]));
+            set(format!("{st}/DNS"), sdns.clone());
+        }
+        set(format!("{st}/IPv4"), state);
         set(format!("{i}/Link"), dict([("Active", true.into())]));
         set(format!("{i}/IPv4"), dict([("Addresses", a4.into()), ("SubnetMasks", m4.into())]));
         if !a6.is_empty() {
@@ -443,9 +466,9 @@ fn host_network() -> Dictionary {
             set(format!("{i}/IPv6"), dict([("Addresses", a6.into()), ("PrefixLength", p6.into())]));
         }
     }
-    // configd's InterfaceNamer times (CFAbsoluteTime): SCNetworkInterfaceCopyAll() waits for *QUIET* forever (Multipeer hung)
-    let now = Value::from(format!("{:.6}", crate::services::now() - 978307200.0));
-    let namer: Dictionary = ["*START*", "*STACK*", "*QUIET*", "*QUIET&NAMED*"].into_iter().chain(ifname.as_deref()).map(|k| (k.to_string(), now.clone())).collect();
+    if !order.is_empty() {
+        keys.insert("Setup:/Network/Global/IPv4".into(), dict([("ServiceOrder", order.into())]).into());
+    }
     keys.insert("Plugin:InterfaceNamer".into(), namer.into());
     keys
 }
@@ -1021,6 +1044,76 @@ fn fit_display(caps: &mut serde_json::Value, dt: &DevType) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ETH_SERVICE: &str = "1D6BA04B-8405-58B7-8751-AC197ECB0A58";
+
+    fn interface(index: u32, name: &str, flags: &[&str], ip: &str, prefix: u32) -> HostInterface {
+        serde_json::from_value(serde_json::json!({
+            "ifname": name, "ifindex": index, "flags": flags,
+            "addr_info": [{"local": ip, "prefixlen": prefix, "scope": "global"}]
+        }))
+        .unwrap()
+    }
+
+    fn store(mut others: Vec<HostInterface>) -> serde_json::Value {
+        others.push(interface(8, "eth0", &["UP"], "10.0.131.250", 24));
+        let routes = [serde_json::json!({"dev": "eth0", "gateway": "10.0.131.1"})];
+        serde_json::to_value(network_keys(&routes, others, "nameserver 10.0.131.1", "123".into())).unwrap()
+    }
+
+    #[test]
+    fn primary_service_keeps_its_identity_and_configuration() {
+        use serde_json::json;
+        let keys = store(vec![]);
+        assert_eq!(keys["Setup:/Network/Global/IPv4"]["ServiceOrder"], json!([ETH_SERVICE]));
+        let setup = format!("Setup:/Network/Service/{ETH_SERVICE}");
+        assert_eq!(keys[&setup], json!({"UserDefinedName": "Ethernet"}));
+        assert_eq!(
+            keys[format!("{setup}/Interface")],
+            json!({"DeviceName": "eth0", "Hardware": "Ethernet", "Type": "Ethernet", "UserDefinedName": "Ethernet"})
+        );
+        assert_eq!(keys[format!("{setup}/IPv4")], json!({"ConfigMethod": "DHCP"}));
+        assert_eq!(keys[format!("{setup}/IPv6")], json!({"ConfigMethod": "Automatic"}));
+        assert_eq!(keys[format!("{setup}/DNS")], json!({}));
+        let state = format!("State:/Network/Service/{ETH_SERVICE}");
+        assert_eq!(
+            keys[format!("{state}/IPv4")],
+            json!({"InterfaceName": "eth0", "Router": "10.0.131.1", "Addresses": ["10.0.131.250"], "SubnetMasks": ["255.255.255.0"]})
+        );
+        assert_eq!(keys[format!("{state}/DNS")], json!({"ServerAddresses": ["10.0.131.1"]}));
+    }
+
+    #[test]
+    fn point_to_point_service_follows_primary() {
+        use serde_json::json;
+        let keys = store(vec![interface(7, "ui-wg", &["UP", "POINTOPOINT"], "10.204.0.1", 30)]);
+        let wg = uuid5_url(b"x86sim-net-ui-wg");
+        assert_eq!(keys["Setup:/Network/Global/IPv4"]["ServiceOrder"], json!([ETH_SERVICE, wg]));
+        assert_eq!(keys["State:/Network/Global/IPv4"], json!({"PrimaryInterface": "eth0", "PrimaryService": ETH_SERVICE, "Router": "10.0.131.1"}));
+        assert_eq!(keys["State:/Network/Interface/ui-wg/IPv4"], json!({"Addresses": ["10.204.0.1"], "SubnetMasks": ["255.255.255.252"]}));
+        assert_eq!(keys["State:/Network/Interface/ui-wg/Link"]["Active"], true);
+        assert_eq!(keys[format!("Setup:/Network/Service/{wg}/Interface")]["DeviceName"], "ui-wg");
+        assert_eq!(keys[format!("Setup:/Network/Service/{wg}/IPv4")]["ConfigMethod"], "DHCP");
+        assert_eq!(
+            keys[format!("State:/Network/Service/{wg}/IPv4")],
+            json!({"InterfaceName": "ui-wg", "Addresses": ["10.204.0.1"], "SubnetMasks": ["255.255.255.252"]})
+        );
+        assert_eq!(keys["Plugin:InterfaceNamer"]["ui-wg"], "123");
+        assert_eq!(keys["Plugin:InterfaceNamer"]["*QUIET*"], "123");
+    }
+
+    #[test]
+    fn loopback_and_down_interfaces_add_no_keys() {
+        assert_eq!(
+            store(vec![
+                interface(1, "lo", &["UP", "LOOPBACK"], "127.0.0.1", 8),
+                interface(4, "private-lo", &["UP", "LOOPBACK"], "10.0.7.1", 32),
+                interface(3, "alias", &["UP"], "127.0.0.2", 32),
+                interface(5, "eth1", &["BROADCAST"], "192.168.1.2", 24),
+            ]),
+            store(vec![])
+        );
+    }
 
     #[test]
     fn udid_is_uuid5_of_the_path() {
