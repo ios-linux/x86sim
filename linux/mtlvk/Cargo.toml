@@ -6,7 +6,7 @@ description = "x86Sim: native Linux side of the iOS-simulator Metal stand-in (VK
 license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 
 [features]
-surface-diag = ["metal2vulkan-runtime/surface-diag"]
+surface-diag = []
 
 [dependencies]
 metal2vulkan-runtime = { path = "../../external/metal2vulkan/crates/metal2vulkan-runtime" }
