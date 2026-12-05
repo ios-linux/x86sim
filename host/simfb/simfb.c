@@ -664,9 +664,15 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		uint32_t slot = (atomic_load_explicit(&ring->latest, memory_order_relaxed) + 1) % RING_SLOTS;
 		D->ring_pub_ns = now_ns();
 		struct ring_slot* rs = &ring->slots[slot];
+		bool reuse = atomic_load_explicit(&rs->seq, memory_order_relaxed) && !D->ring_trimmed &&
+		            rs->width == w && rs->height == h && rs->stride == stride;
 		atomic_store_explicit(&rs->seq, 0, memory_order_relaxed);
 		atomic_thread_fence(memory_order_release);
-		memcpy((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
+		char* dst = (char*)ring + RING_HDR + slot * ring_slot_bytes;
+		const char* src = IOSurfaceGetBaseAddress(s);
+		size_t bytes = (size_t)stride * h;
+		if (reuse) update_frame_slot(dst, src, bytes);
+		else memcpy(dst, src, bytes);
 		rs->time_ns = wall_ns(); rs->width = w; rs->height = h; rs->stride = stride;
 		{ uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0; rs->age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age; }
 		ring->width = w; ring->height = h; ring->stride = stride;

@@ -40,3 +40,27 @@ static bool same_frame(struct frame_probe* probe, const char* a, const char* b, 
 	}
 	return true;
 }
+
+// Update a reused ring slot from the locked surface. The destination may be
+// several publications old (or contain zero pages after an idle trim).
+static void update_frame_slot(char* dst, const char* src, size_t size) {
+	enum { BLOCK = 4096 };
+	unsigned dirty_run = 0;
+	while (size) {
+		size_t n = size < BLOCK ? size : BLOCK;
+		if (memcmp(dst, src, n)) {
+			// Stream a dense region, then look for unchanged pages again.
+			if (++dirty_run == 4) {
+				if (size > 16 * BLOCK) n = 16 * BLOCK;
+				else n = size;
+				dirty_run = 0;
+			}
+			memcpy(dst, src, n);
+		} else {
+			dirty_run = 0;
+		}
+		dst += n;
+		src += n;
+		size -= n;
+	}
+}
