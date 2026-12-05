@@ -81,6 +81,9 @@ fn holds_focus(e: &El, f: &Value) -> bool {
         return true;
     }
     // an accessibility element standing for the field (a SwiftUI node over its UITextField): the field's center in it
+    if e.role == "securefield" && f["privacy"] == "plain" {
+        return false;
+    }
     if f["frame"].as_array().is_some_and(|r| r.len() == 4) {
         let [rx, ry, rw, rh] = ax::rect4(&f["frame"]);
         let (cx, cy) = (rx + rw / 2.0, ry + rh / 2.0);
@@ -88,6 +91,16 @@ fn holds_focus(e: &El, f: &Value) -> bool {
         return f["kind"] != "web" && cx >= x - 2.0 && cx <= x + w + 2.0 && cy >= y - 2.0 && cy <= y + h + 2.0;
     }
     false
+}
+
+fn target_has_focus(e: &El, f: &Value) -> bool {
+    if f["pid"].as_u64() != Some(u64::from(e.pid)) {
+        return false;
+    }
+    if e.web {
+        return f["kind"] == "web" && f["text_input"] == true && e.focused;
+    }
+    holds_focus(e, f)
 }
 
 /// A field an engine reader in simax made (Unity's uGUI: key "unity:<instance id>"): its focus is the engine's, with
@@ -120,14 +133,14 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
                     // the DOM's focus: the element (by its ref) is focused in a fresh snapshot
                     if let Ok(s) = ax::snapshot(inst, SnapOpts::default()) {
                         if let Some(x) = s.get(&e.r) {
-                            if x.focused {
+                            if target_has_focus(x, &f) {
                                 return Ok((x.clone(), f));
                             }
                             e = x.clone();
                         }
                     }
                 }
-            } else if holds_focus(&e, &f) {
+            } else if target_has_focus(&e, &f) {
                 return Ok((e, f));
             }
             last = Some(f);
@@ -152,17 +165,19 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
         }
         ring.wait(seq, left.min(Duration::from_millis(250)));
     }
-    // once more against where the element is now
-    if let (Some(f), Some(x)) = (focus_of(inst, e.pid), ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).cloned())) {
-        if (x.web && x.focused) || (!x.web && holds_focus(&x, &f)) {
-            return Ok((x, f));
+    // Refresh the ref first. A slow snapshot can span the first responder transition.
+    let current = ax::snapshot(inst, SnapOpts::default()).ok().and_then(|s| s.get(&e.r).cloned());
+    let observed = focus_of(inst, e.pid).or_else(|| focus_any(inst));
+    if let (Some(x), Some(f)) = (current, observed.as_ref()) {
+        if x.pid == e.pid && target_has_focus(&x, f) {
+            return Ok((x, f.clone()));
         }
     }
     let what = e.brief();
     let waited = t0.elapsed().as_secs_f64();
-    match last.or_else(|| focus_any(inst)) {
+    match observed.or(last) {
         Some(f) if f["text_input"].as_bool() == Some(true) => {
-            bail!("tapped {what}, but after {waited:.1} s the focus is on {}{} in pid {}: the text would land there", describe_focus(&f), frame_of(&f), f["pid"])
+            bail!("could not confirm focus on {what} after {waited:.1} s; observed {}{} in pid {}", f["class"].as_str().unwrap_or("?"), frame_of(&f), f["pid"])
         }
         _ => bail!("tapped {what}, but no text field took the focus within {waited:.1} s (is it a text field? disabled?)"),
     }
@@ -919,6 +934,27 @@ mod tests {
         // a button is first responder: no text input
         let b = json!({"focused": true, "text_input": false, "oid": "a1"});
         assert!(!holds_focus(&el("a1", [0.0, 0.0, 1.0, 1.0]), &b));
+    }
+
+    #[test]
+    fn final_focus_sample_requires_the_target_owner_and_input() {
+        let mut field = el("proxy", [16.0, 119.5, 361.0, 34.0]);
+        field.pid = 6145;
+        field.role = "securefield".into();
+        let mut f = json!({"pid": 6145, "oid": "editor", "text_input": true, "kind": "securefield",
+                           "privacy": "secure", "frame": [16.0, 120.0, 361.0, 34.0]});
+        assert!(target_has_focus(&field, &f));
+        f["pid"] = json!(21);
+        assert!(!target_has_focus(&field, &f));
+        f["pid"] = json!(6145);
+        f["kind"] = json!("textfield");
+        f["privacy"] = json!("plain");
+        assert!(!target_has_focus(&field, &f));
+        field.web = true;
+        field.focused = true;
+        assert!(!target_has_focus(&field, &f));
+        f["kind"] = json!("web");
+        assert!(target_has_focus(&field, &f));
     }
 
     fn lab(r: &str, role: &str, label: &str, frame: [f64; 4]) -> El {
