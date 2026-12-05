@@ -24,18 +24,25 @@ concurrency:
   # another label being added must not cancel a running build: its (skipped) run gets a group of its own
   group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'appimage' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
+permissions: {}
 jobs:
   build:
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build.yml
     with:
       pack: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.appimage) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'appimage')) }}
       zstd-level: "9"
       fresh: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh }}
+      publish-ghcr: ${{ github.repository == 'ios-linux/x86sim' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.appimage)) }}
   web:
     # the hub's page (Rust → WebAssembly): its committed build (tools/launcher/core/src/share/dist) is what its source builds
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain of the page (tools/launcher/web/rust-toolchain.toml)

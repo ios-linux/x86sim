@@ -23,10 +23,17 @@ on:
         description: rebuild every component (do not restore the component caches)
         type: boolean
         default: false
+      publish-ghcr:
+        description: publish the open-source AppImage + SHA256SUMS to GHCR (ios-linux/x86sim main only)
+        type: boolean
+        default: false
     outputs:
       name:
         description: the AppImage file name
         value: ${{ jobs.appimage.outputs.name }}
+      ghcr-ref:
+        description: immutable GHCR OCI digest reference when published
+        value: ${{ jobs.appimage.outputs.ghcr-ref }}
 
 jobs:
   appimage:
@@ -34,6 +41,7 @@ jobs:
     timeout-minutes: 300
     outputs:
       name: ${{ steps.pack.outputs.name }}
+      ghcr-ref: ${{ steps.ghcr.outputs.ref }}
     env:
       OUT: ${{ github.workspace }}/build/release/out
       CCACHE: "1"
@@ -272,3 +280,37 @@ jobs:
             build/release/out/SHA256SUMS
           retention-days: 14
           compression-level: 0
+
+      - name: Setup ORAS for open-source CI AppImage publish
+        if: inputs.pack && inputs.publish-ghcr
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128
+        with:
+          version: 1.4.0
+
+      - name: Publish open-source CI AppImage to GHCR
+        id: ghcr
+        if: inputs.pack && inputs.publish-ghcr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPIMAGE_NAME: ${{ steps.pack.outputs.name }}
+        run: |
+          OWNER=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          REPO_REF="ghcr.io/${OWNER}/x86sim-ci"
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          cd build/release/out
+          DIGEST=$(oras push \
+            "${REPO_REF}:sha-${SHORT_SHA}" \
+            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            "${APPIMAGE_NAME}:application/octet-stream" \
+            "SHA256SUMS:text/plain" \
+            | awk '/^Digest:/ {print $2}')
+          test -n "$DIGEST"
+          oras tag "${REPO_REF}@${DIGEST}" main
+          oras logout ghcr.io || true
+          echo "ref=${REPO_REF}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "Published open-source CI AppImage to \`${REPO_REF}:sha-${SHORT_SHA}\` (\`${REPO_REF}@${DIGEST}\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
