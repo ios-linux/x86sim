@@ -86,14 +86,14 @@ pub fn default_ifindex() -> u32 {
     idx.and_then(|i| i.trim().parse().ok()).unwrap_or(0)
 }
 
-fn ifindex_for_local_ip(local_ip: IpAddr) -> Option<u32> {
+fn ifindices_for_local_ip(local_ip: IpAddr) -> Vec<u32> {
+    let mut matches_out = Vec::new();
     // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs before returning.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 || head.is_null() {
-            return None;
+            return matches_out;
         }
-        let mut found = None;
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
@@ -111,23 +111,22 @@ fn ifindex_for_local_ip(local_ip: IpAddr) -> Option<u32> {
                 };
                 if matches {
                     let idx = libc::if_nametoindex(ifa.ifa_name);
-                    if idx != 0 {
-                        found = Some(idx);
-                        break;
+                    if idx != 0 && !matches_out.contains(&idx) {
+                        matches_out.push(idx);
                     }
                 }
             }
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
-        found
     }
+    matches_out
 }
 
 fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
     let target = u32::from_ne_bytes(ip.octets());
     let text = std::fs::read_to_string("/proc/net/route").ok()?;
-    let mut best: Option<(u32, String)> = None;
+    let mut best: Option<(u32, u32, String)> = None;
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() <= 7 {
@@ -135,33 +134,30 @@ fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
         }
         let Ok(dest) = u32::from_str_radix(cols[1], 16) else { continue };
         let Ok(flags) = u32::from_str_radix(cols[3], 16) else { continue };
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
         let Ok(mask) = u32::from_str_radix(cols[7], 16) else { continue };
         if flags & 1 == 0 {
             continue;
         }
         if (target & mask) == (dest & mask) {
             let prefix_len = mask.count_ones();
-            if best.as_ref().is_none_or(|(b, _)| prefix_len > *b) {
-                best = Some((prefix_len, cols[0].to_string()));
+            let better = best.as_ref().is_none_or(|(bp, bm, _)| prefix_len > *bp || (prefix_len == *bp && metric < *bm));
+            if better {
+                best = Some((prefix_len, metric, cols[0].to_string()));
             }
         }
     }
-    let (_, dev) = best?;
+    let (_, _, dev) = best?;
     std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex")).ok()?.trim().parse::<u32>().ok().filter(|&i| i != 0)
 }
 
 /// Resolves the Linux egress interface index for a non-loopback peer IP in the responder's network namespace.
-/// Prefers longest-prefix kernel route lookup for IPv4 (handles shared source IPs across links accurately)
-/// and falls back to connected UDP source-address + getifaddrs resolution for IPv6 and policy routes.
+/// Queries the kernel route decision via a connected UDP socket first (honoring policy routing tables such as WireGuard);
+/// if multiple interfaces share the chosen source IP, disambiguates with longest-prefix + lowest-metric /proc/net/route.
 /// Returns None for loopback addresses or unroutable peers so callers fall back to the default interface.
 pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
     if ip.is_loopback() {
         return None;
-    }
-    if let IpAddr::V4(v4) = ip {
-        if let Some(idx) = proc_route_ifindex_v4(v4) {
-            return Some(idx);
-        }
     }
     let bind_addr = match ip {
         IpAddr::V4(_) => "0.0.0.0:0",
@@ -170,13 +166,25 @@ pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
     if let Ok(sock) = UdpSocket::bind(bind_addr) {
         if sock.connect((ip, 53)).is_ok() {
             if let Ok(local) = sock.local_addr() {
-                if let Some(idx) = ifindex_for_local_ip(local.ip()) {
-                    return Some(idx);
+                let candidates = ifindices_for_local_ip(local.ip());
+                if candidates.len() == 1 {
+                    return Some(candidates[0]);
+                }
+                if let IpAddr::V4(v4) = ip {
+                    if let Some(idx) = proc_route_ifindex_v4(v4) {
+                        return Some(idx);
+                    }
+                }
+                if let Some(&first) = candidates.first() {
+                    return Some(first);
                 }
             }
         }
     }
-    None
+    match ip {
+        IpAddr::V4(v4) => proc_route_ifindex_v4(v4),
+        IpAddr::V6(_) => None,
+    }
 }
 
 #[derive(Debug)]
@@ -660,6 +668,7 @@ impl Server {
                 for k in gone_keys {
                     if let Some(old) = rg.remote_regs.remove(&k) {
                         self.enqueue_browse(&rg, &old, false);
+                        self.enqueue_txt_remove(&rg, &old);
                     }
                 }
                 for br in regs {
@@ -682,9 +691,7 @@ impl Server {
                             self.enqueue_txt_remove(&rg, old);
                         }
                         self.enqueue_browse(&rg, &reg, true);
-                        if prev.is_some() {
-                            self.enqueue_txt(&rg, &reg, None);
-                        }
+                        self.enqueue_txt(&rg, &reg, None);
                     } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
                         self.enqueue_txt(&rg, &reg, Some(&old.txt));
                     }
@@ -725,9 +732,7 @@ impl Server {
                         self.enqueue_txt_remove(&rg, old);
                     }
                     self.enqueue_browse(&rg, &reg, true);
-                    if prev.is_some() {
-                        self.enqueue_txt(&rg, &reg, None);
-                    }
+                    self.enqueue_txt(&rg, &reg, None);
                 } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
                     self.enqueue_txt(&rg, &reg, Some(&old.txt));
                 }
@@ -743,6 +748,7 @@ impl Server {
                 }
                 if let Some(old) = rg.remote_regs.remove(&(peer_id, reg_id)) {
                     self.enqueue_browse(&rg, &old, false);
+                    self.enqueue_txt_remove(&rg, &old);
                 }
             }
             BrokerMsg::PeerGone { peer_id, epoch } => {
@@ -757,6 +763,7 @@ impl Server {
                 for k in keys {
                     if let Some(old) = rg.remote_regs.remove(&k) {
                         self.enqueue_browse(&rg, &old, false);
+                        self.enqueue_txt_remove(&rg, &old);
                     }
                 }
             }
@@ -769,6 +776,7 @@ impl Server {
         rg.remote_epoch.clear();
         for reg in &old {
             self.enqueue_browse(&rg, reg, false);
+            self.enqueue_txt_remove(&rg, reg);
         }
     }
 
@@ -1965,9 +1973,11 @@ mod tests {
         assert_eq!((top1, tf1, tif1), (reply_op(QUERY), 0, 7));
         assert_eq!((top2, tf2, tif2), (reply_op(QUERY), F_ADD, 9));
 
-        // Removal withdraws on the updated ifindex=9.
+        // Removal withdraws on the updated ifindex=9 for BOTH browse and TXT subscribers.
         srv_wg.forget(&conn_wg, Some(ctx_wg));
         let (op_gone, f_gone, if_gone, _, _) = read_reply(&mut b_r);
         assert_eq!((op_gone, f_gone, if_gone), (reply_op(BROWSE), 0, 9));
+        let (top_gone, tf_gone, tif_gone, _, _) = read_reply(&mut tr);
+        assert_eq!((top_gone, tf_gone, tif_gone), (reply_op(QUERY), 0, 9));
     }
 }
