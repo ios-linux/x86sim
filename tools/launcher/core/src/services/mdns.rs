@@ -5,20 +5,20 @@
 //! a subordinate request (shared connection, record operations) sent with SCM_RIGHTS (its data then starts with an
 //! empty control path). Replies: header with the reply op, then flags, interface, error and the operation's fields.
 //! Answered: GetAddrInfo and QueryRecord (real DNS, services::dns; /etc/hosts as a fallback), GetProperty, GetPID, and
-//! Bonjour on the device itself (no multicast DNS): registered services are found by Browse, Resolve and QueryRecord
-//! SRV/TXT, the registering host's "<hostname>.local." is loopback. Record operations, Reconfirm, SetDomain, NAT port
-//! mapping (unsupported) and EnumerateDomains ("local.") are accepted. Every request is logged at debug
-//! (X86SIM_LOG=x86sim_core::services::mdns=debug).
+//! Bonjour on the device itself plus optional cross-device / cross-runner discovery via `x86sim ctl mdnsbroker` when
+//! `X86SIM_MDNS_BROKER` is set. Every request is logged at debug (X86SIM_LOG=x86sim_core::services::mdns=debug).
 use super::dns::{self, Lookup, Record};
-use std::collections::HashSet;
-use std::io::Write;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing::debug;
@@ -45,6 +45,11 @@ const GETPID: u32 = 17;
 const RELEASE: u32 = 18;
 const CONNECTION_DELEGATE: u32 = 19;
 const CANCEL: u32 = 63;
+
+const PRIMARY_TXT_REG_INDEX: u32 = 0xffff_ffff;
+const CONN_QUEUE_CAP: usize = 256;
+const BROKER_MAX_LINE: usize = 65_536;
+
 /// enumeration_reply_op (64) .. addrinfo_reply_op (72)
 fn reply_op(op: u32) -> u32 {
     match op {
@@ -101,11 +106,11 @@ impl Reader<'_> {
     fn u16(&mut self) -> Result<u16, Short> {
         self.take().map(u16::from_be_bytes)
     }
-    fn raw(&mut self, n: usize) -> Vec<u8> {
-        let a = self.p.min(self.d.len());
-        let v = self.d[a..(self.p + n).min(self.d.len())].to_vec();
-        self.p += n;
-        v
+    fn exact(&mut self, n: usize) -> Result<Vec<u8>, Short> {
+        let end = self.p.checked_add(n).ok_or(Short)?;
+        let b = self.d.get(self.p..end).ok_or(Short)?;
+        self.p = end;
+        Ok(b.to_vec())
     }
     fn string(&mut self) -> Result<String, Short> {
         let rest = self.d.get(self.p..).ok_or(Short)?;
@@ -153,8 +158,18 @@ fn short_host() -> String {
     h.trim().split('.').next().unwrap_or("").to_string()
 }
 
-fn local_host() -> String {
-    short_host() + ".local."
+fn sanitize_label(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(48).collect();
+    if clean.is_empty() { "sim".to_string() } else { clean }
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..ab.len().min(bb.len()) {
+        diff |= (ab[i] ^ bb[i]) as usize;
+    }
+    diff == 0
 }
 
 type Ctx = [u8; 8];
@@ -162,6 +177,8 @@ type Key = (u64, Ctx);
 
 #[derive(Clone, Debug)]
 struct Reg {
+    reg_id: u64,
+    gen: u64,
     name: String,
     rtype: String,
     domain: String,
@@ -170,19 +187,132 @@ struct Reg {
     txt: Vec<u8>,
     ifindex: u32,
     live: bool,
+    advertise_ip: Option<IpAddr>,
 }
 
-/// A client connection (the write side; its reader runs on its own thread)
+impl Reg {
+    fn full_name(&self) -> String {
+        escape_label(&self.name) + "." + &self.rtype + &self.domain
+    }
+}
+
+/// Broker wire-format registration owned by a peer responder session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokerReg {
+    pub peer_id: String,
+    pub reg_id: u64,
+    pub gen: u64,
+    pub name: String,
+    pub rtype: String,
+    pub domain: String,
+    pub host: String,
+    pub port: [u8; 2],
+    pub txt: Vec<u8>,
+    pub advertise_ip: Option<String>,
+}
+
+impl BrokerReg {
+    fn from_local(peer_id: &str, r: &Reg, fallback_ip: Option<IpAddr>) -> Self {
+        let port = if r.port.len() >= 2 { [r.port[0], r.port[1]] } else { [0, 0] };
+        BrokerReg {
+            peer_id: peer_id.to_string(),
+            reg_id: r.reg_id,
+            gen: r.gen,
+            name: r.name.clone(),
+            rtype: r.rtype.clone(),
+            domain: r.domain.clone(),
+            host: r.host.clone(),
+            port,
+            txt: r.txt.clone(),
+            advertise_ip: r.advertise_ip.or(fallback_ip).map(|ip| ip.to_string()),
+        }
+    }
+
+    fn into_remote_reg(self, ifindex: u32) -> Reg {
+        let advertise_ip = self.advertise_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
+        Reg {
+            reg_id: self.reg_id,
+            gen: self.gen,
+            name: self.name,
+            rtype: norm_type(&self.rtype),
+            domain: norm_domain(&self.domain),
+            host: dotted(&self.host),
+            port: self.port.to_vec(),
+            txt: if self.txt.is_empty() { vec![0] } else { self.txt },
+            ifindex,
+            live: true,
+            advertise_ip,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum BrokerMsg {
+    Hello { peer_id: String, token: Option<String> },
+    Snapshot { peer_id: String, regs: Vec<BrokerReg> },
+    Upsert { peer_id: String, reg: BrokerReg },
+    Remove { peer_id: String, reg_id: u64 },
+    PeerGone { peer_id: String },
+}
+
+/// A client connection (bounded non-blocking outbound writer so a stalled guest can never block the registry)
 pub struct Conn {
     id: u64,
-    sock: Mutex<UnixStream>,
+    tx: Mutex<Option<SyncSender<Vec<u8>>>>,
+    sock_shutdown: Mutex<Option<UnixStream>>,
     cancelled: Mutex<HashSet<Ctx>>,
     closed: AtomicBool,
 }
 
 impl Conn {
+    fn new(id: u64, write_sock: UnixStream) -> Arc<Self> {
+        let shutdown_dup = write_sock.try_clone().ok();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CONN_QUEUE_CAP);
+        let conn = Arc::new(Conn {
+            id,
+            tx: Mutex::new(Some(tx)),
+            sock_shutdown: Mutex::new(shutdown_dup),
+            cancelled: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+        });
+        let conn_w = conn.clone();
+        std::thread::spawn(move || {
+            let mut sock = write_sock;
+            while let Ok(buf) = rx.recv() {
+                if sock.write_all(&buf).is_err() {
+                    conn_w.mark_closed();
+                    break;
+                }
+            }
+        });
+        conn
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.tx.lock().unwrap().take();
+        if let Some(s) = self.sock_shutdown.lock().unwrap().take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn send(&self, data: &[u8]) -> bool {
-        self.sock.lock().unwrap().write_all(data).is_ok()
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = self.tx.lock().unwrap();
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        match tx.try_send(data.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                drop(guard);
+                self.mark_closed();
+                false
+            }
+        }
     }
 
     /// header (version, length, ipc flags, op, context, reg index), then flags, interface, error and `body`
@@ -195,24 +325,284 @@ impl Conn {
     }
 }
 
+struct QuerySub {
+    key: Key,
+    name_lc: String,
+    rrtype: u16,
+    rrclass: u16,
+    ifindex: u32,
+    conn: Arc<Conn>,
+}
+
 #[derive(Default)]
 struct Registry {
     regs: Vec<(Key, Reg)>,
+    /// Remote registrations imported from `mdnsbroker`, keyed by (peer_id, reg_id)
+    remote_regs: HashMap<(String, u64), Reg>,
     browses: Vec<(Key, (String, String), Arc<Conn>)>,
+    txt_queries: Vec<QuerySub>,
 }
 
-/// The daemon: Bonjour on this device (registrations and browses of every client connection)
+/// Configuration for optional cross-device / cross-runner discovery broker syncing.
+#[derive(Clone, Debug, Default)]
+pub struct BrokerConfig {
+    pub broker_addr: Option<String>,
+    pub token: Option<String>,
+    pub advertise_ip: Option<IpAddr>,
+    pub node_name: Option<String>,
+    pub probe_delay: Option<Duration>,
+}
+
+impl BrokerConfig {
+    pub fn from_env() -> Self {
+        let broker_addr = std::env::var("X86SIM_MDNS_BROKER").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let token = std::env::var("X86SIM_MDNS_TOKEN").ok().filter(|s| !s.is_empty());
+        let advertise_ip = std::env::var("X86SIM_MDNS_ADVERTISE_IP").ok().and_then(|s| s.trim().parse::<IpAddr>().ok());
+        let node_name = std::env::var("X86SIM_MDNS_NODE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        BrokerConfig { broker_addr, token, advertise_ip, node_name, probe_delay: None }
+    }
+}
+
+/// The daemon: Bonjour on this device (registrations and browses of every client connection) plus optional broker sync.
 pub struct Server {
     ifindex: u32,
+    peer_id: String,
+    local_hostname: String,
+    advertise_ip: Option<IpAddr>,
+    probe_delay: Duration,
     reg: Mutex<Registry>,
     next: AtomicU64,
+    next_reg_id: AtomicU64,
+    next_gen: AtomicU64,
+    broker_tx: Mutex<Option<SyncSender<BrokerMsg>>>,
 }
 
 fn browse_body(r: &Reg) -> Vec<u8> {
     [s(&r.name), s(&r.rtype), s(&r.domain)].concat()
 }
 
+fn rr(name: &str, t: u16, class: u16, rdata: &[u8], ttl: u32) -> Vec<u8> {
+    [&s(name), &t.to_be_bytes()[..], &class.to_be_bytes(), &(rdata.len() as u16).to_be_bytes(), rdata, &ttl.to_be_bytes()].concat()
+}
+
 impl Server {
+    pub fn new(ifindex: u32, cfg: BrokerConfig) -> Arc<Self> {
+        let pid = std::process::id();
+        static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_node = cfg.node_name.clone().unwrap_or_else(|| {
+            if cfg.broker_addr.is_some() {
+                format!("{}-{pid}-{seq}", short_host())
+            } else {
+                short_host()
+            }
+        });
+        let peer_id = format!("{}-{pid}-{seq}", sanitize_label(&base_node));
+        let local_hostname = format!("{}.local.", sanitize_label(&base_node));
+        let srv = Arc::new(Server {
+            ifindex,
+            peer_id,
+            local_hostname,
+            advertise_ip: cfg.advertise_ip,
+            probe_delay: cfg.probe_delay.unwrap_or(REG_PROBE),
+            reg: Mutex::new(Registry::default()),
+            next: AtomicU64::new(1),
+            next_reg_id: AtomicU64::new(1),
+            next_gen: AtomicU64::new(1),
+            broker_tx: Mutex::new(None),
+        });
+        if let Some(addr) = cfg.broker_addr {
+            srv.start_broker_client(addr, cfg.token);
+        }
+        srv
+    }
+
+    fn start_broker_client(self: &Arc<Self>, addr: String, token: Option<String>) {
+        let (tx, rx) = mpsc::sync_channel::<BrokerMsg>(256);
+        *self.broker_tx.lock().unwrap() = Some(tx);
+        let srv = self.clone();
+        std::thread::spawn(move || {
+            let mut backoff = Duration::from_millis(100);
+            loop {
+                match TcpStream::connect(&addr) {
+                    Ok(stream) => {
+                        backoff = Duration::from_millis(100);
+                        let _ = stream.set_nodelay(true);
+                        let Ok(reader_stream) = stream.try_clone() else {
+                            std::thread::sleep(backoff);
+                            continue;
+                        };
+                        let write_sock = Arc::new(Mutex::new(stream));
+                        let hello = BrokerMsg::Hello { peer_id: srv.peer_id.clone(), token: token.clone() };
+                        if write_broker_msg(&write_sock, &hello).is_err() {
+                            std::thread::sleep(backoff);
+                            continue;
+                        }
+                        let snap = BrokerMsg::Snapshot { peer_id: srv.peer_id.clone(), regs: srv.live_local_broker_regs() };
+                        if write_broker_msg(&write_sock, &snap).is_err() {
+                            std::thread::sleep(backoff);
+                            continue;
+                        }
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let stop_r = stop.clone();
+                        let srv_r = srv.clone();
+                        let reader_handle = std::thread::spawn(move || {
+                            let mut br = BufReader::new(reader_stream);
+                            while !stop_r.load(Ordering::Relaxed) {
+                                match read_broker_msg(&mut br) {
+                                    Ok(Some(msg)) => srv_r.apply_broker_msg(msg),
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                            stop_r.store(true, Ordering::Relaxed);
+                        });
+                        while !stop.load(Ordering::Relaxed) {
+                            match rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok(msg) => {
+                                    if write_broker_msg(&write_sock, &msg).is_err() {
+                                        stop.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    stop.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = write_sock.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                        let _ = reader_handle.join();
+                        srv.clear_all_remote();
+                    }
+                    Err(_) => {
+                        // Drain queued deltas while offline; reconnect sends a fresh Snapshot.
+                        while rx.try_recv().is_ok() {}
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_secs(2));
+                    }
+                }
+            }
+        });
+    }
+
+    fn emit_broker(&self, msg: BrokerMsg) {
+        if let Some(tx) = self.broker_tx.lock().unwrap().as_ref() {
+            let _ = tx.try_send(msg);
+        }
+    }
+
+    fn live_local_broker_regs(&self) -> Vec<BrokerReg> {
+        let rg = self.reg.lock().unwrap();
+        rg.regs
+            .iter()
+            .filter(|(_, r)| r.live)
+            .map(|(_, r)| BrokerReg::from_local(&self.peer_id, r, self.advertise_ip))
+            .collect()
+    }
+
+    fn apply_broker_msg(&self, msg: BrokerMsg) {
+        let mut browse_events: Vec<(Arc<Conn>, Ctx, u32, u32, Vec<u8>)> = Vec::new();
+        let mut txt_events: Vec<(Arc<Conn>, Ctx, u32, Vec<u8>)> = Vec::new();
+        {
+            let mut rg = self.reg.lock().unwrap();
+            match msg {
+                BrokerMsg::Hello { .. } => {}
+                BrokerMsg::Snapshot { peer_id, regs } => {
+                    if peer_id == self.peer_id {
+                        return;
+                    }
+                    let incoming_ids: HashSet<u64> = regs.iter().map(|r| r.reg_id).collect();
+                    let gone_keys: Vec<(String, u64)> = rg
+                        .remote_regs
+                        .keys()
+                        .filter(|(p, id)| p == &peer_id && !incoming_ids.contains(id))
+                        .cloned()
+                        .collect();
+                    for k in gone_keys {
+                        if let Some(old) = rg.remote_regs.remove(&k) {
+                            self.collect_browse_events(&rg, &old, false, &mut browse_events);
+                        }
+                    }
+                    for br in regs {
+                        if br.peer_id == self.peer_id {
+                            continue;
+                        }
+                        let key = (br.peer_id.clone(), br.reg_id);
+                        let reg = br.into_remote_reg(self.ifindex);
+                        let prev = rg.remote_regs.get(&key).cloned();
+                        if prev.as_ref().is_some_and(|p| p.gen > reg.gen) {
+                            continue;
+                        }
+                        let is_new_or_renamed = prev.as_ref().is_none_or(|p| p.name != reg.name || p.rtype != reg.rtype || p.domain != reg.domain);
+                        if is_new_or_renamed {
+                            if let Some(old) = &prev {
+                                self.collect_browse_events(&rg, old, false, &mut browse_events);
+                            }
+                            self.collect_browse_events(&rg, &reg, true, &mut browse_events);
+                        } else if prev.as_ref().is_some_and(|p| p.txt != reg.txt) {
+                            self.collect_txt_events(&rg, &reg, &mut txt_events);
+                        }
+                        rg.remote_regs.insert(key, reg);
+                    }
+                }
+                BrokerMsg::Upsert { peer_id, reg: br } => {
+                    if peer_id == self.peer_id || br.peer_id == self.peer_id {
+                        return;
+                    }
+                    let key = (br.peer_id.clone(), br.reg_id);
+                    let reg = br.into_remote_reg(self.ifindex);
+                    let prev = rg.remote_regs.get(&key).cloned();
+                    if prev.as_ref().is_some_and(|p| p.gen > reg.gen) {
+                        return;
+                    }
+                    let is_new_or_renamed = prev.as_ref().is_none_or(|p| p.name != reg.name || p.rtype != reg.rtype || p.domain != reg.domain);
+                    if is_new_or_renamed {
+                        if let Some(old) = &prev {
+                            self.collect_browse_events(&rg, old, false, &mut browse_events);
+                        }
+                        self.collect_browse_events(&rg, &reg, true, &mut browse_events);
+                    } else if prev.as_ref().is_some_and(|p| p.txt != reg.txt) {
+                        self.collect_txt_events(&rg, &reg, &mut txt_events);
+                    }
+                    rg.remote_regs.insert(key, reg);
+                }
+                BrokerMsg::Remove { peer_id, reg_id } => {
+                    if peer_id == self.peer_id {
+                        return;
+                    }
+                    if let Some(old) = rg.remote_regs.remove(&(peer_id, reg_id)) {
+                        self.collect_browse_events(&rg, &old, false, &mut browse_events);
+                    }
+                }
+                BrokerMsg::PeerGone { peer_id } => {
+                    if peer_id == self.peer_id {
+                        return;
+                    }
+                    let keys: Vec<(String, u64)> = rg.remote_regs.keys().filter(|(p, _)| p == &peer_id).cloned().collect();
+                    for k in keys {
+                        if let Some(old) = rg.remote_regs.remove(&k) {
+                            self.collect_browse_events(&rg, &old, false, &mut browse_events);
+                        }
+                    }
+                }
+            }
+        }
+        dispatch_events(browse_events, txt_events);
+    }
+
+    fn clear_all_remote(&self) {
+        let mut browse_events = Vec::new();
+        {
+            let mut rg = self.reg.lock().unwrap();
+            let old: Vec<Reg> = rg.remote_regs.drain().map(|(_, r)| r).collect();
+            for reg in &old {
+                self.collect_browse_events(&rg, reg, false, &mut browse_events);
+            }
+        }
+        dispatch_events(browse_events, Vec::new());
+    }
+
     /// An answer's interface: the one asked about, else the default route's
     fn iface(&self, ifindex: u32) -> u32 {
         if ifindex != 0 {
@@ -222,67 +612,207 @@ impl Server {
         }
     }
 
-    fn notify(&self, rg: &Registry, reg: &Reg, add: bool) {
+    fn collect_browse_events(&self, rg: &Registry, reg: &Reg, add: bool, out: &mut Vec<(Arc<Conn>, Ctx, u32, u32, Vec<u8>)>) {
+        let body = browse_body(reg);
+        let flags = if add { F_ADD } else { 0 };
+        let iface = self.iface(reg.ifindex);
         for (k, (t, d), conn) in &rg.browses {
             if *t == reg.rtype && *d == reg.domain {
-                conn.reply(reply_op(BROWSE), &k.1, if add { F_ADD } else { 0 }, self.iface(reg.ifindex), ERR_NONE, &browse_body(reg));
+                out.push((conn.clone(), k.1, flags, iface, body.clone()));
             }
         }
     }
 
-    fn register(self: &Arc<Self>, conn: &Arc<Conn>, ctx: Ctx, reg: Reg) {
+    fn collect_txt_events(&self, rg: &Registry, reg: &Reg, out: &mut Vec<(Arc<Conn>, Ctx, u32, Vec<u8>)>) {
+        let full = reg.full_name();
+        let full_lc = full.to_lowercase();
+        for q in &rg.txt_queries {
+            if q.rrtype == T_TXT && q.name_lc == full_lc {
+                let body = rr(&full, T_TXT, q.rrclass, &reg.txt, 120);
+                out.push((q.conn.clone(), q.key.1, self.iface(q.ifindex), body));
+            }
+        }
+    }
+
+    fn register(self: &Arc<Self>, conn: &Arc<Conn>, ctx: Ctx, mut reg: Reg) {
         let key = (conn.id, ctx);
+        let reg_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        reg.reg_id = reg_id;
+        reg.gen = gen;
+        reg.advertise_ip = self.advertise_ip;
+        let mut old_removed: Option<(u64, Vec<(Arc<Conn>, Ctx, u32, u32, Vec<u8>)>)> = None;
         {
             let mut rg = self.reg.lock().unwrap();
             match rg.regs.iter_mut().find(|r| r.0 == key) {
-                Some(r) => r.1 = reg,
+                Some(r) => {
+                    let prev = std::mem::replace(&mut r.1, reg);
+                    if prev.live {
+                        let mut evs = Vec::new();
+                        self.collect_browse_events(&rg, &prev, false, &mut evs);
+                        old_removed = Some((prev.reg_id, evs));
+                    }
+                }
                 None => rg.regs.push((key, reg)),
             }
         }
+        if let Some((old_id, evs)) = old_removed {
+            dispatch_events(evs, Vec::new());
+            self.emit_broker(BrokerMsg::Remove { peer_id: self.peer_id.clone(), reg_id: old_id });
+        }
         // browsers hear of it once it would have been probed, as with the real daemon
         let me = self.clone();
+        let delay = self.probe_delay;
         std::thread::spawn(move || {
-            std::thread::sleep(REG_PROBE);
-            let mut rg = me.reg.lock().unwrap();
-            let Some(i) = rg.regs.iter().position(|r| r.0 == key) else { return };
-            rg.regs[i].1.live = true;
-            let reg = rg.regs[i].1.clone();
-            me.notify(&rg, &reg, true);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let mut evs = Vec::new();
+            let mut broker_reg = None;
+            {
+                let mut rg = me.reg.lock().unwrap();
+                let Some(i) = rg.regs.iter().position(|r| r.0 == key && r.1.gen == gen) else { return };
+                rg.regs[i].1.live = true;
+                let reg = rg.regs[i].1.clone();
+                me.collect_browse_events(&rg, &reg, true, &mut evs);
+                broker_reg = Some(BrokerReg::from_local(&me.peer_id, &reg, me.advertise_ip));
+            }
+            dispatch_events(evs, Vec::new());
+            if let Some(br) = broker_reg {
+                me.emit_broker(BrokerMsg::Upsert { peer_id: me.peer_id.clone(), reg: br });
+            }
         });
     }
 
-    fn browse(&self, conn: &Arc<Conn>, ctx: Ctx, regtype: String, domain: String) {
-        let mut rg = self.reg.lock().unwrap();
-        let key = (conn.id, ctx);
-        match rg.browses.iter_mut().find(|b| b.0 == key) {
-            Some(b) => b.1 = (regtype.clone(), domain.clone()),
-            None => rg.browses.push((key, (regtype.clone(), domain.clone()), conn.clone())),
+    fn update_txt(&self, conn: &Conn, ctx: Ctx, reg_index: u32, txt: Vec<u8>) -> i32 {
+        if reg_index != PRIMARY_TXT_REG_INDEX && reg_index != 0 {
+            return ERR_BADPARAM;
         }
-        for (_, reg) in &rg.regs {
-            if reg.live && reg.rtype == regtype && reg.domain == domain {
-                conn.reply(reply_op(BROWSE), &ctx, F_ADD, self.iface(reg.ifindex), ERR_NONE, &browse_body(reg));
+        let norm_txt = if txt.is_empty() { vec![0] } else { txt };
+        let mut txt_events = Vec::new();
+        let mut broker_reg = None;
+        {
+            let mut rg = self.reg.lock().unwrap();
+            let key = (conn.id, ctx);
+            let idx = rg.regs.iter().position(|r| r.0 == key).or_else(|| {
+                if ctx == [0; 8] {
+                    let owned: Vec<usize> = rg.regs.iter().enumerate().filter(|(_, r)| r.0.0 == conn.id).map(|(i, _)| i).collect();
+                    (owned.len() == 1).then_some(owned[0])
+                } else {
+                    None
+                }
+            });
+            let Some(i) = idx else {
+                return ERR_NOSUCHRECORD;
+            };
+            rg.regs[i].1.txt = norm_txt;
+            rg.regs[i].1.gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+            let updated = rg.regs[i].1.clone();
+            if updated.live {
+                self.collect_txt_events(&rg, &updated, &mut txt_events);
+                broker_reg = Some(BrokerReg::from_local(&self.peer_id, &updated, self.advertise_ip));
             }
         }
+        dispatch_events(Vec::new(), txt_events);
+        if let Some(br) = broker_reg {
+            self.emit_broker(BrokerMsg::Upsert { peer_id: self.peer_id.clone(), reg: br });
+        }
+        ERR_NONE
+    }
+
+    fn browse(&self, conn: &Arc<Conn>, ctx: Ctx, regtype: String, domain: String) {
+        let mut initial: Vec<(Arc<Conn>, Ctx, u32, u32, Vec<u8>)> = Vec::new();
+        {
+            let mut rg = self.reg.lock().unwrap();
+            let key = (conn.id, ctx);
+            match rg.browses.iter_mut().find(|b| b.0 == key) {
+                Some(b) => b.1 = (regtype.clone(), domain.clone()),
+                None => rg.browses.push((key, (regtype.clone(), domain.clone()), conn.clone())),
+            }
+            for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
+                if reg.live && reg.rtype == regtype && reg.domain == domain {
+                    initial.push((conn.clone(), ctx, F_ADD, self.iface(reg.ifindex), browse_body(reg)));
+                }
+            }
+        }
+        dispatch_events(initial, Vec::new());
+    }
+
+    fn subscribe_txt_query(&self, conn: &Arc<Conn>, ctx: Ctx, name: &str, rrtype: u16, rrclass: u16, ifindex: u32) {
+        if rrtype != T_TXT {
+            return;
+        }
+        let mut rg = self.reg.lock().unwrap();
+        let key = (conn.id, ctx);
+        let name_lc = dotted(name).to_lowercase();
+        rg.txt_queries.retain(|q| q.key != key);
+        rg.txt_queries.push(QuerySub { key, name_lc, rrtype, rrclass, ifindex, conn: conn.clone() });
     }
 
     /// a cancelled operation (ctx) or a closed connection (ctx None): its registrations go, browsers hear it
     fn forget(&self, conn: &Conn, ctx: Option<Ctx>) {
-        let mut rg = self.reg.lock().unwrap();
-        let hit = |k: &Key| k.0 == conn.id && ctx.is_none_or(|c| k.1 == c);
-        for (_, reg) in rg.regs.extract_if(.., |r| hit(&r.0)).collect::<Vec<_>>() {
-            if reg.live {
-                self.notify(&rg, &reg, false);
+        let mut browse_events = Vec::new();
+        let mut removed_ids = Vec::new();
+        {
+            let mut rg = self.reg.lock().unwrap();
+            let hit = |k: &Key| k.0 == conn.id && ctx.is_none_or(|c| k.1 == c);
+            let mut i = 0;
+            while i < rg.regs.len() {
+                if hit(&rg.regs[i].0) {
+                    let (_, reg) = rg.regs.remove(i);
+                    if reg.live {
+                        self.collect_browse_events(&rg, &reg, false, &mut browse_events);
+                        removed_ids.push(reg.reg_id);
+                    }
+                } else {
+                    i += 1;
+                }
             }
+            rg.browses.retain(|b| !hit(&b.0));
+            rg.txt_queries.retain(|q| !hit(&q.key));
         }
-        rg.browses.retain(|b| !hit(&b.0));
+        dispatch_events(browse_events, Vec::new());
+        for reg_id in removed_ids {
+            self.emit_broker(BrokerMsg::Remove { peer_id: self.peer_id.clone(), reg_id });
+        }
     }
 
     fn find(&self, name: &str, regtype: &str, domain: &str) -> Option<Reg> {
-        self.reg.lock().unwrap().regs.iter().map(|r| &r.1).find(|r| r.name == name && r.rtype == regtype && r.domain == domain).cloned()
+        let rg = self.reg.lock().unwrap();
+        rg.regs
+            .iter()
+            .map(|r| &r.1)
+            .chain(rg.remote_regs.values())
+            .find(|r| r.name == name && r.rtype == regtype && r.domain == domain)
+            .cloned()
     }
 
-    fn local_hosts(&self) -> HashSet<String> {
-        self.reg.lock().unwrap().regs.iter().map(|r| r.1.host.to_lowercase()).collect()
+    /// Returns matching advertised IP addresses for a registered service host (None if host is not a known service host).
+    fn host_addrs(&self, host_dot_lc: &str) -> Option<Vec<IpAddr>> {
+        let rg = self.reg.lock().unwrap();
+        let mut addrs: Vec<IpAddr> = Vec::new();
+        let mut matched = false;
+        for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
+            if reg.host.to_lowercase() == host_dot_lc {
+                matched = true;
+                match reg.advertise_ip {
+                    Some(ip) => {
+                        if !addrs.contains(&ip) {
+                            addrs.push(ip);
+                        }
+                    }
+                    None => {
+                        if !addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+                            addrs.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                        }
+                        if !addrs.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)) {
+                            addrs.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+                        }
+                    }
+                }
+            }
+        }
+        matched.then_some(addrs)
     }
 
     /// rdata list for SRV / TXT of a registered service's full name, A / AAAA of a registering host; None if the name
@@ -290,8 +820,8 @@ impl Server {
     fn local_records(&self, name: &str, rrtype: u16) -> Option<Vec<Vec<u8>>> {
         let n = dotted(name).to_lowercase();
         let rg = self.reg.lock().unwrap();
-        for (_, reg) in &rg.regs {
-            let full = (escape_label(&reg.name) + "." + &reg.rtype + &reg.domain).to_lowercase();
+        for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
+            let full = reg.full_name().to_lowercase();
             if n == full {
                 return Some(match rrtype {
                     T_TXT => vec![reg.txt.clone()],
@@ -299,15 +829,29 @@ impl Server {
                     _ => Vec::new(),
                 });
             }
-            if n == reg.host.to_lowercase() {
-                return Some(match rrtype {
-                    T_A => vec![Ipv4Addr::LOCALHOST.octets().to_vec()],
-                    T_AAAA => vec![Ipv6Addr::LOCALHOST.octets().to_vec()],
-                    _ => Vec::new(),
-                });
-            }
+        }
+        drop(rg);
+        if let Some(ips) = self.host_addrs(&n) {
+            let out: Vec<Vec<u8>> = ips
+                .into_iter()
+                .filter_map(|ip| match (rrtype, ip) {
+                    (T_A, IpAddr::V4(v4)) => Some(v4.octets().to_vec()),
+                    (T_AAAA, IpAddr::V6(v6)) => Some(v6.octets().to_vec()),
+                    _ => None,
+                })
+                .collect();
+            return Some(out);
         }
         None
+    }
+}
+
+fn dispatch_events(browse_events: Vec<(Arc<Conn>, Ctx, u32, u32, Vec<u8>)>, txt_events: Vec<(Arc<Conn>, Ctx, u32, Vec<u8>)>) {
+    for (conn, ctx, flags, iface, body) in browse_events {
+        conn.reply(reply_op(BROWSE), &ctx, flags, iface, ERR_NONE, &body);
+    }
+    for (conn, ctx, iface, body) in txt_events {
+        conn.reply(reply_op(QUERY), &ctx, F_ADD, iface, ERR_NONE, &body);
     }
 }
 
@@ -332,7 +876,7 @@ fn lookup(name: &str, rrtype: u16) -> Option<Vec<Record>> {
 
 /// getaddrinfo's addresses of `host`: /etc/hosts, localhost and the like (nsswitch)
 fn system_addrs(host: &str, v6: bool) -> Vec<Vec<u8>> {
-    use std::net::{IpAddr, ToSocketAddrs};
+    use std::net::ToSocketAddrs;
     let addrs = (host, 0).to_socket_addrs().into_iter().flatten();
     addrs
         .filter_map(|a| match a.ip() {
@@ -343,21 +887,29 @@ fn system_addrs(host: &str, v6: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn rr(name: &str, t: u16, class: u16, rdata: &[u8], ttl: u32) -> Vec<u8> {
-    [&s(name), &t.to_be_bytes()[..], &class.to_be_bytes(), &(rdata.len() as u16).to_be_bytes(), rdata, &ttl.to_be_bytes()].concat()
-}
-
 fn do_addrinfo(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, proto: u32, host: String) {
     let want: Vec<u16> = [(1, T_A), (2, T_AAAA)].into_iter().filter(|(b, _)| proto & b != 0 || proto == 0).map(|(_, t)| t).collect();
     let iface = srv.iface(ifindex);
     let hostdot = dotted(&host);
-    if srv.local_hosts().contains(&hostdot.to_lowercase()) {
-        // a registered service's target: this device
+    if let Some(ips) = srv.host_addrs(&hostdot.to_lowercase()) {
         for &t in &want {
-            let rdata = if t == T_A { Ipv4Addr::LOCALHOST.octets().to_vec() } else { Ipv6Addr::LOCALHOST.octets().to_vec() };
-            conn.reply(reply_op(ADDRINFO), &ctx, F_ADD, iface, ERR_NONE, &rr(&hostdot, t, 1, &rdata, 120));
+            let mut sent = false;
+            for ip in &ips {
+                let rdata = match (t, ip) {
+                    (T_A, IpAddr::V4(v4)) => Some(v4.octets().to_vec()),
+                    (T_AAAA, IpAddr::V6(v6)) => Some(v6.octets().to_vec()),
+                    _ => None,
+                };
+                if let Some(r) = rdata {
+                    conn.reply(reply_op(ADDRINFO), &ctx, F_ADD, iface, ERR_NONE, &rr(&hostdot, t, 1, &r, 120));
+                    sent = true;
+                }
+            }
+            if !sent && (flags & F_RETURN_INTERMEDIATES != 0 || flags & F_TIMEOUT != 0) {
+                conn.reply(reply_op(ADDRINFO), &ctx, 0, iface, ERR_NOSUCHRECORD, &rr(&hostdot, t, 1, &[], 0));
+            }
         }
-        debug!("  -> {host} local service host: loopback");
+        debug!("  -> {host} registered service host: {:?}", ips);
         return;
     }
     for &t in &want {
@@ -455,6 +1007,7 @@ struct Request {
     op: u32,
     ipc_flags: u32,
     ctx: Ctx,
+    reg_index: u32,
     data: Vec<u8>,
     fds: Vec<OwnedFd>,
 }
@@ -489,14 +1042,14 @@ impl Session {
                 None => drop(conn.send(&err.to_be_bytes())),
             }
         };
-        if let Err(Short) = self.dispatch(op, req.ipc_flags, req.ctx, &mut r, &answer_error) {
+        if let Err(Short) = self.dispatch(op, req.ipc_flags, req.ctx, req.reg_index, &mut r, &answer_error) {
             debug!("bad request op {op} (too short)");
             answer_error(ERR_BADPARAM);
         }
         Ok(())
     }
 
-    fn dispatch(&mut self, op: u32, ipc_flags: u32, ctx: Ctx, r: &mut Reader, answer_error: &dyn Fn(i32)) -> Result<(), Short> {
+    fn dispatch(&mut self, op: u32, ipc_flags: u32, ctx: Ctx, reg_index: u32, r: &mut Reader, answer_error: &dyn Fn(i32)) -> Result<(), Short> {
         let (srv, conn) = (self.srv.clone(), self.conn.clone());
         match op {
             CONNECTION | CONNECTION_DELEGATE => {
@@ -522,6 +1075,7 @@ impl Session {
                 let (rrtype, rrclass) = (r.u16()?, r.u16()?);
                 debug!("query {name} {rrtype} {rrclass} flags={flags:#x}");
                 answer_error(ERR_NONE);
+                srv.subscribe_txt_query(&conn, ctx, &name, rrtype, rrclass, ifindex);
                 std::thread::spawn(move || do_query(&srv, &conn, ctx, flags, ifindex, (name, rrtype, rrclass)));
             }
             GETPROPERTY => {
@@ -542,40 +1096,56 @@ impl Session {
                 let (_flags, ifindex) = (r.u32()?, r.u32()?);
                 let (name, regtype, domain, host) = (r.string()?, r.string()?, r.string()?, r.string()?);
                 // network byte order, as the client stub copies it
-                let port = r.raw(2);
+                let port = r.exact(2)?;
                 let txt = if r.p + 2 <= r.d.len() {
                     let n = r.u16()? as usize;
-                    r.raw(n)
+                    r.exact(n)?
                 } else {
                     Vec::new()
                 };
-                let port_n = if port.len() == 2 { u16::from_be_bytes([port[0], port[1]]) } else { 0 };
+                let port_n = u16::from_be_bytes([port[0], port[1]]);
                 debug!("register {name:?} {regtype} {domain} {host} {port_n} {}", txt.len());
                 answer_error(ERR_NONE);
                 let name = if name.is_empty() { short_host() } else { name };
+                let resolved_host = if host.is_empty() { srv.local_hostname.clone() } else { dotted(&host) };
                 srv.register(
                     &conn,
                     ctx,
                     Reg {
+                        reg_id: 0,
+                        gen: 0,
                         name: name.clone(),
                         rtype: norm_type(&regtype),
                         domain: norm_domain(&domain),
-                        host: if host.is_empty() { local_host() } else { dotted(&host) },
+                        host: resolved_host,
                         port,
                         txt: if txt.is_empty() { vec![0] } else { txt },
                         ifindex,
                         live: false,
+                        advertise_ip: None,
                     },
                 );
                 if ipc_flags & IPC_FLAGS_NOREPLY == 0 {
                     // after probing, as mDNSResponder: an immediate reply to a register + cancel crashed libsystem_dnssd
                     // (NULL callback); reply() drops it once the client cancelled or closed
                     let body = [s(&name), s(&dotted(&regtype)), s(if domain.is_empty() { "local." } else { &domain })].concat();
+                    let delay = srv.probe_delay;
                     std::thread::spawn(move || {
-                        std::thread::sleep(REG_PROBE);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
                         conn.reply(reply_op(REG_SERVICE), &ctx, F_ADD, ifindex, ERR_NONE, &body);
                     });
                 }
+            }
+            UPDATE_RECORD => {
+                let _flags = r.u32()?;
+                let rdlen = r.u16()? as usize;
+                let rdata = r.exact(rdlen)?;
+                let _ttl = r.u32()?;
+                debug!("update_record reg_index={reg_index:#x} rdlen={rdlen}");
+                let err = srv.update_txt(&conn, ctx, reg_index, rdata);
+                answer_error(err);
             }
             REG_RECORD => {
                 debug!("register record");
@@ -585,14 +1155,13 @@ impl Session {
                     conn.reply(reply_op(REG_RECORD), &ctx, 0, 0, ERR_NONE, &[]);
                 }
             }
-            ADD_RECORD | UPDATE_RECORD | REMOVE_RECORD | RECONFIRM | SETDOMAIN | RELEASE => {
+            ADD_RECORD | REMOVE_RECORD | RECONFIRM | SETDOMAIN | RELEASE => {
                 debug!("record/domain op {op}");
                 answer_error(ERR_NONE);
             }
             BROWSE => {
                 let (_flags, _ifindex) = (r.u32()?, r.u32()?);
                 let (regtype, domain) = (r.string()?, r.string()?);
-                // services registered through this daemon (no multicast DNS here)
                 debug!("browse {regtype} {domain}");
                 answer_error(ERR_NONE);
                 srv.browse(&conn, ctx, norm_type(&regtype), norm_domain(&domain));
@@ -604,9 +1173,9 @@ impl Session {
                 debug!("resolve {name:?} {regtype} {domain} -> {}", if reg.is_some() { "found" } else { "unknown" });
                 answer_error(ERR_NONE);
                 if let Some(reg) = reg {
-                    let full = escape_label(&reg.name) + "." + &reg.rtype + &reg.domain;
+                    let full = reg.full_name();
                     let body = [s(&full), s(&reg.host), reg.port.clone(), (reg.txt.len() as u16).to_be_bytes().to_vec(), reg.txt.clone()].concat();
-                    conn.reply(reply_op(RESOLVE), &ctx, 0, if ifindex != 0 { ifindex } else { reg.ifindex }, ERR_NONE, &body);
+                    conn.reply(reply_op(RESOLVE), &ctx, 0, if ifindex != 0 { ifindex } else { srv.iface(reg.ifindex) }, ERR_NONE, &body);
                 }
             }
             ENUMERATION => {
@@ -631,7 +1200,7 @@ impl Session {
             let mut fds = Vec::new();
             let Some(hdr) = recv_exact(&sock, 28, &mut fds) else { break };
             let be = |i: usize| u32::from_be_bytes([hdr[i], hdr[i + 1], hdr[i + 2], hdr[i + 3]]);
-            let (version, datalen, ipc_flags, op) = (be(0), be(4), be(8), be(12));
+            let (version, datalen, ipc_flags, op, reg_index) = (be(0), be(4), be(8), be(12), be(24));
             let mut ctx = [0u8; 8];
             ctx.copy_from_slice(&hdr[16..24]);
             if version != VERSION || datalen > 70000 {
@@ -639,14 +1208,186 @@ impl Session {
                 break;
             }
             let Some(data) = (if datalen > 0 { recv_exact(&sock, datalen as usize, &mut fds) } else { Some(vec![]) }) else { break };
-            if self.handle(Request { op, ipc_flags, ctx, data, fds }).is_err() {
+            if self.handle(Request { op, ipc_flags, ctx, reg_index, data, fds }).is_err() {
                 break;
             }
         }
-        self.conn.closed.store(true, Ordering::SeqCst);
+        self.conn.mark_closed();
         self.srv.forget(&self.conn, None);
         let _ = sock.shutdown(std::net::Shutdown::Both);
     }
+}
+
+// ---- Discovery Broker (`x86sim ctl mdnsbroker`) ----
+
+fn write_broker_msg(sock: &Arc<Mutex<TcpStream>>, msg: &BrokerMsg) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(msg).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+    let mut g = sock.lock().unwrap();
+    g.write_all(&line)?;
+    g.flush()
+}
+
+fn read_broker_msg<R: BufRead>(r: &mut R) -> std::io::Result<Option<BrokerMsg>> {
+    let mut buf = Vec::new();
+    let mut limited = r.take((BROKER_MAX_LINE + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > BROKER_MAX_LINE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "broker frame too large"));
+    }
+    let msg = serde_json::from_slice::<BrokerMsg>(&buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(msg))
+}
+
+#[derive(Default)]
+struct BrokerState {
+    peers: HashMap<u64, (String, SyncSender<BrokerMsg>)>,
+    regs: HashMap<(String, u64), BrokerReg>,
+}
+
+/// Starts a broker on an already-bound `TcpListener` (used by `run_broker` and unit tests).
+pub fn serve_broker(listener: TcpListener, token: Option<String>) -> std::io::Result<()> {
+    let state = Arc::new(Mutex::new(BrokerState::default()));
+    let next_conn = Arc::new(AtomicU64::new(1));
+    let token = Arc::new(token);
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else { continue };
+        let _ = stream.set_nodelay(true);
+        let state = state.clone();
+        let token = token.clone();
+        let conn_id = next_conn.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || handle_broker_peer(conn_id, stream, state, token));
+    }
+    Ok(())
+}
+
+fn handle_broker_peer(conn_id: u64, stream: TcpStream, state: Arc<Mutex<BrokerState>>, expected_token: Arc<Option<String>>) {
+    let Ok(write_stream) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(stream);
+    // Require authenticated Hello before accepting or sending any discovery state.
+    let Ok(Some(BrokerMsg::Hello { peer_id, token })) = read_broker_msg(&mut reader) else {
+        return;
+    };
+    if peer_id.is_empty() || peer_id.len() > 128 {
+        return;
+    }
+    if let Some(exp) = expected_token.as_deref() {
+        match token.as_deref() {
+            Some(got) if ct_eq(got, exp) => {}
+            _ => return,
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel::<BrokerMsg>(256);
+    let writer_sock = Arc::new(Mutex::new(write_stream));
+    let writer_sock_bg = writer_sock.clone();
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if write_broker_msg(&writer_sock_bg, &msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Register peer and replay existing peers' snapshots to the newcomer.
+    let mut initial_by_peer: HashMap<String, Vec<BrokerReg>> = HashMap::new();
+    {
+        let mut st = state.lock().unwrap();
+        for ((p, _), reg) in &st.regs {
+            if *p != peer_id {
+                initial_by_peer.entry(p.clone()).or_default().push(reg.clone());
+            }
+        }
+        st.peers.insert(conn_id, (peer_id.clone(), tx.clone()));
+    }
+    for (p, regs) in initial_by_peer {
+        let _ = tx.try_send(BrokerMsg::Snapshot { peer_id: p, regs });
+    }
+
+    while let Ok(Some(msg)) = read_broker_msg(&mut reader) {
+        let mut fanout: Vec<(SyncSender<BrokerMsg>, BrokerMsg)> = Vec::new();
+        {
+            let mut st = state.lock().unwrap();
+            match msg {
+                BrokerMsg::Snapshot { regs, .. } => {
+                    st.regs.retain(|(p, _), _| *p != peer_id);
+                    let mut owned = Vec::new();
+                    for mut r in regs {
+                        r.peer_id = peer_id.clone();
+                        st.regs.insert((peer_id.clone(), r.reg_id), r.clone());
+                        owned.push(r);
+                    }
+                    let out = BrokerMsg::Snapshot { peer_id: peer_id.clone(), regs: owned };
+                    for (&cid, (_, ptx)) in &st.peers {
+                        if cid != conn_id {
+                            fanout.push((ptx.clone(), out.clone()));
+                        }
+                    }
+                }
+                BrokerMsg::Upsert { mut reg, .. } => {
+                    reg.peer_id = peer_id.clone();
+                    let key = (peer_id.clone(), reg.reg_id);
+                    if st.regs.get(&key).is_some_and(|cur| cur.gen > reg.gen) {
+                        continue;
+                    }
+                    st.regs.insert(key, reg.clone());
+                    let out = BrokerMsg::Upsert { peer_id: peer_id.clone(), reg };
+                    for (&cid, (_, ptx)) in &st.peers {
+                        if cid != conn_id {
+                            fanout.push((ptx.clone(), out.clone()));
+                        }
+                    }
+                }
+                BrokerMsg::Remove { reg_id, .. } => {
+                    if st.regs.remove(&(peer_id.clone(), reg_id)).is_some() {
+                        let out = BrokerMsg::Remove { peer_id: peer_id.clone(), reg_id };
+                        for (&cid, (_, ptx)) in &st.peers {
+                            if cid != conn_id {
+                                fanout.push((ptx.clone(), out.clone()));
+                            }
+                        }
+                    }
+                }
+                BrokerMsg::Hello { .. } | BrokerMsg::PeerGone { .. } => {}
+            }
+        }
+        for (ptx, m) in fanout {
+            let _ = ptx.try_send(m);
+        }
+    }
+
+    // Disconnect cleanup: remove only this peer's records if no newer connection for the same peer_id exists.
+    let mut fanout: Vec<SyncSender<BrokerMsg>> = Vec::new();
+    let mut gone = false;
+    {
+        let mut st = state.lock().unwrap();
+        st.peers.remove(&conn_id);
+        let still_present = st.peers.values().any(|(p, _)| *p == peer_id);
+        if !still_present {
+            let before = st.regs.len();
+            st.regs.retain(|(p, _), _| *p != peer_id);
+            if st.regs.len() != before {
+                gone = true;
+                fanout.extend(st.peers.values().map(|(_, ptx)| ptx.clone()));
+            }
+        }
+    }
+    if gone {
+        let msg = BrokerMsg::PeerGone { peer_id };
+        for ptx in fanout {
+            let _ = ptx.try_send(msg.clone());
+        }
+    }
+    let _ = writer_sock.lock().unwrap().shutdown(std::net::Shutdown::Both);
+}
+
+/// `x86sim ctl mdnsbroker --listen ADDR`: serves cross-device Bonjour synchronization until killed.
+pub fn run_broker(listen_addr: &str, token: Option<String>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(listen_addr)?;
+    debug!("mdnsbroker listening on {listen_addr}");
+    serve_broker(listener, token)
 }
 
 /// `x86sim ctl mdnsresponder PATH`: serves until killed
@@ -661,12 +1402,12 @@ pub fn run(path: &Path) -> std::io::Result<()> {
     }
     let l = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    let srv = Arc::new(Server { ifindex, reg: Mutex::new(Registry::default()), next: AtomicU64::new(1) });
+    let srv = Server::new(ifindex, BrokerConfig::from_env());
     debug!("listening on {} default interface {ifindex}", path.display());
     for c in l.incoming() {
         let Ok(c) = c else { continue };
         let Ok(w) = c.try_clone() else { continue };
-        let conn = Arc::new(Conn { id: srv.next.fetch_add(1, Ordering::SeqCst), sock: Mutex::new(w), cancelled: Mutex::new(HashSet::new()), closed: AtomicBool::new(false) });
+        let conn = Conn::new(srv.next.fetch_add(1, Ordering::SeqCst), w);
         let mut sess = Session { srv: srv.clone(), conn, shared: false };
         std::thread::spawn(move || sess.run(c));
     }
@@ -694,6 +1435,126 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 5);
         assert_eq!(r.string().unwrap(), "ab");
         assert!(r.u16().is_err());
+        assert!(r.exact(2).is_err());
         assert!(r.string().is_err());
+    }
+
+    #[test]
+    fn broker_sync_txt_update_and_advertise_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let token = "test-secret-token".to_string();
+        let tok_srv = token.clone();
+        std::thread::spawn(move || {
+            let _ = serve_broker(listener, Some(tok_srv));
+        });
+
+        let srv_a = Server::new(
+            2,
+            BrokerConfig {
+                broker_addr: Some(addr.clone()),
+                token: Some(token.clone()),
+                advertise_ip: Some("10.77.0.1".parse().unwrap()),
+                node_name: Some("device-a".into()),
+                probe_delay: Some(Duration::from_millis(5)),
+            },
+        );
+        let srv_b = Server::new(
+            3,
+            BrokerConfig {
+                broker_addr: Some(addr.clone()),
+                token: Some(token),
+                advertise_ip: Some("10.77.0.2".parse().unwrap()),
+                node_name: Some("device-b".into()),
+                probe_delay: Some(Duration::from_millis(5)),
+            },
+        );
+
+        let (a_w, _a_r) = UnixStream::pair().unwrap();
+        let conn_a = Conn::new(1, a_w);
+        let ctx_a: Ctx = [1, 2, 3, 4, 5, 6, 7, 8];
+        srv_a.register(
+            &conn_a,
+            ctx_a,
+            Reg {
+                reg_id: 0,
+                gen: 0,
+                name: "ParlorHost".into(),
+                rtype: norm_type("_p2pkit2._tcp"),
+                domain: norm_domain("local."),
+                host: srv_a.local_hostname.clone(),
+                port: 54321u16.to_be_bytes().to_vec(),
+                txt: b"\x04v=1!".to_vec(),
+                ifindex: 2,
+                live: false,
+                advertise_ip: None,
+            },
+        );
+
+        let mut found = None;
+        for _ in 0..80 {
+            if let Some(r) = srv_b.find("ParlorHost", "_p2pkit2._tcp.", "local.") {
+                found = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let reg = found.expect("device B should discover device A service via broker");
+        assert_eq!(reg.port, 54321u16.to_be_bytes().to_vec());
+        assert_eq!(reg.txt, b"\x04v=1!".to_vec());
+        assert_eq!(reg.advertise_ip, Some("10.77.0.1".parse().unwrap()));
+        // Verify A record resolves to advertised IP and AAAA is empty (family match).
+        assert_eq!(srv_b.local_records(&reg.host, T_A).unwrap(), vec![vec![10, 77, 0, 1]]);
+        assert!(srv_b.local_records(&reg.host, T_AAAA).unwrap().is_empty());
+
+        // Update TXT on device A and verify propagation to device B.
+        assert_eq!(srv_a.update_txt(&conn_a, ctx_a, PRIMARY_TXT_REG_INDEX, b"\x04v=2!".to_vec()), ERR_NONE);
+        let mut updated = false;
+        for _ in 0..80 {
+            if srv_b.find("ParlorHost", "_p2pkit2._tcp.", "local.").is_some_and(|r| r.txt == b"\x04v=2!") {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(updated, "device B should see updated TXT record");
+
+        // Reject unauthenticated client with wrong token.
+        let mut bad = TcpStream::connect(&addr).unwrap();
+        let bad_hello = serde_json::to_vec(&BrokerMsg::Hello { peer_id: "rogue".into(), token: Some("wrong".into()) }).unwrap();
+        let _ = bad.write_all(&bad_hello);
+        let _ = bad.write_all(b"\n");
+        let bad_upsert = serde_json::to_vec(&BrokerMsg::Upsert {
+            peer_id: "rogue".into(),
+            reg: BrokerReg {
+                peer_id: "rogue".into(),
+                reg_id: 99,
+                gen: 1,
+                name: "Injected".into(),
+                rtype: "_p2pkit2._tcp.".into(),
+                domain: "local.".into(),
+                host: "rogue.local.".into(),
+                port: [0x12, 0x34],
+                txt: vec![0],
+                advertise_ip: Some("10.99.99.99".into()),
+            },
+        })
+        .unwrap();
+        let _ = bad.write_all(&bad_upsert);
+        let _ = bad.write_all(b"\n");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(srv_b.find("Injected", "_p2pkit2._tcp.", "local.").is_none());
+
+        // Forget on device A removes from device B.
+        srv_a.forget(&conn_a, Some(ctx_a));
+        let mut gone = false;
+        for _ in 0..80 {
+            if srv_b.find("ParlorHost", "_p2pkit2._tcp.", "local.").is_none() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(gone, "device B should drop service after device A forgets it");
     }
 }
