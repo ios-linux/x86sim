@@ -11,7 +11,7 @@ use super::dns::{self, Lookup, Record};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -86,41 +86,94 @@ pub fn default_ifindex() -> u32 {
     idx.and_then(|i| i.trim().parse().ok()).unwrap_or(0)
 }
 
-fn ifindices_for_local_ip(local_ip: IpAddr) -> Vec<u32> {
-    let mut matches_out = Vec::new();
-    // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs before returning.
+/// Queries the Linux kernel routing table via NETLINK_ROUTE (RTM_GETROUTE) and extracts RTA_OIF,
+/// which returns the exact egress interface index chosen by Linux policy routing and main tables
+/// for both IPv4 and IPv6 (even when preferred source IP belongs to another interface).
+fn netlink_route_oif(ip: IpAddr) -> Option<u32> {
+    const RTM_GETROUTE: u16 = 26;
+    const RTM_NEWROUTE: u16 = 24;
+    const NLM_F_REQUEST: u16 = 1;
+    const RTA_DST: u16 = 1;
+    const RTA_OIF: u16 = 4;
+
+    let (family, dst_len, dst_bytes): (u8, u8, Vec<u8>) = match ip {
+        IpAddr::V4(v4) => (libc::AF_INET as u8, 32, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (libc::AF_INET6 as u8, 128, v6.octets().to_vec()),
+    };
+    let rta_len = (4 + dst_bytes.len()) as u16;
+    let rta_padded = ((rta_len as usize) + 3) & !3;
+    let total_len = (16 + 12 + rta_padded) as u32;
+
+    let mut req = vec![0u8; total_len as usize];
+    req[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    req[4..6].copy_from_slice(&RTM_GETROUTE.to_ne_bytes());
+    req[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes()); // seq
+    // rtmsg (12 bytes at offset 16): family, dst_len, src_len, tos, table, protocol, scope, type, flags
+    req[16] = family;
+    req[17] = dst_len;
+    // rtattr at offset 28: rta_len, rta_type=RTA_DST, payload
+    req[28..30].copy_from_slice(&rta_len.to_ne_bytes());
+    req[30..32].copy_from_slice(&RTA_DST.to_ne_bytes());
+    req[32..32 + dst_bytes.len()].copy_from_slice(&dst_bytes);
+
+    // SAFETY: Standard Linux NETLINK_ROUTE socket lifecycle; fd closed before returning.
     unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 || head.is_null() {
-            return matches_out;
+        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+        if fd < 0 {
+            return None;
         }
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
-                let matches = match (local_ip, i32::from((*ifa.ifa_addr).sa_family)) {
-                    (IpAddr::V4(v4), libc::AF_INET) => {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == v4
-                    }
-                    (IpAddr::V6(v6), libc::AF_INET6) => {
-                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        Ipv6Addr::from(sin6.sin6_addr.s6_addr) == v6
-                    }
-                    _ => false,
-                };
-                if matches {
-                    let idx = libc::if_nametoindex(ifa.ifa_name);
-                    if idx != 0 && !matches_out.contains(&idx) {
-                        matches_out.push(idx);
-                    }
+        let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+        sa.nl_family = libc::AF_NETLINK as u16;
+        let sent = libc::sendto(
+            fd,
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            (&sa as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        );
+        if sent != req.len() as isize {
+            libc::close(fd);
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        let n = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0);
+        libc::close(fd);
+        if n < 28 {
+            return None;
+        }
+        let n = n as usize;
+        let nlmsg_len = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+        let nlmsg_type = u16::from_ne_bytes(buf[4..6].try_into().ok()?);
+        if nlmsg_type != RTM_NEWROUTE || nlmsg_len > n || nlmsg_len < 28 {
+            return None;
+        }
+        let mut pos = 28usize;
+        while pos + 4 <= nlmsg_len {
+            let attr_len = u16::from_ne_bytes(buf[pos..pos + 2].try_into().ok()?) as usize;
+            let attr_type = u16::from_ne_bytes(buf[pos + 2..pos + 4].try_into().ok()?);
+            if attr_len < 4 || pos + attr_len > nlmsg_len {
+                break;
+            }
+            if attr_type == RTA_OIF && attr_len >= 8 {
+                let oif = u32::from_ne_bytes(buf[pos + 4..pos + 8].try_into().ok()?);
+                if oif != 0 {
+                    return Some(oif);
                 }
             }
-            cur = ifa.ifa_next;
+            pos += (attr_len + 3) & !3;
         }
-        libc::freeifaddrs(head);
+        None
     }
-    matches_out
 }
 
 fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
@@ -152,34 +205,16 @@ fn proc_route_ifindex_v4(ip: Ipv4Addr) -> Option<u32> {
 }
 
 /// Resolves the Linux egress interface index for a non-loopback peer IP in the responder's network namespace.
-/// Queries the kernel route decision via a connected UDP socket first (honoring policy routing tables such as WireGuard);
-/// if multiple interfaces share the chosen source IP, disambiguates with longest-prefix + lowest-metric /proc/net/route.
+/// Queries NETLINK_ROUTE (RTM_GETROUTE -> RTA_OIF) directly so Linux policy routing tables, WireGuard tunnels,
+/// and preferred source addresses on different links all yield the true egress interface index.
+/// Falls back to longest-prefix + lowest-metric /proc/net/route if netlink is unavailable.
 /// Returns None for loopback addresses or unroutable peers so callers fall back to the default interface.
 pub fn resolve_route_ifindex(ip: IpAddr) -> Option<u32> {
     if ip.is_loopback() {
         return None;
     }
-    let bind_addr = match ip {
-        IpAddr::V4(_) => "0.0.0.0:0",
-        IpAddr::V6(_) => "[::]:0",
-    };
-    if let Ok(sock) = UdpSocket::bind(bind_addr) {
-        if sock.connect((ip, 53)).is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                let candidates = ifindices_for_local_ip(local.ip());
-                if candidates.len() == 1 {
-                    return Some(candidates[0]);
-                }
-                if let IpAddr::V4(v4) = ip {
-                    if let Some(idx) = proc_route_ifindex_v4(v4) {
-                        return Some(idx);
-                    }
-                }
-                if let Some(&first) = candidates.first() {
-                    return Some(first);
-                }
-            }
-        }
+    if let Some(oif) = netlink_route_oif(ip) {
+        return Some(oif);
     }
     match ip {
         IpAddr::V4(v4) => proc_route_ifindex_v4(v4),
@@ -852,6 +887,7 @@ impl Server {
                     let prev = std::mem::replace(&mut r.1, reg);
                     if prev.live {
                         self.enqueue_browse(&rg, &prev, false);
+                        self.enqueue_txt_remove(&rg, &prev);
                         old_removed = Some(prev.reg_id);
                     }
                 }
@@ -875,6 +911,7 @@ impl Server {
                 rg.regs[i].1.live = true;
                 let reg = rg.regs[i].1.clone();
                 me.enqueue_browse(&rg, &reg, true);
+                me.enqueue_txt(&rg, &reg, None);
                 BrokerReg::from_local(&me.peer_id, &reg, me.advertise_ip)
             };
             me.emit_broker(BrokerMsg::Upsert { peer_id: me.peer_id.clone(), epoch: 0, reg: broker_reg });
@@ -957,6 +994,7 @@ impl Server {
                     let (_, reg) = rg.regs.remove(i);
                     if reg.live {
                         self.enqueue_browse(&rg, &reg, false);
+                        self.enqueue_txt_remove(&rg, &reg);
                         removed_ids.push(reg.reg_id);
                     }
                 } else {
