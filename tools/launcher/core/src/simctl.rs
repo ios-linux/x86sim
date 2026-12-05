@@ -487,9 +487,29 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let ffmpeg = |args: &[&str]| std::process::Command::new("ffmpeg").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     let encoders = ffmpeg(&["-hide_banner", "-encoders"]).context("x86sim io recordVideo: ffmpeg")?;
     let enc = if String::from_utf8_lossy(&encoders.stdout).contains(hw) { hw } else { sw };
+    let vfr = std::env::var("X86SIM_RECORD_VFR").ok().as_deref() == Some("1");
     let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{h}", stride / 4), "-r", &o.fps.to_string()])
-        .args(["-i", "-", "-vf", &format!("crop={}:{}:0:0", w - w % 2, h - h % 2), "-c:v", enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if vfr {
+        cmd.args(["-use_wallclock_as_timestamps", "1"]);
+    }
+    cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{h}", stride / 4)]);
+    if !vfr {
+        cmd.args(["-r", &o.fps.to_string()]);
+    }
+    cmd.args(["-i", "-", "-vf", &format!("crop={}:{}:0:0", w - w % 2, h - h % 2), "-c:v", enc]);
+    if enc == sw {
+        let preset = std::env::var("X86SIM_RECORD_PRESET").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "superfast".into());
+        let threads = std::env::var("X86SIM_RECORD_THREADS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "2".into());
+        cmd.args(["-preset", &preset, "-threads", &threads]);
+        if enc == "libx264" {
+            cmd.args(["-tune", "zerolatency"]);
+        }
+    }
+    if vfr {
+        cmd.args(["-vsync", "vfr"]);
+    }
+    cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
         .arg(out)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
@@ -509,17 +529,25 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let period = Duration::from_secs_f64(1.0 / o.fps.max(1) as f64);
     let t0 = Instant::now();
     let mut next = t0;
+    let mut last_write = t0;
+    let mut wrote_any = false;
     while !stop() && o.secs.is_none_or(|s| t0.elapsed().as_secs_f64() < s) {
         let s = r.seq();
-        if s != 0 && s != seq {
+        let changed = s != 0 && s != seq;
+        if changed {
             if let Some(g) = r.latest().filter(|g| g.stride == stride && g.h == h) {
                 (frame, seq) = (g.bgra, g.seq);
             }
         }
-        if stdin.as_mut().is_none_or(|i| i.write_all(&frame).is_err()) {
-            break;
+        let should_write = !vfr || !wrote_any || changed || last_write.elapsed() >= Duration::from_secs(1);
+        if should_write {
+            if stdin.as_mut().is_none_or(|i| i.write_all(&frame).is_err()) {
+                break;
+            }
+            n += 1;
+            wrote_any = true;
+            last_write = Instant::now();
         }
-        n += 1;
         next += period;
         let now = Instant::now();
         if next > now {
@@ -528,9 +556,15 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
             next = now;
         }
     }
+    if vfr && wrote_any {
+        if let Some(i) = stdin.as_mut() {
+            let _ = i.write_all(&frame);
+        }
+    }
     drop(stdin);
     let _ = ff.wait();
-    say(&format!("x86sim: wrote {} ({n} frames, {:.1} s)", out.display(), n as f64 / o.fps.max(1) as f64));
+    let elapsed = t0.elapsed().as_secs_f64();
+    say(&format!("x86sim: wrote {} ({n} frames, {:.1} s)", out.display(), if vfr { elapsed } else { n as f64 / o.fps.max(1) as f64 }));
     Ok(n)
 }
 

@@ -26,9 +26,8 @@ inputs:
   cache:
     description: >
       Keep the runtime (about 27 GB unpacked), the pre-translated code and the prepared base device in the Actions
-      cache. The runtime alone exceeds GitHub's default 10 GB cache limit: raise the repository's limit, or use a
-      self-hosted runner (the files stay on its disk) and set this to false.
-    default: "true"
+      cache (private repositories only; disabled on public repositories to prevent caching proprietary Apple runtimes).
+    default: "false"
   data-dir:
     description: >
       Where x86Sim keeps runtimes, devices and pre-translated code. The runtime needs about 45 GB free while it
@@ -97,7 +96,7 @@ runs:
 
     - name: Restore the runtime
       id: runtime-cache
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && github.event.repository.private == true
       uses: actions/cache/restore@v4
       with:
         key: ${{ steps.keys.outputs.runtime-key }}
@@ -105,7 +104,7 @@ runs:
 
     - name: Restore the pre-translated code and the base device
       id: prepared-cache
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && github.event.repository.private == true
       uses: actions/cache/restore@v4
       with:
         key: ${{ steps.keys.outputs.prepared-key }}
@@ -117,14 +116,14 @@ runs:
 
     # saved before any device boots from them: the next run starts from the same files
     - name: Save the runtime
-      if: inputs.cache == 'true' && steps.runtime-cache.outputs.cache-hit != 'true'
+      if: inputs.cache == 'true' && github.event.repository.private == true && steps.runtime-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         key: ${{ steps.keys.outputs.runtime-key }}
         path: ${{ steps.keys.outputs.runtime-path }}
 
     - name: Save the pre-translated code and the base device
-      if: inputs.cache == 'true' && steps.prepared-cache.outputs.cache-hit != 'true'
+      if: inputs.cache == 'true' && github.event.repository.private == true && steps.prepared-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         key: ${{ steps.keys.outputs.prepared-key }}
