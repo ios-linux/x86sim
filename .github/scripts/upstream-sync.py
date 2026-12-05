@@ -157,8 +157,17 @@ def main() -> int:
     upstream_repo = os.environ["UPSTREAM_REPO"]
     upstream_branch = os.environ.get("UPSTREAM_BRANCH", "main")
     maintained_branch = os.environ.get("MAINTAINED_BRANCH", "main")
-    sync_branch = f"sync/upstream-{upstream_branch}"
-    raw_branch = f"sync/upstream-raw-{upstream_branch}"
+    safe_maintained = maintained_branch.replace("/", "-")
+    sync_branch = (
+        f"sync/upstream-{upstream_branch}"
+        if maintained_branch == "main"
+        else f"sync/upstream-{upstream_branch}-to-{safe_maintained}"
+    )
+    raw_branch = (
+        f"sync/upstream-raw-{upstream_branch}"
+        if maintained_branch == "main"
+        else f"sync/upstream-raw-{upstream_branch}-to-{safe_maintained}"
+    )
     token = os.environ.get("SYNC_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
     state_path = Path(".github/upstream-sync-state.json")
     now_iso = datetime.now(timezone.utc).isoformat()
