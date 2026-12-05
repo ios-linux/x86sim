@@ -850,6 +850,19 @@ struct SurfaceDiag {
     mirror_buffers: u64,
     getbytes_calls: u64,
     getbytes_bytes: u64,
+    broker_layout_queries: u64,
+    broker_layout_hits: u64,
+    broker_bind_calls: u64,
+    broker_bind_hits: u64,
+    broker_lookup_hits: u64,
+    broker_lookup_misses: u64,
+    broker_lookup_miss_not_found: u64,
+    broker_lookup_miss_len: u64,
+    broker_views_created: u64,
+    broker_view_miss_no_plane: u64,
+    broker_view_miss_unsynced: u64,
+    broker_view_miss_desc: u64,
+    broker_view_miss_create: u64,
 }
 
 #[cfg(feature = "surface-diag")]
@@ -884,7 +897,14 @@ impl SurfaceDiag {
                 "\"proxy_writeback_calls\":{},\"proxy_writeback_bytes\":{},",
                 "\"proxy_writeback_unknown_bytes_calls\":{},",
                 "\"udmabuf_imports\":{},\"host_pointer_imports\":{},\"mirror_buffers\":{},",
-                "\"tex_getbytes_calls\":{},\"tex_getbytes_bytes\":{}}}"
+                "\"tex_getbytes_calls\":{},\"tex_getbytes_bytes\":{},",
+                "\"broker_layout_queries\":{},\"broker_layout_hits\":{},",
+                "\"broker_bind_calls\":{},\"broker_bind_hits\":{},",
+                "\"broker_lookup_hits\":{},\"broker_lookup_misses\":{},",
+                "\"broker_lookup_miss_not_found\":{},\"broker_lookup_miss_len\":{},",
+                "\"broker_views_created\":{},\"broker_view_miss_no_plane\":{},",
+                "\"broker_view_miss_unsynced\":{},\"broker_view_miss_desc\":{},",
+                "\"broker_view_miss_create\":{}}}"
             ),
             std::process::id(), conn, final_report,
             self.tex_new_buf_calls, self.over_buffer_textures, self.proxy_eligible,
@@ -893,6 +913,13 @@ impl SurfaceDiag {
             self.writeback.count, self.writeback.bytes, self.writeback.unknown_bytes,
             self.udmabuf_imports, self.host_pointer_imports, self.mirror_buffers,
             self.getbytes_calls, self.getbytes_bytes,
+            self.broker_layout_queries, self.broker_layout_hits,
+            self.broker_bind_calls, self.broker_bind_hits,
+            self.broker_lookup_hits, self.broker_lookup_misses,
+            self.broker_lookup_miss_not_found, self.broker_lookup_miss_len,
+            self.broker_views_created, self.broker_view_miss_no_plane,
+            self.broker_view_miss_unsynced, self.broker_view_miss_desc,
+            self.broker_view_miss_create,
         );
     }
 }
@@ -1216,7 +1243,7 @@ impl State {
             HELLO => {
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
-                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH);
+                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH | CAP_BROKER_SURFACE_FD);
                 Some(w.0)
             }
             BUF_NEW => {
@@ -1504,6 +1531,53 @@ impl State {
                 self.sync.mark_addr_exposed(r.u64());
                 None
             }
+            TEX_SURFACE_LAYOUT => {
+                #[cfg(feature = "surface-diag")]
+                if let Some(diag) = &mut self.surface_diag {
+                    diag.broker_layout_queries += 1;
+                }
+                let result = if fd.is_some() {
+                    Err("surface layout query accepts no backing fd".into())
+                } else {
+                    self.query_surface_layout(p)
+                };
+                match result {
+                    Ok(layout) => {
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_layout_hits += 1;
+                        }
+                        w.i32(0).u32(layout.pitch).u64(layout.logical).u64(layout.mapped);
+                    }
+                    Err(e) => {
+                        if self.log {
+                            eprintln!("mtlvk: TEX_SURFACE_LAYOUT: {e}");
+                        }
+                        w.i32(-1).u32(0).u64(0).u64(0);
+                    }
+                }
+                Some(w.0)
+            }
+            TEX_BIND_SURFACE => {
+                #[cfg(feature = "surface-diag")]
+                if let Some(diag) = &mut self.surface_diag {
+                    diag.broker_bind_calls += 1;
+                }
+                match self.bind_surface(p, fd) {
+                    Ok((rid, pitch)) => {
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_bind_hits += 1;
+                        }
+                        w.i32(0).u32(pitch).u64(rid);
+                    }
+                    Err(e) => {
+                        eprintln!("mtlvk: TEX_BIND_SURFACE: {e}");
+                        w.i32(-1).u32(0).u64(0);
+                    }
+                }
+                Some(w.0)
+            }
             _ => {
                 eprintln!("mtlvk: unknown op {op}");
                 None
@@ -1551,10 +1625,25 @@ impl State {
                 if shared && off == 0 {
                     if let Some(plane) = surface::BrokerPlane::lookup(key) {
                         if plane.buffer.length() == length {
+                            #[cfg(feature = "surface-diag")]
+                            if let Some(diag) = &mut self.surface_diag {
+                                diag.broker_lookup_hits += 1;
+                            }
                             self.objs.insert(id, Obj::Buf(plane.buffer.clone()));
                             self.kinds.insert(id, (Kind::BufImported, length));
                             self.broker_planes.insert(id, plane);
                             return Ok(false);
+                        }
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_lookup_misses += 1;
+                            diag.broker_lookup_miss_len += 1;
+                        }
+                    } else {
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_lookup_misses += 1;
+                            diag.broker_lookup_miss_not_found += 1;
                         }
                     }
                 }
@@ -1809,25 +1898,50 @@ impl State {
         // x86Sim: a large IOSurface render target is drawn in a device-local texture and its texels copied to the
         // surface's buffer once, at the end of each command buffer that wrote it. The runtime's own copy form of a
         // texture over a host import copies the whole surface in before every submission that uses it as well.
-        if let Some(plane) = self.broker_planes.get(&buf).cloned() {
-            if iosurface != 0 && planar == 0 && offset == 0 && r.rest() == 1u32.to_le_bytes() {
-                if let Some(root) = plane.view_source(desc, bpr) {
-                    let view = self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
-                        root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
-                            .map_err(err("broker surface view"))
-                    });
-                    if let Ok(t) = view {
-                        let rid = t.gpu_resource_id().to_bits();
-                        self.objs.insert(id, Obj::Tex(t));
-                        self.kinds.insert(id, (Kind::TexView, 0));
-                        self.broker_planes.insert(id, plane);
-                        self.broker_views_created += 1;
-                        self.sync.on_tex_new_buf(id, buf, shader_writable);
-                        if self.log {
-                            eprintln!("mtlvk: IOSurface texture {id:#x} uses broker allocation");
+        if iosurface != 0 && planar == 0 {
+            if let Some(plane) = self.broker_planes.get(&buf).cloned() {
+                if offset == 0 && r.rest() == 1u32.to_le_bytes() {
+                    if let Some(root) = plane.view_source(desc, bpr) {
+                        let view = self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
+                            root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
+                                .map_err(err("broker surface view"))
+                        });
+                        if let Ok(t) = view {
+                            let rid = t.gpu_resource_id().to_bits();
+                            self.objs.insert(id, Obj::Tex(t));
+                            self.kinds.insert(id, (Kind::TexView, 0));
+                            self.broker_planes.insert(id, plane);
+                            self.broker_views_created += 1;
+                            #[cfg(feature = "surface-diag")]
+                            if let Some(diag) = &mut self.surface_diag {
+                                diag.broker_views_created += 1;
+                            }
+                            self.sync.on_tex_new_buf(id, buf, shader_writable);
+                            if self.log {
+                                eprintln!("mtlvk: IOSurface texture {id:#x} uses broker allocation");
+                            }
+                            return Ok(rid);
                         }
-                        return Ok(rid);
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_view_miss_create += 1;
+                        }
+                    } else {
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            diag.broker_view_miss_desc += 1;
+                        }
                     }
+                } else {
+                    #[cfg(feature = "surface-diag")]
+                    if let Some(diag) = &mut self.surface_diag {
+                        diag.broker_view_miss_unsynced += 1;
+                    }
+                }
+            } else {
+                #[cfg(feature = "surface-diag")]
+                if let Some(diag) = &mut self.surface_diag {
+                    diag.broker_view_miss_no_plane += 1;
                 }
             }
         }
@@ -3211,6 +3325,9 @@ pub fn serve(
             if seq != 0 && surface::send_reply(&mut writer.lock().unwrap(), seq, result).is_err() {
                 return;
             }
+            continue;
+        }
+        if matches!(op, TEX_SURFACE_LAYOUT | TEX_BIND_SURFACE) && seq == 0 {
             continue;
         }
         let reply = state.handle(op, payload, passed);

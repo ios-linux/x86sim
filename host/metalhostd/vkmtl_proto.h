@@ -18,6 +18,8 @@
 // 48-byte broker request with pitch and mapped zero asks for driver layout.
 // Success returns pitch in reply word 1. Zero logical requests pitch * height; nonzero fixes it. fd size is the mapping length.
 #define VKMTL_CAP_SURFACE_PITCH 4u
+// Broker queries driver layout (TEX_SURFACE_LAYOUT) and binds an unpublished caller-owned memfd (TEX_BIND_SURFACE).
+#define VKMTL_CAP_BROKER_SURFACE_FD 8u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -89,6 +91,14 @@ enum {
 	// was observed by the guest: {u64 id}. Sticky until OBJ_DEL; mtlvk conservatively syncs any mirrored
 	// buffer marked exposed on every command buffer even if absent from its command stream.
 	VKMTL_BUF_ADDR_EXPOSED = 24,
+	// Query direct broker surface layout without allocating. No request fd; seq must be nonzero.
+	// {u32 width, height, pixelFormat, usage, u64 pitch, logical} -> {i32 status, u32 pitch, u64 logical, mapped}.
+	// pitch=0 negotiates the driver's linear pitch; logical=0 derives pitch * height.
+	VKMTL_TEX_SURFACE_LAYOUT = 25,
+	// Bind an unpublished, shrink-sealed, page-aligned memfd as a shared RGBA8/BGRA8 broker plane.
+	// {u64 id, u32 width, height, pixelFormat, usage, u64 pitch, logical, mapped} + 1 SCM_RIGHTS fd -> as TEX_NEW.
+	// seq must be nonzero. On success the pages are zeroed after the initial layout transition and registered by (dev, ino).
+	VKMTL_TEX_BIND_SURFACE = 26,
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError),
 	//  double gpuStart, double gpuEnd}

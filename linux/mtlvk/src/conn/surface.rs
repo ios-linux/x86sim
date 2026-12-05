@@ -1,5 +1,6 @@
-//! Allocate a single Compose color plane. Only the reply can carry its backing fd.
+//! Allocate or bind a single Compose color plane.
 use super::*;
+use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -21,7 +22,12 @@ pub(super) struct BrokerPlane {
 
 impl Drop for BrokerPlane {
     fn drop(&mut self) {
-        SURFACES.lock().unwrap().remove(&self.key);
+        let mut surfaces = SURFACES.lock().unwrap();
+        if let Entry::Occupied(entry) = surfaces.entry(self.key) {
+            if entry.get().strong_count() == 0 {
+                entry.remove();
+            }
+        }
     }
 }
 
@@ -36,22 +42,122 @@ impl Drop for SurfaceIndex {
     }
 }
 
+fn view_compatible(root: &TextureDescriptor, root_pitch: u64, desc: TextureDescriptor, pitch: u64) -> bool {
+    let requested_usage = if desc.usage.is_empty() {
+        // Metal's MTLTextureUsageUnknown grants all four standard usages (0x17).
+        TextureUsage::SHADER_READ
+            | TextureUsage::SHADER_WRITE
+            | TextureUsage::RENDER_TARGET
+            | TextureUsage::PIXEL_FORMAT_VIEW
+    } else {
+        desc.usage
+    };
+    if pitch != root_pitch || !root.usage.contains(requested_usage) {
+        return false;
+    }
+    let format_ok = desc.pixel_format == root.pixel_format
+        || matches!(
+            (root.pixel_format, desc.pixel_format),
+            (PixelFormat::BGRA8Unorm, PixelFormat::BGRA8UnormSRGB)
+                | (PixelFormat::RGBA8Unorm, PixelFormat::RGBA8UnormSRGB)
+        )
+        || root.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW);
+    if !format_ok {
+        return false;
+    }
+    let mut expected = desc;
+    expected.pixel_format = root.pixel_format;
+    expected.usage = root.usage;
+    // Buffer::new_texture derives storage mode from the buffer.
+    expected.storage_mode = root.storage_mode;
+    expected.swizzle = root.swizzle;
+    expected == *root
+}
+
 impl BrokerPlane {
     pub(super) fn lookup(key: FileKey) -> Option<Arc<Self>> {
         SURFACES.lock().unwrap().get(&key).and_then(Weak::upgrade)
     }
 
     pub(super) fn view_source(&self, desc: TextureDescriptor, pitch: u64) -> Option<&Texture> {
-        let root = self.texture.descriptor();
-        if pitch != self.pitch || desc.usage.is_empty() || !root.usage.contains(desc.usage) {
-            return None;
+        view_compatible(self.texture.descriptor(), self.pitch, desc, pitch).then_some(&self.texture)
+    }
+}
+
+pub(super) struct SurfaceLayout {
+    pub(super) pitch: u32,
+    pub(super) logical: u64,
+    pub(super) mapped: u64,
+}
+
+struct LayoutQuery {
+    desc: TextureDescriptor,
+    pitch: u64,
+    logical: u64,
+}
+
+impl LayoutQuery {
+    fn decode(payload: &[u8]) -> Res<Self> {
+        let mut r = Rd::new(payload);
+        let (width, height, format, usage) = (r.u32(), r.u32(), r.u32(), r.u32());
+        let (pitch, logical) = (r.u64(), r.u64());
+        if r.short || r.at != payload.len() || payload.len() != 32 || width == 0 || height == 0 {
+            return Err("invalid surface layout query".into());
         }
-        let mut expected = desc;
-        expected.usage = root.usage;
-        // Buffer::new_texture derives storage mode from the buffer.
-        expected.storage_mode = root.storage_mode;
-        expected.swizzle = root.swizzle;
-        (expected == *root).then_some(&self.texture)
+        let format = PixelFormat::try_from(format).map_err(err("surface format"))?;
+        if !matches!(format, PixelFormat::RGBA8Unorm | PixelFormat::BGRA8Unorm) {
+            return Err("unsupported surface layout".into());
+        }
+        let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
+        desc.storage_mode = StorageMode::Shared;
+        desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
+        if pitch != 0 && (pitch < u64::from(width) * 4 || pitch % 4 != 0 || pitch > i32::MAX as u64) {
+            return Err("unsupported surface pitch".into());
+        }
+        Ok(Self { desc, pitch, logical })
+    }
+
+    fn resolve(
+        self,
+        layout: impl FnOnce(&TextureDescriptor) -> Option<(u64, u64)>,
+    ) -> Res<SurfaceLayout> {
+        let (driver_pitch, required) =
+            layout(&self.desc).ok_or("no external linear surface layout")?;
+        let min_pitch = u64::from(self.desc.width) * 4;
+        let pitch = if self.pitch == 0 {
+            if driver_pitch < min_pitch || driver_pitch > i32::MAX as u64 || driver_pitch % 64 != 0 {
+                return Err("driver pitch violates IOSurface limits".into());
+            }
+            driver_pitch
+        } else {
+            if driver_pitch != self.pitch {
+                return Err("surface pitch does not match driver linear layout".into());
+            }
+            self.pitch
+        };
+        let rows = pitch
+            .checked_mul(u64::from(self.desc.height))
+            .ok_or("surface size overflow")?;
+        let logical = if self.logical != 0 { self.logical } else { rows };
+        if logical < rows || logical > i32::MAX as u64 || logical - rows >= 65536 {
+            return Err("driver layout exceeds IOSurface length".into());
+        }
+        let mapped = required
+            .max(logical)
+            .checked_next_multiple_of(PAGE)
+            .ok_or("surface size overflow")?;
+        if mapped < logical
+            || mapped - logical >= 65536
+            || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH
+            || mapped > isize::MAX as u64
+        {
+            return Err("invalid logical IOSurface length".into());
+        }
+        Ok(SurfaceLayout {
+            pitch: pitch as u32,
+            logical,
+            mapped,
+        })
     }
 }
 
@@ -68,6 +174,20 @@ impl Plane {
     #[cfg(test)]
     fn decode(payload: &[u8]) -> Res<Self> {
         Self::decode_with_layout(payload, |_| None)
+    }
+
+    fn decode_bind(payload: &[u8]) -> Res<Self> {
+        if payload.len() != 48 {
+            return Err("invalid surface bind request".into());
+        }
+        let plane = Self::decode_with_layout(payload, |_| None)?;
+        let Some(logical) = plane.logical else {
+            return Err("surface bind requires explicit logical and mapping sizes".into());
+        };
+        if plane.negotiated || plane.pitch > i32::MAX as u64 || logical > i32::MAX as u64 {
+            return Err("surface bind layout exceeds IOSurface limits".into());
+        }
+        Ok(plane)
     }
 
     fn decode_with_layout(
@@ -138,7 +258,172 @@ impl Plane {
     }
 }
 
+/// Validates a caller-supplied memfd before importing it as an unpublished broker surface.
+/// Requires a regular, writable, shrink-sealed memfd of exact `mapped` byte length.
+fn validate_bind_fd(file: &File, mapped: u64) -> Res<FileKey> {
+    let raw = file.as_raw_fd();
+    let meta = file.metadata().map_err(err("surface fstat"))?;
+    if !meta.is_file() {
+        return Err("surface backing is not a regular file".into());
+    }
+    if meta.len() != mapped {
+        return Err("surface backing size mismatch".into());
+    }
+    // SAFETY: raw is the open fd owned by `file`. F_GET_SEALS succeeds only on sealable
+    // memfd/shmem files; F_SEAL_SHRINK prevents the peer from truncating mapped pages.
+    let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+    if seals < 0 {
+        return Err("surface backing must be a sealable memfd".into());
+    }
+    if seals & libc::F_SEAL_WRITE != 0 {
+        return Err("surface backing is write-sealed".into());
+    }
+    if seals & libc::F_SEAL_SHRINK == 0 {
+        // SAFETY: raw is a sealable memfd owned by `file`.
+        if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+            return Err("surface backing cannot be shrink-sealed".into());
+        }
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
 impl State {
+    fn create_broker_texture(
+        &mut self,
+        id: u64,
+        buf: &Buffer,
+        desc: TextureDescriptor,
+        pitch: u64,
+        mapped: u64,
+        promote: bool,
+        require_direct: bool,
+        baseline: Option<(u64, u64)>,
+    ) -> Res<Texture> {
+        let device = self.device.clone();
+        let mut make = |candidate: TextureDescriptor, direct: bool| {
+            self.indexed(id, candidate.pixel_format, candidate.usage, |_, index| {
+                // SAFETY: no fd or object has escaped. Failed candidates are dropped
+                // before another image can use these still-unpublished pages.
+                let texture = unsafe { buf.new_unpublished_surface_texture(&candidate, index, pitch) }
+                    .map_err(err("surface texture"))?;
+                if direct && !texture.host_reads() {
+                    return Err("driver layout could not bind shared pages".into());
+                }
+                Ok(texture)
+            })
+        };
+        let base_usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let mut promoted = None;
+        if promote && desc.usage == base_usage {
+            let base = baseline.or_else(|| device.unpublished_surface_layout(&desc));
+            if let Some(layout) = base.filter(|&(row, size)| row == pitch && size <= mapped) {
+                let write = TextureUsage::SHADER_WRITE;
+                let view = TextureUsage::PIXEL_FORMAT_VIEW;
+                for extra in [write | view, view, write] {
+                    let mut candidate = desc;
+                    candidate.usage |= extra;
+                    if device.unpublished_surface_layout(&candidate) == Some(layout) {
+                        if let Ok(texture) = make(candidate, true) {
+                            promoted = Some(texture);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        match promoted {
+            Some(texture) => Ok(texture),
+            None => make(desc, require_direct),
+        }
+    }
+
+    pub(super) fn query_surface_layout(&self, payload: &[u8]) -> Res<SurfaceLayout> {
+        LayoutQuery::decode(payload)?.resolve(|desc| self.device.unpublished_surface_layout(desc))
+    }
+
+    pub(super) fn bind_surface(&mut self, payload: &[u8], fd: Option<OwnedFd>) -> Res<(u64, u32)> {
+        let Some(fd) = fd else {
+            return Err("surface bind requires a backing fd".into());
+        };
+        let Plane { id, desc, pitch, logical, length, .. } = Plane::decode_bind(payload)?;
+        let mapped = length as u64;
+        let bytes = logical.ok_or("missing logical surface length")?;
+        if self.objs.contains_key(&id) {
+            return Err("surface id already in use".into());
+        }
+        let file = File::from(fd);
+        let key = validate_bind_fd(&file, mapped)?;
+        if BrokerPlane::lookup(key).is_some() {
+            return Err("surface backing already registered".into());
+        }
+        let raw = file.as_raw_fd();
+        let rc = unsafe { libc::posix_fallocate(raw, 0, length as libc::off_t) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc).to_string());
+        }
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                raw,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let map = Arc::new(Mapping {
+            base: base.cast(),
+            len: length,
+        });
+        let keep = map.clone();
+        // SAFETY: the release retains the complete writable mapping for all GPU users.
+        let (block, _) = unsafe {
+            self.device.import_host_memory(
+                NonNull::new(map.base).ok_or("null mapping")?,
+                mapped,
+                Some(Box::new(move || drop(keep))),
+            )
+        }
+        .map_err(err("surface host import"))?;
+        let buf = self
+            .device
+            .new_buffer(block.id, 0, mapped, None)
+            .map_err(err("surface buffer"))?;
+        let logical_buffer = if bytes == mapped {
+            buf.clone()
+        } else {
+            self.device
+                .new_buffer(block.id, 0, bytes, None)
+                .map_err(err("surface logical buffer"))?
+        };
+        let t = self.create_broker_texture(id, &buf, desc, pitch, mapped, true, true, None)?;
+        // The initial transition has retired. Initialize even the page-rounded tail before export.
+        unsafe { map.base.write_bytes(0, length) };
+        let rid = t.gpu_resource_id().to_bits();
+        let plane = Arc::new(BrokerPlane {
+            key,
+            buffer: logical_buffer,
+            texture: t.clone(),
+            pitch,
+            _index: SurfaceIndex(self.idx.remove(&id)),
+        });
+        {
+            let mut surfaces = SURFACES.lock().unwrap();
+            if surfaces.get(&key).and_then(Weak::upgrade).is_some() {
+                return Err("surface backing already registered".into());
+            }
+            surfaces.insert(key, Arc::downgrade(&plane));
+        }
+        self.broker_planes.insert(id, plane);
+        self.objs.insert(id, Obj::Tex(t));
+        self.kinds.insert(id, (Kind::TexOverBuf, 0));
+        crate::bufstate::imported(false);
+        Ok((rid, pitch as u32))
+    }
+
     pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File, u32)> {
         let mut baseline = None;
         let Plane { id, desc, pitch, logical, length, negotiated } = Plane::decode_with_layout(
@@ -216,42 +501,16 @@ impl State {
         } else {
             self.device.new_buffer(block.id, 0, bytes, None).map_err(err("surface logical buffer"))?
         };
-        let device = self.device.clone();
-        let mut make = |candidate: TextureDescriptor, direct: bool| {
-            self.indexed(id, candidate.pixel_format, candidate.usage, |_, index| {
-                // SAFETY: no fd or object has escaped. Failed candidates are dropped
-                // before another image can use these still-unpublished pages.
-                let texture = unsafe { buf.new_unpublished_surface_texture(&candidate, index, pitch) }
-                    .map_err(err("surface texture"))?;
-                if direct && !texture.host_reads() {
-                    return Err("driver layout could not bind shared pages".into());
-                }
-                Ok(texture)
-            })
-        };
-        let base_usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-        let mut promoted = None;
-        if logical.is_some() && desc.usage == base_usage {
-            let base = baseline.or_else(|| device.unpublished_surface_layout(&desc));
-            if let Some(layout) = base.filter(|&(row, size)| row == pitch && size <= mapped) {
-                let write = TextureUsage::SHADER_WRITE;
-                let view = TextureUsage::PIXEL_FORMAT_VIEW;
-                for extra in [write | view, view, write] {
-                    let mut candidate = desc;
-                    candidate.usage |= extra;
-                    if device.unpublished_surface_layout(&candidate) == Some(layout) {
-                        if let Ok(texture) = make(candidate, true) {
-                            promoted = Some(texture);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let t = match promoted {
-            Some(texture) => texture,
-            None => make(desc, negotiated)?,
-        };
+        let t = self.create_broker_texture(
+            id,
+            &buf,
+            desc,
+            pitch,
+            mapped,
+            logical.is_some(),
+            negotiated,
+            baseline,
+        )?;
         // The initial transition has retired. Initialize even the page-rounded tail before export.
         unsafe { map.base.write_bytes(0, length) };
         let rid = t.gpu_resource_id().to_bits();
@@ -422,6 +681,144 @@ mod tests {
     }
 
     #[test]
+    fn layout_query_validates_negotiated_and_explicit_pitches() {
+        let encode = |w_px, h_px, fmt, usage, pitch, logical| {
+            let mut w = Wr::default();
+            w.u32(w_px).u32(h_px).u32(fmt).u32(usage).u64(pitch).u64(logical);
+            w.0
+        };
+        let resolved = LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((3264, 3264 * 1748)))
+            .unwrap();
+        assert_eq!((resolved.pitch, resolved.logical, resolved.mapped), (3264, 5_705_472, 5_705_728));
+
+        // Explicit pitch must match the driver's linear pitch so non-direct surfaces bail out early.
+        let explicit = LayoutQuery::decode(&encode(804, 968, 80, 5, 3264, 3264 * 968))
+            .unwrap()
+            .resolve(|_| Some((3264, 3264 * 968)))
+            .unwrap();
+        assert_eq!((explicit.pitch, explicit.logical, explicit.mapped), (3264, 3_159_552, 3_162_112));
+        assert!(LayoutQuery::decode(&encode(804, 968, 80, 5, 3328, 3328 * 968))
+            .unwrap()
+            .resolve(|_| Some((3264, 3264 * 968)))
+            .is_err());
+
+        // Fixed logical length is preserved when within bounds.
+        let fixed = 3264u64 * 968 + 64;
+        let resolved = LayoutQuery::decode(&encode(804, 968, 70, 5, 0, fixed))
+            .unwrap()
+            .resolve(|_| Some((3264, 3264 * 968)))
+            .unwrap();
+        assert_eq!(resolved.logical, fixed);
+
+        // Reject invalid wire lengths, dimensions, formats, driver pitches, and overflow.
+        assert!(LayoutQuery::decode(&encode(804, 968, 80, 5, 0, 0)[..31]).is_err());
+        assert!(LayoutQuery::decode(&encode(0, 968, 80, 5, 0, 0)).is_err());
+        assert!(LayoutQuery::decode(&encode(804, 968, 81, 5, 0, 0)).is_err());
+        assert!(LayoutQuery::decode(&encode(804, 968, 80, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((3216, 3216 * 968)))
+            .is_err());
+        assert!(LayoutQuery::decode(&encode(804, 968, 80, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((3264, u64::MAX)))
+            .is_err());
+    }
+
+    #[test]
+    fn bind_request_requires_explicit_layout_and_valid_bounds() {
+        let encode = |id, w_px, h_px, pitch, logical, mapped| {
+            let mut w = Wr::default();
+            w.u64(id).u32(w_px).u32(h_px).u32(80).u32(5).u64(pitch).u64(logical).u64(mapped);
+            w.0
+        };
+        // 804x1748 rounded up to 16 KiB guest pages (arm64 Darling getpagesize() == 16384).
+        let logical = 3264u64 * 1748;
+        let mapped_16k = (logical + 16383) & !16383;
+        assert_eq!(mapped_16k, 5_718_016);
+        let plane = Plane::decode_bind(&encode(1, 804, 1748, 3264, logical, mapped_16k)).unwrap();
+        assert_eq!((plane.pitch, plane.logical, plane.length), (3264, Some(logical), mapped_16k as usize));
+
+        // Reject legacy 32-byte payload, negotiated pitch/mapped zeros, bad alignment, or oversized tail.
+        assert!(Plane::decode_bind(&encode(1, 804, 1748, 3264, logical, mapped_16k)[..32]).is_err());
+        assert!(Plane::decode_bind(&encode(1, 804, 1748, 0, 0, 0)).is_err());
+        assert!(Plane::decode_bind(&encode(0, 804, 1748, 3264, logical, mapped_16k)).is_err());
+        assert!(Plane::decode_bind(&encode(1, 804, 1748, 3264, logical, mapped_16k - 1)).is_err());
+        assert!(Plane::decode_bind(&encode(1, 804, 1748, 3264, logical, logical + 65536)).is_err());
+    }
+
+    #[test]
+    fn validate_bind_fd_enforces_sealable_memfd_invariants() {
+        let make_memfd = |flags, size, seals| {
+            let raw = unsafe { libc::memfd_create(c"darling-memory-entry".as_ptr(), flags) };
+            assert!(raw >= 0);
+            let file = unsafe { File::from_raw_fd(raw) };
+            file.set_len(size).unwrap();
+            if seals != 0 {
+                assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+            }
+            file
+        };
+        // Exact darlingserver memfd: F_SEAL_SHRINK | F_SEAL_SEAL, 16 KiB size.
+        let darling = make_memfd(
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            16384,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+        );
+        let key = validate_bind_fd(&darling, 16384).unwrap();
+        let meta = darling.metadata().unwrap();
+        assert_eq!(key, (meta.dev(), meta.ino()));
+
+        // Sealable memfd without F_SEAL_SHRINK gets shrink-sealed on bind.
+        let unsealed = make_memfd(libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING, 16384, 0);
+        validate_bind_fd(&unsealed, 16384).unwrap();
+        let seals = unsafe { libc::fcntl(unsealed.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_ne!(seals & libc::F_SEAL_SHRINK, 0);
+
+        // Reject: wrong size, non-sealable memfd, write-sealed memfd, non-regular file.
+        assert!(validate_bind_fd(&darling, 8192).is_err());
+        let non_sealable = make_memfd(libc::MFD_CLOEXEC, 16384, 0);
+        assert!(validate_bind_fd(&non_sealable, 16384).is_err());
+        let write_sealed = make_memfd(
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            16384,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE,
+        );
+        assert!(validate_bind_fd(&write_sealed, 16384).is_err());
+        let dev_null = File::open("/dev/null").unwrap();
+        assert!(validate_bind_fd(&dev_null, 0).is_err());
+    }
+
+    #[test]
+    fn view_compatible_handles_unknown_usage_and_srgb_views() {
+        let mut root = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 804, 968);
+        root.storage_mode = StorageMode::Shared;
+        root.usage = TextureUsage::try_from(23u32).unwrap();
+
+        let make_desc = |pf, usage| {
+            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 804, 968);
+            d.storage_mode = StorageMode::Shared;
+            d.usage = TextureUsage::try_from(usage).unwrap();
+            d
+        };
+        for usage in [0u32, 1, 5, 7, 17, 23] {
+            assert!(view_compatible(&root, 3264, make_desc(PixelFormat::BGRA8Unorm, usage), 3264));
+        }
+        assert!(view_compatible(&root, 3264, make_desc(PixelFormat::BGRA8UnormSRGB, 1), 3264));
+        assert!(view_compatible(&root, 3264, make_desc(PixelFormat::RGBA8Unorm, 1), 3264));
+        assert!(!view_compatible(&root, 3264, make_desc(PixelFormat::BGRA8Unorm, 1), 3328));
+
+        // Without PIXEL_FORMAT_VIEW/SHADER_WRITE, Unknown (0) and cross-order RGBA are rejected,
+        // while the sRGB twin remains allowed.
+        let mut basic = root;
+        basic.usage = TextureUsage::try_from(5u32).unwrap();
+        assert!(!view_compatible(&basic, 3264, make_desc(PixelFormat::BGRA8Unorm, 0), 3264));
+        assert!(!view_compatible(&basic, 3264, make_desc(PixelFormat::RGBA8Unorm, 1), 3264));
+        assert!(view_compatible(&basic, 3264, make_desc(PixelFormat::BGRA8UnormSRGB, 1), 3264));
+    }
+
+    #[test]
     #[ignore = "requires the qualification lavapipe ICD with coherent host imports"]
     fn negotiated_compose_surfaces_are_direct() {
         let (device, _) = crate::open_device().unwrap();
@@ -450,6 +847,146 @@ mod tests {
             assert_eq!(client.handle(TEX_NEW_BUF, &texture.0, None).unwrap()[0], 0);
             assert!(Arc::ptr_eq(&client.broker_planes[&11], &state.broker_planes[&id]));
         }
+    }
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD with coherent host imports"]
+    fn darling_bound_surfaces_hit_zero_copy_broker_views() {
+        use std::os::unix::fs::FileExt;
+
+        let (device, _) = crate::open_device().unwrap();
+        let mut broker = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let mut client = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let mut next_client_id = 100u64;
+
+        for (id, w, h) in [(1u64, 804u32, 1556u32), (2, 804, 1748), (3, 804, 968), (4, 1206, 2622)] {
+            let mut lreq = Wr::default();
+            lreq.u32(w).u32(h).u32(80).u32(5).u64(0).u64(0);
+            let lrep = broker.handle(TEX_SURFACE_LAYOUT, &lreq.0, None).unwrap();
+            assert_eq!(lrep.len(), 24);
+            let mut lr = Rd::new(&lrep);
+            let (status, pitch, logical, min_mapped) = (lr.i32(), lr.u32(), lr.u64(), lr.u64());
+            assert_eq!(status, 0);
+            assert!(pitch >= 4 * w && pitch % 64 == 0);
+            assert_eq!(logical, u64::from(pitch) * u64::from(h));
+            // Simulate arm64 Darling 16 KiB guest page rounding.
+            let mapped = (min_mapped + 16383) & !16383;
+            assert!(mapped - logical < 65536);
+
+            let raw = unsafe {
+                libc::memfd_create(
+                    c"darling-memory-entry".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(raw >= 0);
+            let file = unsafe { File::from_raw_fd(raw) };
+            file.set_len(mapped).unwrap();
+            // Fill with non-zero bytes before bind to prove bind_surface zeroes the whole mapping.
+            file.write_all_at(&[0xaa; 4096], 0).unwrap();
+            file.write_all_at(&[0x55; 4096], mapped - 4096).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::fcntl(
+                        file.as_raw_fd(),
+                        libc::F_ADD_SEALS,
+                        libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+                    )
+                },
+                0
+            );
+
+            let mut breq = Wr::default();
+            breq.u64(id).u32(w).u32(h).u32(80).u32(5).u64(pitch.into()).u64(logical).u64(mapped);
+            let before = device.counters().metrics();
+            let brep = broker
+                .handle(TEX_BIND_SURFACE, &breq.0, Some(file.try_clone().unwrap().into()))
+                .unwrap();
+            let after = device.counters().metrics();
+            let mut br = Rd::new(&brep);
+            assert_eq!((br.i32(), br.u32()), (0, pitch));
+            assert_eq!(after.fresh_host_textures - before.fresh_host_textures, 1);
+            assert_eq!(after.unpublished_textures_staged, before.unpublished_textures_staged);
+            assert_eq!(broker.broker_planes[&id].buffer.length(), logical);
+
+            let mut edge = [0xffu8; 4096];
+            file.read_exact_at(&mut edge, 0).unwrap();
+            assert!(edge.iter().all(|&b| b == 0));
+            file.read_exact_at(&mut edge, mapped - 4096).unwrap();
+            assert!(edge.iter().all(|&b| b == 0));
+
+            // Duplicate bind of an already-registered memfd must be refused.
+            let mut dup_req = Wr::default();
+            dup_req.u64(id + 1000).u32(w).u32(h).u32(80).u32(5).u64(pitch.into()).u64(logical).u64(mapped);
+            let dup_rep = broker
+                .handle(TEX_BIND_SURFACE, &dup_req.0, Some(file.try_clone().unwrap().into()))
+                .unwrap();
+            assert_ne!(Rd::new(&dup_rep).i32(), 0);
+
+            // Client (metalhostd) opens BUF_NEW with the same Darling memfd and gets a broker hit.
+            let buf_id = next_client_id;
+            next_client_id += 1;
+            let mut buf = Wr::default();
+            buf.u64(buf_id).u64(logical).u64(0).u64(0).u32(1).u32(1);
+            let reopened = client
+                .handle(BUF_NEW, &buf.0, Some(file.try_clone().unwrap().into()))
+                .unwrap();
+            assert_eq!(reopened.len(), 20);
+            assert_eq!(u32::from_le_bytes(reopened[16..20].try_into().unwrap()), 1);
+
+            for (pf, usage) in [(80u32, 1u64), (80, 7), (80, 0), (81, 1)] {
+                let tex_id = next_client_id;
+                next_client_id += 1;
+                let mut tex = Wr::default();
+                tex.u64(tex_id).u64(buf_id).u32(2).u32(pf).u64(w.into()).u64(h.into()).u64(1)
+                    .u32(1).u32(1).u64(1).u64(0).u64(usage).u32(0x05040302).u32(1)
+                    .u64(0).u64(pitch.into()).u32(1).u32(0).u32(1);
+                let trep = client.handle(TEX_NEW_BUF, &tex.0, None).unwrap();
+                assert_eq!(Rd::new(&trep).i32(), 0);
+                assert!(Arc::ptr_eq(&client.broker_planes[&tex_id], &broker.broker_planes[&id]));
+                assert!(client.tex(tex_id).unwrap().host_reads());
+            }
+            let after_views = device.counters().metrics();
+            assert_eq!(after_views.over_copies, before.over_copies);
+            assert_eq!(after_views.over_copy_bytes, before.over_copy_bytes);
+
+            // An unrelated Darling-style memfd of the same size must NOT match the broker plane.
+            let other_raw = unsafe {
+                libc::memfd_create(
+                    c"darling-memory-entry".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(other_raw >= 0);
+            let other = unsafe { File::from_raw_fd(other_raw) };
+            other.set_len(mapped).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::fcntl(
+                        other.as_raw_fd(),
+                        libc::F_ADD_SEALS,
+                        libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+                    )
+                },
+                0
+            );
+            let other_buf_id = next_client_id;
+            next_client_id += 1;
+            let mut other_buf = Wr::default();
+            other_buf.u64(other_buf_id).u64(logical).u64(0).u64(0).u32(1).u32(1);
+            let other_rep = client
+                .handle(BUF_NEW, &other_buf.0, Some(other.into()))
+                .unwrap();
+            assert_eq!(other_rep.len(), 16);
+            assert!(!client.broker_planes.contains_key(&other_buf_id));
+        }
+
+        // Dropping the broker while client holds views keeps the plane alive; dropping both clears SURFACES.
+        let key = broker.broker_planes[&1].key;
+        drop(broker);
+        assert!(BrokerPlane::lookup(key).is_some());
+        drop(client);
+        assert!(BrokerPlane::lookup(key).is_none());
     }
 
     #[test]

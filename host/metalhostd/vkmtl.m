@@ -26,6 +26,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <sys/mman.h>
+#import <sys/stat.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <pthread.h>
@@ -1686,16 +1687,35 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 #define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
 #define IOSURF_PENDING_N 65536
 static _Atomic uint32_t* vk_pending(void) {
-	static _Atomic uint32_t* table;
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
+	static _Atomic(uintptr_t) table;
+	uintptr_t cached = atomic_load_explicit(&table, memory_order_acquire);
+	if (cached) return (_Atomic uint32_t*)cached;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static int logged;
+	pthread_mutex_lock(&lock);
+	cached = atomic_load_explicit(&table, memory_order_relaxed);
+	if (!cached) {
+		size_t bytes = IOSURF_PENDING_N * sizeof(uint32_t);
 		int fd = open(IOSURF_PENDING_PATH, O_RDWR);
-		if (fd < 0) { VKLOG("%s: %s: no implicit IOSurface sync", IOSURF_PENDING_PATH, strerror(errno)); return; }
-		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		close(fd);
-		if (m != MAP_FAILED) table = m;
-	});
-	return table;
+		if (fd < 0) {
+			if (!logged) {
+				VKLOG("%s: %s: waiting for implicit IOSurface sync table", IOSURF_PENDING_PATH, strerror(errno));
+				logged = 1;
+			}
+		} else {
+			struct stat st;
+			void* m = (!fstat(fd, &st) && (uint64_t)st.st_size >= bytes)
+				? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+				: MAP_FAILED;
+			close(fd);
+			if (m != MAP_FAILED) {
+				cached = (uintptr_t)m;
+				atomic_store_explicit(&table, cached, memory_order_release);
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return (_Atomic uint32_t*)cached;
 }
 
 @implementation VKMTLCommandBuffer
