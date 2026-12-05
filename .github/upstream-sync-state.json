@@ -1,0 +1,9 @@
+{
+  "upstream_repo": "x86sim/x86sim",
+  "upstream_branch": "main",
+  "upstream_sha": "a3de699718c87d5d4dfd566b34b7de32f3f148cd",
+  "maintained_branch": "main",
+  "latest_upstream_release": "v0.11.0",
+  "synced_at_utc": "2026-12-05T07:48:00Z",
+  "status": "initialized"
+}
