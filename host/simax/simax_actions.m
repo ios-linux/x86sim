@@ -59,13 +59,17 @@ static NSDictionary* focus_info(void) {
 	@try { rt = [r accessibilityTraits]; } @catch (id ex) { rt = 0; }
 	int privacy = simax_input_privacy(r, rt);
 	BOOL secure = (privacy == 1);
-	if ([cls containsString:@"WKContentView"]) kind = @"web";
+	if ([cls containsString:@"WKContentView"]) {
+		kind = @"web";
+		if (privacy == 0) privacy = 2;  // DOM password state is owned by JS, not UIKit
+	}
 	else if (secure) kind = @"securefield";
 	else if (isa_(r, @"UISearchTextField")) kind = @"searchfield";
 	else if (isa_(r, @"UITextField")) kind = @"textfield";
 	else if (isa_(r, @"UITextView")) kind = @"textview";
 	else if (input) kind = @"keyinput";
 	d[@"kind"] = kind;
+	d[@"privacy"] = privacy == 1 ? @"secure" : (privacy == 2 ? @"unknown" : @"plain");
 	if ([r isKindOfClass:[UIView class]]) {
 		UIView* v = (UIView*)r;
 		if (v.window) d[@"frame"] = rect_a(UIAccessibilityConvertFrameToScreenCoordinates(v.bounds, v));

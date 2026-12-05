@@ -188,20 +188,29 @@ pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool,
                     bail!("cannot type: no focused text field (tap one first, or pass target)");
                 };
                 let mut o = ax::type_text(inst, text, clear, submit, keys, After::None)?;
+                let ret_suffix = {
+                    let n_ret = text.chars().filter(|c| *c == '\n').count() + usize::from(submit);
+                    match n_ret {
+                        0 => String::new(),
+                        1 => ", Return pressed".to_string(),
+                        n => format!(", Return pressed {n} times"),
+                    }
+                };
                 o.did = format!(
                     "typed {} into @{} {} {}{}",
-                    if e.role == "securefield" { format!("{} characters", text.chars().count()) } else { ax::quote(text) },
+                    if e.role == "securefield" { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { ax::quote(text) },
                     e.r,
                     e.role,
                     e.label.as_deref().map(ax::quote).unwrap_or_default(),
-                    returns(&o.did)
+                    ret_suffix
                 );
                 return Ok(ax::outcome(inst, o.did, ax::last(inst), after));
             }
         },
     };
     let pid = f["pid"].as_u64().unwrap_or(0) as u32;
-    let is_secure = f["kind"] == "securefield" || el.as_ref().is_some_and(|e| e.role == "securefield");
+    let is_protected = |v: &Value| v["kind"] == "securefield" || v["privacy"].as_str().is_some_and(|p| p != "plain");
+    let pre_protected = is_protected(&f) || el.as_ref().is_some_and(|e| e.role == "securefield");
     let ret_suffix = {
         let n_ret = text.chars().filter(|c| *c == '\n').count() + usize::from(submit);
         match n_ret {
@@ -210,25 +219,33 @@ pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool,
             n => format!(", Return pressed {n} times"),
         }
     };
-    let mut o = ax::type_text(inst, text, clear, submit, keys, After::None)?;
+    let mut o = match ax::type_text(inst, text, clear, submit, keys, After::None) {
+        Ok(o) => o,
+        Err(_) if pre_protected => bail!("failed to type into protected field ({} characters)", text.chars().filter(|c| *c != '\n').count()),
+        Err(e) => return Err(e),
+    };
     // where it went: the same object still focused, and its value now (a submit may end editing: then the field as it
     // was is all there is to say)
     let now = focus_of(inst, pid);
+    let protected = pre_protected || now.as_ref().is_some_and(is_protected);
     let field = el.as_ref().map_or_else(|| describe_focus(&f), El::brief);
-    let shown_txt = if is_secure { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { shown(text, &f) };
+    let shown_txt = if protected { format!("{} characters", text.chars().filter(|c| *c != '\n').count()) } else { shown(text, &f) };
     match &now {
         Some(n) if n["oid"] != f["oid"] && !submit && !text.contains('\n') => {
+            if protected {
+                bail!("typed {} into protected field, but the focus moved to {} while typing: check where the text went", shown_txt, n["kind"].as_str().unwrap_or("another element"))
+            }
             bail!("typed, but the focus moved from {} to {} while typing: check where the text went", describe_focus(&f), describe_focus(n))
         }
         Some(n) if n["oid"] == f["oid"] && f["kind"] != "web" => {
-            let val = if is_secure || n["kind"] == "securefield" {
+            let val = if protected {
                 String::new()
             } else {
                 n["value"].as_str().map(|v| format!(" (now {})", ax::quote(v))).unwrap_or_default()
             };
             o.did = format!("typed {} into {}{}{}", shown_txt, field.trim_end(), val, ret_suffix);
         }
-        _ if el.is_some() || is_secure => {
+        _ if el.is_some() || protected => {
             o.did = format!("typed {} into {}{}", shown_txt, field.trim_end(), ret_suffix);
         }
         _ => {}
@@ -246,6 +263,7 @@ fn shown(text: &str, f: &Value) -> String {
 }
 
 /// ", Return pressed..." of type_text's line
+#[cfg(test)]
 fn returns(did: &str) -> String {
     did.find(", Return pressed").map(|i| did[i..].to_string()).unwrap_or_default()
 }
@@ -254,7 +272,7 @@ fn returns(did: &str) -> String {
 // Fields by what is written next to them, and `fill`
 
 fn is_field(e: &El) -> bool {
-    matches!(e.role.as_str(), "textfield" | "searchfield")
+    matches!(e.role.as_str(), "textfield" | "searchfield" | "securefield")
 }
 
 /// How far a field is from a label beside it: to its right on the same row (closest first), else below it in the same

@@ -151,8 +151,9 @@ static int obj_secure_signal(id o) {
 		if ([o respondsToSelector:@selector(isSecureTextEntry)]) {
 			return ((BOOL(*)(id, SEL))objc_msgSend)(o, @selector(isSecureTextEntry)) ? 1 : 0;
 		}
-		if ([o respondsToSelector:@selector(secureTextEntry)]) {
-			return ((BOOL(*)(id, SEL))objc_msgSend)(o, @selector(secureTextEntry)) ? 1 : 0;
+		SEL alt = NSSelectorFromString(@"secureTextEntry");
+		if (alt && [o respondsToSelector:alt]) {
+			return ((BOOL(*)(id, SEL))objc_msgSend)(o, alt) ? 1 : 0;
 		}
 	} @catch (id ex) {
 		return 1;  // fail closed on exception
@@ -160,52 +161,55 @@ static int obj_secure_signal(id o) {
 	return -1;
 }
 
-static int view_subtree_secure_signal(UIView* root, CGRect target_rect, BOOL match_rect) {
-	if (!root) return -1;
-	int saw_plain = 0;
+static int view_subtree_secure_signal(UIView* root, CGRect target_rect) {
+	if (!root || CGRectIsEmpty(target_rect)) return -1;
+	double best_iou = 0.0;
+	int best_sig = -1;
 	NSMutableArray* q = [NSMutableArray arrayWithObject:root];
-	for (int n = 0; q.count && n < 256; n++) {
+	for (int n = 0; q.count && n < 512; n++) {
 		UIView* v = q[0];
 		[q removeObjectAtIndex:0];
 		if (v.hidden || v.alpha < 0.01) continue;
 		int sig = obj_secure_signal(v);
 		if (sig >= 0) {
-			BOOL ok = !match_rect;
-			if (match_rect && !CGRectIsEmpty(target_rect)) {
-				CGRect vf = to_screen(v, v.bounds);
-				CGRect inter = CGRectIntersection(vf, target_rect);
-				double ai = CGRectIsNull(inter) ? 0.0 : inter.size.width * inter.size.height;
-				double av = vf.size.width * vf.size.height;
-				double at = target_rect.size.width * target_rect.size.height;
-				double au = av + at - ai;
-				CGPoint vc = CGPointMake(CGRectGetMidX(vf), CGRectGetMidY(vf));
-				ok = (au > 0.0 && ai / au > 0.35) || CGRectContainsPoint(target_rect, vc);
-			}
-			if (ok) {
-				if (sig == 1) return 1;
-				saw_plain = 1;
+			CGRect vf = to_screen(v, v.bounds);
+			CGRect inter = CGRectIntersection(vf, target_rect);
+			double ai = CGRectIsNull(inter) ? 0.0 : inter.size.width * inter.size.height;
+			double av = vf.size.width * vf.size.height;
+			double at = target_rect.size.width * target_rect.size.height;
+			double au = av + at - ai;
+			double iou = au > 0.0 ? (ai / au) : 0.0;
+			if (iou > 0.5) {
+				if (sig == 1) return 1;  // fail closed if any matching backing input is secure
+				if (iou > best_iou) {
+					best_iou = iou;
+					best_sig = sig;
+				}
 			}
 		}
 		for (UIView* sub in v.subviews) {
-			if (q.count < 512) [q addObject:sub];
+			if (q.count < 1024) [q addObject:sub];
 		}
 	}
-	return saw_plain ? 0 : -1;
+	return best_sig;
 }
 
 int simax_input_privacy(id e, uint64_t t) {
 	if (!e) return 0;
-	int saw_plain = 0;
+	// 1. Direct signal on the element itself is authoritative.
+	int direct = obj_secure_signal(e);
+	if (direct == 1) return 1;
+	if (direct == 0) return 0;
+
+	// 2. Walk bounded accessibilityContainer + superview chain ONLY to detect positive secure signals
+	//    (an unrelated plain ancestor must never authorize reading a proxy's value).
 	NSMutableSet* seen = [NSMutableSet set];
-	// 1. Check element and bounded accessibilityContainer chain
 	id o = e;
 	for (int i = 0; i < 24 && o; i++) {
 		NSValue* key = [NSValue valueWithPointer:(__bridge void*)o];
 		if ([seen containsObject:key]) break;
 		[seen addObject:key];
-		int sig = obj_secure_signal(o);
-		if (sig == 1) return 1;
-		if (sig == 0) saw_plain = 1;
+		if (o != e && obj_secure_signal(o) == 1) return 1;
 		if ([o isKindOfClass:[UIView class]]) break;
 		@try {
 			o = [o respondsToSelector:@selector(accessibilityContainer)] ? [o accessibilityContainer] : nil;
@@ -213,38 +217,34 @@ int simax_input_privacy(id e, uint64_t t) {
 			o = nil;
 		}
 	}
-	// 2. Check backing view + bounded superview chain
 	UIView* base = [o isKindOfClass:[UIView class]] ? (UIView*)o : nil;
 	for (UIView* p = base; p && seen.count < 48; p = p.superview) {
 		NSValue* key = [NSValue valueWithPointer:(__bridge void*)p];
 		if (![seen containsObject:key]) {
 			[seen addObject:key];
-			int sig = obj_secure_signal(p);
-			if (sig == 1) return 1;
-			if (sig == 0) saw_plain = 1;
+			if (p != e && obj_secure_signal(p) == 1) return 1;
 		}
 	}
-	// 3. For text-entry elements (including unfocused SwiftUI SecureField proxies hosted inside a UIHostingView),
-	//    inspect overlapping text-input views inside the backing container or window.
+	// 3. For recognized text-input elements (including unfocused SwiftUI SecureField/TextField proxies),
+	//    require a high-IoU (> 0.5) backing input view match before treating as plain; otherwise unknownInput (2).
 	BOOL is_text_input = (t & kTraitTextEntry) != 0 || (t & UIAccessibilityTraitSearchField) != 0 ||
 		is(e, @"UITextField") || is(e, @"UITextView");
-	if (is_text_input && saw_plain == 0) {
+	if (is_text_input) {
 		CGRect rf = CGRectZero;
 		@try { rf = [e accessibilityFrame]; } @catch (id ex) { rf = CGRectZero; }
 		UIView* search_root = base ?: ([e isKindOfClass:[UIView class]] ? (UIView*)e : nil);
 		if (search_root) {
-			int sig = view_subtree_secure_signal(search_root, rf, !([e isKindOfClass:[UIView class]]));
+			int sig = view_subtree_secure_signal(search_root, rf);
 			if (sig == 1) return 1;
-			if (sig == 0) saw_plain = 1;
+			if (sig == 0) return 0;
 		}
-		if (saw_plain == 0 && search_root.window && search_root != search_root.window) {
-			int sig = view_subtree_secure_signal(search_root.window, rf, YES);
+		if (search_root.window && search_root != search_root.window) {
+			int sig = view_subtree_secure_signal(search_root.window, rf);
 			if (sig == 1) return 1;
-			if (sig == 0) saw_plain = 1;
+			if (sig == 0) return 0;
 		}
+		return 2;  // unresolved text input: omit value safely
 	}
-	if (saw_plain) return 0;
-	if ((t & kTraitTextEntry) != 0) return 2;
 	return 0;
 }
 
@@ -1579,6 +1579,7 @@ static NSDictionary* type_text(NSDictionary* req) {
 	if (u) return u;
 	UIResponder* r = first_responder();
 	if (!r || ![r conformsToProtocol:@protocol(UIKeyInput)]) return @{ @"error": @"no focused text field (tap one first)" };
+	int pre_priv = simax_input_privacy(r, 0);
 	id<UIKeyInput> k = (id<UIKeyInput>)r;
 	if ([req[@"clear"] boolValue]) {
 		if (is(r, @"UITextField")) {
@@ -1595,7 +1596,7 @@ static NSDictionary* type_text(NSDictionary* req) {
 	if (t.length) [k insertText:t];
 	if ([req[@"submit"] boolValue]) [k insertText:@"\n"];
 	NSMutableDictionary* d = [NSMutableDictionary dictionaryWithDictionary:@{ @"typed": @(t.length), @"field": NSStringFromClass([r class]), @"oid": hex(r) }];
-	if (simax_input_privacy(r, 0) == 0 && is(r, @"UITextField") && [r valueForKey:@"text"]) d[@"value"] = [r valueForKey:@"text"];
+	if (pre_priv == 0 && simax_input_privacy(r, 0) == 0 && is(r, @"UITextField") && [r valueForKey:@"text"]) d[@"value"] = [r valueForKey:@"text"];
 	return d;
 }
 

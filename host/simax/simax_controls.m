@@ -117,9 +117,11 @@ static UIView* control_of(id e) {
 	return score > 0.3 ? best : nil;
 }
 
+extern int simax_input_privacy(id e, uint64_t t);
+
 // a picker row's title: the data source's title / attributed title, else the text in the row's view
 static NSString* text_in(UIView* v) {
-	if (!v) return nil;
+	if (!v || simax_input_privacy(v, 0) != 0) return nil;
 	NSString* t = s_(kv(v, @"text"));
 	if (t && [v respondsToSelector:@selector(text)]) return t;
 	NSString* l = s_(v.accessibilityLabel);
@@ -313,6 +315,9 @@ static BOOL hosted(UIView* v) {
 }
 
 static NSDictionary* set_adjustable(id e, NSString* want) {
+	uint64_t t = 0;
+	@try { t = [e accessibilityTraits]; } @catch (id ex) { t = 0; }
+	if (simax_input_privacy(e, t) != 0) return err(@"cannot read protected element value");
 	// increment / decrement until the value reads as asked (numbers: towards it; text: one way, then the other)
 	NSString* (^val)(void) = ^NSString* { @try { return s_([e accessibilityValue]) ?: @""; } @catch (id ex) { return @""; } };
 	NSString* w = norm(want);
@@ -490,8 +495,6 @@ static NSDictionary* set_value(NSDictionary* req) {
 	[after removeObjectForKey:@"components"];
 	return after;
 }
-
-extern int simax_input_privacy(id e, uint64_t t);
 
 static NSDictionary* control_info(NSDictionary* req) {
 	id e = simax_find_oid(req[@"oid"] ?: @"");
