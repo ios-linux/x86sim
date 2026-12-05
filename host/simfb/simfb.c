@@ -650,7 +650,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 	struct disp* D = sc->d ?: &disps[0];
 	if (lazy_hold(D, sc, s, submit_ns)) return;
 	uint64_t t0 = now_ns();
-	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+	if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) return;
 	uint32_t w = (uint32_t)IOSurfaceGetWidth(s), h = (uint32_t)IOSurfaceGetHeight(s), stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
 	uint64_t seq = ++sc->seq;
 	ring_open(D, stride, h);

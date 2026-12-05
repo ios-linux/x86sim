@@ -13,6 +13,8 @@
 #define VKMTL_SOCKET_DEFAULT "/tmp/x86sim-mtlvk.sock"
 #define VKMTL_VERSION 1
 #define VKMTL_CAP_ALLOC_SURFACE 1u
+// Broker appends u64 logical size and u64 page-rounded mapping size. BUF_NEW can reopen the canonical buffer by fd.
+#define VKMTL_CAP_BROKER_SURFACE 2u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -23,6 +25,8 @@ enum {
 	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], optional trailing u32 capabilities (absent = 0)}
 	VKMTL_HELLO = 1,
 	// {u64 id, u64 length, u64 options, u64 fdOffset, u32 hasFd, u32 shared} + fd -> {i32 status, u32 copied, u64 gpuAddress}
+	// A recognized broker buffer appends u32 1 to the reply. A synchronized IOSurface attachment
+	// over that buffer appends u32 1 to TEX_NEW_BUF. All ordinary frames keep their original size.
 	// hasFd=0: mtlvk allocates. shared=0: the fd is a snapshot (contents copied from the fd once).
 	// copied=1 in the reply: mtlvk could not import the pages and keeps its own copy (see BUF_WRITE/READ).
 	VKMTL_BUF_NEW = 2,

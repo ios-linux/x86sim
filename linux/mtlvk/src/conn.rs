@@ -513,6 +513,8 @@ pub struct State {
     /// x86Sim RAM 2: the `shared_vram` key of each proxied texture: the VRAM texture goes with the last proxy of its
     /// surface (it was kept for good: 8 full-screen surfaces, ~100 MB of VRAM, after Settings and Maps).
     proxy_keys: HashMap<u64, VramKey>,
+    broker_views_created: u64,
+    broker_planes: HashMap<u64, Arc<surface::BrokerPlane>>,
     buf_keys: HashMap<u64, (u64, u64, u64)>,
     written: RefCell<std::collections::BTreeSet<u64>>,
     stats_seen: u32,
@@ -630,6 +632,7 @@ impl State {
         // the runtime's cumulative counts (pipelines made and the waits for them, translations, GPU time, ...): two
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
+        eprintln!("mtlvk stats: conn{} broker_views_created={}", self.conn, self.broker_views_created);
         let m = self.device.counters().metrics();
         eprintln!("mtlvk metrics: {m:?}");
         #[cfg(feature = "surface-diag")]
@@ -698,6 +701,8 @@ impl State {
             proxy_views: HashMap::new(),
             shared_vram: HashMap::new(),
             proxy_keys: HashMap::new(),
+            broker_views_created: 0,
+            broker_planes: HashMap::new(),
             buf_keys: HashMap::new(),
             written: Default::default(),
             stats_seen: 0,
@@ -782,7 +787,7 @@ impl State {
             HELLO => {
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
-                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE);
+                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE);
                 Some(w.0)
             }
             BUF_NEW => {
@@ -796,6 +801,9 @@ impl State {
                 };
                 let gpu = self.buf(id).map(|b| b.gpu_address()).unwrap_or(0);
                 w.i32(status).u32(copied).u64(gpu);
+                if status == 0 && self.broker_planes.contains_key(&id) {
+                    w.u32(1);
+                }
                 Some(w.0)
             }
             OBJ_DEL => {
@@ -805,6 +813,7 @@ impl State {
                 self.proxies.remove(&id);
                 self.proxy_views.remove(&id);
                 self.buf_keys.remove(&id);
+                self.broker_planes.remove(&id);
                 // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
                 self.lib_bytes.remove(&id);
                 self.func_src.remove(&id);
@@ -1066,11 +1075,24 @@ impl State {
             self.kinds.insert(id, (Kind::BufOwn, length));
             return Ok(false);
         };
-        if self.vram_targets {
+        if self.vram_targets || (shared && off == 0) {
             // SAFETY: fstat of the fd we were given.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0 {
-                self.buf_keys.insert(id, (st.st_dev as u64, st.st_ino as u64, off));
+                let key = (st.st_dev as u64, st.st_ino as u64);
+                if shared && off == 0 {
+                    if let Some(plane) = surface::BrokerPlane::lookup(key) {
+                        if plane.buffer.length() == length {
+                            self.objs.insert(id, Obj::Buf(plane.buffer.clone()));
+                            self.kinds.insert(id, (Kind::BufImported, length));
+                            self.broker_planes.insert(id, plane);
+                            return Ok(false);
+                        }
+                    }
+                }
+                if self.vram_targets {
+                    self.buf_keys.insert(id, (key.0, key.1, off));
+                }
             }
         }
         let map_off = off & !(PAGE - 1);
@@ -1304,7 +1326,29 @@ impl State {
         // x86Sim: a large IOSurface render target is drawn in a device-local texture and its texels copied to the
         // surface's buffer once, at the end of each command buffer that wrote it. The runtime's own copy form of a
         // texture over a host import copies the whole surface in before every submission that uses it as well.
+        if let Some(plane) = self.broker_planes.get(&buf).cloned() {
+            if iosurface != 0 && planar == 0 && offset == 0 && r.rest() == 1u32.to_le_bytes() {
+                if let Some(root) = plane.view_source(desc, bpr) {
+                    let view = self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
+                        root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
+                            .map_err(err("broker surface view"))
+                    });
+                    if let Ok(t) = view {
+                        let rid = t.gpu_resource_id().to_bits();
+                        self.objs.insert(id, Obj::Tex(t));
+                        self.kinds.insert(id, (Kind::TexView, 0));
+                        self.broker_planes.insert(id, plane);
+                        self.broker_views_created += 1;
+                        if self.log {
+                            eprintln!("mtlvk: IOSurface texture {id:#x} uses broker allocation");
+                        }
+                        return Ok(rid);
+                    }
+                }
+            }
+        }
         if self.vram_targets
+            && !self.broker_planes.contains_key(&buf)
             && iosurface != 0
             && planar == 0
             && desc.usage.contains(TextureUsage::RENDER_TARGET)
@@ -1388,6 +1432,9 @@ impl State {
             eprintln!("mtlvk: texture view {id:#x} of {parent:#x}: {pf:?} {tt:?} levels {l0}+{ln} slices {s0}+{sn}");
         }
         let rid = v.gpu_resource_id().to_bits();
+        if let Some(plane) = self.broker_planes.get(&parent).cloned() {
+            self.broker_planes.insert(id, plane);
+        }
         self.objs.insert(id, Obj::Tex(v));
         self.kinds.insert(id, (Kind::TexView, 0));
         Ok(rid)

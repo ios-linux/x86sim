@@ -2,6 +2,58 @@
 use super::*;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{LazyLock, Weak};
+
+type FileKey = (u64, u64);
+static SURFACES: LazyLock<Mutex<HashMap<FileKey, Weak<BrokerPlane>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// A shared Buffer/Texture pair, including its numbered descriptor. An IOSurface ID or a
+// guest-supplied tag cannot authenticate a mapping. Only a shared fd for these pages can.
+pub(super) struct BrokerPlane {
+    key: FileKey,
+    pub(super) buffer: Buffer,
+    texture: Texture,
+    pitch: u64,
+    _index: SurfaceIndex,
+}
+
+impl Drop for BrokerPlane {
+    fn drop(&mut self) {
+        SURFACES.lock().unwrap().remove(&self.key);
+    }
+}
+
+// Drop after the texture handle. GPU work already submitted is covered by release_index.
+struct SurfaceIndex(Option<(IndexClass, u32)>);
+
+impl Drop for SurfaceIndex {
+    fn drop(&mut self) {
+        if let Some((class, index)) = self.0 {
+            release_index(class, index);
+        }
+    }
+}
+
+impl BrokerPlane {
+    pub(super) fn lookup(key: FileKey) -> Option<Arc<Self>> {
+        SURFACES.lock().unwrap().get(&key).and_then(Weak::upgrade)
+    }
+
+    pub(super) fn view_source(&self, desc: TextureDescriptor, pitch: u64) -> Option<&Texture> {
+        let root = self.texture.descriptor();
+        if pitch != self.pitch || desc.usage.is_empty() || !root.usage.contains(desc.usage) {
+            return None;
+        }
+        let mut expected = desc;
+        expected.usage = root.usage;
+        // Buffer::new_texture derives storage mode from the buffer.
+        expected.storage_mode = root.storage_mode;
+        expected.swizzle = root.swizzle;
+        (expected == *root).then_some(&self.texture)
+    }
+}
 
 struct Plane {
     id: u64,
@@ -48,12 +100,32 @@ impl Plane {
 
 impl State {
     pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File)> {
+        // The broker supplies its logical IOSurface allocation size after the original request.
+        let (request, logical) = if payload.len() == 48 {
+            let bytes = u64::from_le_bytes(payload[32..40].try_into().unwrap());
+            (&payload[..32], Some(bytes))
+        } else {
+            (payload, None)
+        };
         let Plane {
             id,
             desc,
             pitch,
             length,
-        } = Plane::decode(payload)?;
+        } = Plane::decode(request)?;
+        let bytes = logical.unwrap_or(length as u64);
+        let mapped = if logical.is_some() {
+            u64::from_le_bytes(payload[40..].try_into().unwrap())
+        } else {
+            length as u64
+        };
+        if bytes < pitch * u64::from(desc.height) || bytes > mapped || mapped < length as u64
+            || mapped - bytes >= 65536 || bytes - pitch * u64::from(desc.height) >= 65536 || mapped % PAGE != 0
+            || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH || mapped > isize::MAX as u64
+        {
+            return Err("invalid logical IOSurface length".into());
+        }
+        let length = mapped as usize;
         if self.objs.contains_key(&id) {
             return Err("surface id already in use".into());
         }
@@ -68,6 +140,7 @@ impl State {
         }
         // SAFETY: raw is the newly created, exclusively owned fd.
         let file = unsafe { File::from_raw_fd(raw) };
+        let meta = file.metadata().map_err(err("surface fstat"))?;
         let rc = unsafe { libc::posix_fallocate(raw, 0, length as libc::off_t) };
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc).to_string());
@@ -111,8 +184,15 @@ impl State {
         .map_err(err("surface host import"))?;
         let buf = self
             .device
-            .new_buffer(block.id, 0, length as u64, None)
+            .new_buffer(block.id, 0, mapped, None)
             .map_err(err("surface buffer"))?;
+        // The runtime needs the complete imported block for the fresh transition. The
+        // buffer exposed by BUF_NEW still has the caller's logical size.
+        let logical_buffer = if bytes == mapped {
+            buf.clone()
+        } else {
+            self.device.new_buffer(block.id, 0, bytes, None).map_err(err("surface logical buffer"))?
+        };
         let t = self.indexed(id, desc.pixel_format, desc.usage, |_, index| {
             // SAFETY: this request made the entire allocation. No fd, buffer id or image has escaped.
             unsafe { buf.new_unpublished_surface_texture(&desc, index, pitch) }
@@ -121,6 +201,18 @@ impl State {
         // The initial transition has retired. Initialize even the page-rounded tail before export.
         unsafe { map.base.write_bytes(0, length) };
         let rid = t.gpu_resource_id().to_bits();
+        if logical.is_some() {
+            let key = (meta.dev(), meta.ino());
+            let plane = Arc::new(BrokerPlane {
+                key,
+                buffer: logical_buffer,
+                texture: t.clone(),
+                pitch,
+                _index: SurfaceIndex(self.idx.remove(&id)),
+            });
+            SURFACES.lock().unwrap().insert(key, Arc::downgrade(&plane));
+            self.broker_planes.insert(id, plane);
+        }
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
         crate::bufstate::imported(false);
@@ -260,6 +352,54 @@ mod tests {
             assert!(state.tex(id).is_ok());
             assert!(state.alloc_surface(&w.0).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD"]
+    fn broker_reopen_preserves_published_pixels_and_tail() {
+        use std::os::unix::fs::FileExt;
+
+        let (device, _) = crate::open_device().unwrap();
+        let mut broker = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let mut metal = State::new(device, Arc::new(|_, _, _| {})).unwrap();
+        let mut request = Wr::default();
+        request.u64(1).u32(64).u32(8).u32(80).u32(5).u64(256).u64(2048).u64(4096);
+        let (_, file) = broker.alloc_surface(&request.0).unwrap();
+        let pattern: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        file.write_all_at(&pattern, 0).unwrap();
+
+        let mut buffer = Wr::default();
+        buffer.u64(2).u64(2048).u64(0).u64(0).u32(1).u32(1);
+        let reply = metal.handle(BUF_NEW, &buffer.0, Some(file.try_clone().unwrap().into())).unwrap();
+        assert_eq!(reply.len(), 20);
+        assert_eq!(metal.buf(2).unwrap().length(), 2048);
+        let mut tex = Wr::default();
+        tex.u64(3).u64(2).u32(2).u32(80).u64(64).u64(8).u64(1)
+            .u32(1).u32(1).u64(1).u64(0).u64(4).u32(0x05040302).u32(1)
+            .u64(0).u64(256).u32(1).u32(0).u32(1);
+        drop(broker);
+        assert_eq!(metal.handle(TEX_NEW_BUF, &tex.0, None).unwrap()[0], 0);
+        assert!(metal.broker_planes.contains_key(&3));
+        let mut observed = vec![0; pattern.len()];
+        file.read_exact_at(&mut observed, 0).unwrap();
+        assert_eq!(observed, pattern);
+
+        // An unrelated fd of the same size and with the same data has no broker identity.
+        let raw = unsafe { libc::memfd_create(c"ordinary".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw >= 0);
+        let ordinary = unsafe { File::from_raw_fd(raw) };
+        ordinary.set_len(4096).unwrap();
+        ordinary.write_all_at(&pattern, 0).unwrap();
+        buffer.0[..8].copy_from_slice(&4u64.to_le_bytes());
+        let reply = metal.handle(BUF_NEW, &buffer.0, Some(ordinary.try_clone().unwrap().into())).unwrap();
+        assert_eq!(reply.len(), 16);
+        assert_eq!(reply[0], 0);
+        tex.0[..8].copy_from_slice(&5u64.to_le_bytes());
+        tex.0[8..16].copy_from_slice(&4u64.to_le_bytes());
+        assert_eq!(metal.handle(TEX_NEW_BUF, &tex.0, None).unwrap()[0], 0);
+        assert!(!metal.broker_planes.contains_key(&5));
+        ordinary.read_exact_at(&mut observed, 0).unwrap();
+        assert_eq!(observed, pattern);
     }
 
     #[test]

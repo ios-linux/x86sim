@@ -823,6 +823,10 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     let iosurfaced = c.host_path("host/iosurfaced/iosurfaced").filter(|_| !matches!(env.get("X86SIM_IOSURFACE").unwrap_or("1"), "" | "0"));
     if let Some(isd) = &iosurfaced {
         let mut ienv = strings([("OS_ACTIVITY_MODE", "disable")]);
+        if !metal.is_empty() && metal != "0" {
+            let socket = env.val("X86SIM_MTLVK_SOCKET").map(String::from).unwrap_or_else(|| state.join("mtlvk.sock").display().to_string());
+            ienv.insert("X86SIM_MTLVK_SOCKET".into(), socket);
+        }
         if env.val("X86SIM_IOSURFACE_LOG").is_some() {
             ienv.insert("X86SIM_IOSURFACE_LOG".into(), "1".into());
         }

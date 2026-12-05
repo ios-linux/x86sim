@@ -43,6 +43,7 @@ extern CFTypeRef IOCFUnserializeBinary(const char* buffer, size_t bufferSize, CF
 #define kIOReturnNotFound    0xE00002F0u
 #define kIOReturnBadArgument 0xE00002C2u
 #define kIOReturnNoMemory    0xE00002BDu
+#define kIOReturnTimeout     0xE00002D6u
 #define kIOReturnNoSpace     0xE00002C3u
 
 #pragma pack(push, 1)
@@ -76,6 +77,8 @@ typedef struct Surf {
 	uint32_t id;
 	void* mem;          // page-aligned mapping
 	size_t mapsize;     // round_page(alloc)
+	uint64_t gpuObject;
+	xpc_object_t memory;
 	bool clientMem;     // ClientProvidedShmem: unmap only
 	SurfaceState st;
 	PlaneState planes[MAXPLANES];
@@ -125,6 +128,9 @@ static uint32_t align64(uint64_t x) { return (uint32_t)((x + 63) & ~63ull); }
 // iPad). Clients read IOSurfaceGetBytesPerRow, which was already padded (64); at most 252 bytes more a row.
 static uint32_t align_row(uint64_t x) { return (uint32_t)((x + 255) & ~255ull); }
 
+static _Atomic uint32_t* gPending;
+#include "broker_plane.h"
+
 static void surfFree(Surf* s) {
 	LOG("free surface %u\n", s->id);
 	[gByID removeObjectForKey:@(s->id)];
@@ -133,6 +139,8 @@ static void surfFree(Surf* s) {
 		[gByPort removeObjectForKey:@(s->port)];
 		mach_port_mod_refs(mach_task_self(), s->port, MACH_PORT_RIGHT_RECEIVE, -1);
 	}
+	releaseGPU(s->gpuObject);
+	if (s->memory) xpc_release(s->memory);
 	if (s->mem) munmap(s->mem, s->mapsize);
 	if (s->values) CFRelease(s->values);
 	if (s->bulk) xpc_release(s->bulk);
@@ -202,7 +210,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 		size_t sz = xpc_shmem_map(clientShmem, &m);
 		if (!sz || sz < alloc) { if (m) munmap(m, sz); free(s); return kIOReturnNoMemory; }
 		s->mem = m; s->mapsize = sz; s->clientMem = true;
-	} else {
+	} else if (!gPending || !allocateGPUPlane(s, alloc)) {
 		s->mem = mmap(NULL, s->mapsize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 		if (s->mem == MAP_FAILED) { free(s); return kIOReturnNoMemory; }
 	}
@@ -318,7 +326,6 @@ static void armNoSenders(Surf* s) {
 #define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
 #define IOSURF_PENDING_N 65536
 #define kIOSurfaceLockAvoidSync 2
-static _Atomic uint32_t* gPending;
 static void pendingInit(void) {
 	int fd = open(IOSURF_PENDING_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", IOSURF_PENDING_PATH, strerror(errno)); return; }
@@ -343,7 +350,9 @@ static void lockReplyWhenIdle(xpc_connection_t peer, xpc_object_t reply, uint32_
 	else if (polls) LOG("lock of surface %u waited %d polls for the GPU\n", sid, polls);
 	Surf* s = surfFor(sid);
 	if (s) putState(reply, s);
-	xpc_dictionary_set_uint64(reply, "ErrorCode", s ? 0 : kIOReturnNotFound);
+	uint32_t error = s ? 0 : kIOReturnNotFound;
+	if (s && s->gpuObject && n) error = kIOReturnTimeout;
+	xpc_dictionary_set_uint64(reply, "ErrorCode", error);
 	xpc_connection_send_message(peer, reply);
 	xpc_release(reply);
 	xpc_release(peer);
@@ -400,7 +409,9 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			if (MACH_PORT_VALID(p)) mach_port_deallocate(mach_task_self(), p);
 		}
 		if (!kr && s) {
-			xpc_object_t shm = xpc_shmem_create(s->mem, s->mapsize);
+			xpc_object_t shm = s->memory;
+			if (shm) xpc_retain(shm);
+			else shm = xpc_shmem_create(s->mem, s->mapsize);
 			if (!shm) { kr = kIOReturnNoMemory; if (s->refs == 0) surfFree(s); s = NULL; break; }
 			xpc_dictionary_set_value(reply, "MemoryObject", shm);
 			xpc_release(shm);

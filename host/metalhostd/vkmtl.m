@@ -305,6 +305,7 @@ static VKMTLDevice* g_device;
 	NSUInteger _length;
 	size_t _ownedLen;          // our own mmap (newBufferWithLength/Bytes)
 	void (^_deallocator)(void*, NSUInteger);
+	BOOL _brokerPlane;
 	BOOL _copied;              // mtlvk holds a copy: BUF_WRITE before commits, BUF_READ after
 	uint64_t _gpuAddress;      // the buffer's address in mtlvk's (the runtime's) GPU address space
 }
@@ -335,6 +336,7 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 		return nil;
 	}
 	_copied = r[1] != 0 || fd < 0;
+	_brokerPlane = rs >= 20 && r[4] == 1;
 	if (rs >= 16) memcpy(&_gpuAddress, (char*)r + 8, 8);
 	free(r);
 	VKTRACE("buffer %llu: %p %lu bytes options %#lx fd-offset %llu shared %u%s", _vkid, p, (unsigned long)len, (unsigned long)opts, off, shared, _copied ? " (copied)" : "");
@@ -455,6 +457,8 @@ static size_t vk_region_bytes(MTLPixelFormat f, MTLRegion r, NSUInteger bpr, NSU
 static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	return (uint32_t)s.red | (uint32_t)s.green << 8 | (uint32_t)s.blue << 16 | (uint32_t)s.alpha << 24;
 }
+
+static _Atomic uint32_t* vk_pending(void);
 
 @implementation VKMTLTexture
 // A new texture's fields from its descriptor, and the descriptor as TEX_NEW / TEX_NEW_BUF send it.
@@ -600,6 +604,7 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	wbuf b = { 0 };
 	wb_u64(&b, _vkid); wb_u64(&b, ((VKMTLObject*)buffer)->_vkid); wb_put(&b, &td, sizeof(td));
 	wb_u64(&b, offset); wb_u64(&b, bpr); wb_u32(&b, surface != NULL); wb_u32(&b, planar);
+	if (surface && ((VKMTLBuffer*)buffer)->_brokerPlane && vk_pending()) wb_u32(&b, 1);
 	uint32_t rs = 0;
 	int32_t* r = vk_call(VKMTL_TEX_NEW_BUF, b.p, (uint32_t)b.n, &rs);
 	free(b.p);
