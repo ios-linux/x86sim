@@ -239,7 +239,7 @@ fn returns(did: &str) -> String {
 // Fields by what is written next to them, and `fill`
 
 fn is_field(e: &El) -> bool {
-    matches!(e.role.as_str(), "textfield" | "searchfield")
+    matches!(e.role.as_str(), "textfield" | "searchfield" | "securefield")
 }
 
 /// How far a field is from a label beside it: to its right on the same row (closest first), else below it in the same

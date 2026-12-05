@@ -89,6 +89,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
     let (enabled, selected, focused) = (tri(en, dis), tri(sel, unsel), tri(foc, unfoc));
     let dynamic_type = flag("--dynamic-type");
     let ocr = flag("--ocr");
+    let no_ocr = flag("--no-ocr");
     let compact = flag("--compact");
     let mut opt = |name: &str| crate::x86sim_parts::args::opt(&mut args, name);
     let phone = opt("--phone").or_else(|| opt("-p"));
@@ -139,8 +140,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
     };
     match cmd.as_str() {
         "snapshot" | "snap" | "ss" => {
-            let prev = ax::last(&inst);
-            let s = ax::snapshot(&inst, SnapOpts { all, ocr, ..Default::default() })?;
+            let prev = (diff && !json && !compact).then(|| ax::last(&inst)).flatten();
+            let s = ax::snapshot(&inst, SnapOpts { all, ocr, no_ocr, ..Default::default() })?;
             if compact {
                 println!("{}", serde_json::to_string(&s.compact()?)?);
             } else if json {
