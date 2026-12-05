@@ -11,7 +11,7 @@ static ssize_t capture(int, const struct msghdr*, int);
 #include "../../host/metalhostd/vkmtl_send.h"
 #undef sendmsg
 
-static unsigned char received[64];
+static unsigned char received[128];
 static size_t used, limit;
 static int calls, passed_fd, real_socket;
 static ssize_t capture(int sock, const struct msghdr* m, int flags) {
@@ -39,7 +39,31 @@ static ssize_t capture(int sock, const struct msghdr* m, int flags) {
 	return (ssize_t)n;
 }
 
+// Expected bytes use absolute wire offsets, independently of the C layouts.
+static void check_upload(uint32_t op, const void* prefix, size_t prefix_size,
+	const unsigned char* expected, size_t total) {
+	passed_fd = -1;
+	for (limit = 1; limit <= total; limit++) {
+		used = calls = 0;
+		assert(!vk_write_frame(3, op, 0, prefix, prefix_size, "xyz", 3, -1));
+		assert(used == total && !memcmp(received, expected, total));
+	}
+}
+
 int main(void) {
+	vkmtl_buf_write buf = { 11, 12, 3 };
+	const unsigned char buf_wire[43] = {
+		[0] = VKMTL_BUF_WRITE, [4] = 27, [16] = 11, [24] = 12, [32] = 3,
+		[40] = 'x', 'y', 'z'
+	};
+	check_upload(VKMTL_BUF_WRITE, &buf, sizeof(buf), buf_wire, sizeof(buf_wire));
+	vkmtl_tex_replace tex = { 1, {2,3,4,5,6,7}, 8, 9, 10, 11, 3 };
+	const unsigned char tex_wire[107] = {
+		[0] = VKMTL_TEX_REPLACE, [4] = 91, [16] = 1, [24] = 2, [32] = 3,
+		[40] = 4, [48] = 5, [56] = 6, [64] = 7, [72] = 8, [76] = 9,
+		[80] = 10, [88] = 11, [96] = 3, [104] = 'x', 'y', 'z'
+	};
+	check_upload(VKMTL_TEX_REPLACE, &tex, sizeof(tex), tex_wire, sizeof(tex_wire));
 	const unsigned char expected[] = {
 		8,0,0,0, 27,0,0,0, 0,0,0,0,0,0,0,0,
 		1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0, 1,0,0,0, 0,0,0,0, 'a','b','c'

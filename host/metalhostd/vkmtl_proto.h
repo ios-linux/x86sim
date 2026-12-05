@@ -106,6 +106,15 @@ typedef struct {
 
 typedef struct { uint64_t x, y, z, w, h, d; } vkmtl_region;
 
+// Fixed fields preceding the borrowed body of an upload.
+typedef struct { uint64_t id, offset, length; } vkmtl_buf_write;
+typedef struct {
+	uint64_t id;
+	vkmtl_region region;
+	uint32_t level, slice;
+	uint64_t bytesPerRow, bytesPerImage, length;
+} vkmtl_tex_replace;
+
 // Commands of VKMTL_CB_COMMIT: {u32 kind, u32 size} + size bytes.
 enum {
 	// {u64 src, u64 srcOffset, u64 dst, u64 dstOffset, u64 size}

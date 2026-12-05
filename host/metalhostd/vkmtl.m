@@ -331,10 +331,9 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 	return self;
 }
 - (void)pushToGPU {
-	wbuf b = { 0 };
-	wb_u64(&b, _vkid); wb_u64(&b, 0); wb_u64(&b, _length); wb_put(&b, _contents, _length);
-	vk_send(VKMTL_BUF_WRITE, b.p, (uint32_t)b.n);
-	free(b.p);
+	vkmtl_buf_write prefix = { _vkid, 0, _length };
+	_Static_assert(sizeof(prefix) == 24, "BUF_WRITE prefix wire size");
+	vk_send_parts(VKMTL_BUF_WRITE, 0, &prefix, sizeof(prefix), _contents, _length, -1);
 }
 - (void)pullFromGPU {
 	uint64_t q[3] = { _vkid, 0, _length };
@@ -616,11 +615,9 @@ static _Atomic uint32_t* vk_pending(void);
 	bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
 	size_t n = vk_region_bytes(_format, region, bpr, bpi);
 	vkmtl_region r = { region.origin.x, region.origin.y, region.origin.z, region.size.width, region.size.height, region.size.depth };
-	wbuf b = { 0 };
-	wb_u64(&b, _vkid); wb_put(&b, &r, sizeof(r)); wb_u32(&b, (uint32_t)level); wb_u32(&b, (uint32_t)slice);
-	wb_u64(&b, bpr); wb_u64(&b, bpi); wb_u64(&b, n); wb_put(&b, bytes, n);
-	vk_send(VKMTL_TEX_REPLACE, b.p, (uint32_t)b.n);
-	free(b.p);
+	vkmtl_tex_replace prefix = { _vkid, r, (uint32_t)level, (uint32_t)slice, bpr, bpi, n };
+	_Static_assert(sizeof(prefix) == 88, "TEX_REPLACE prefix wire size");
+	vk_send_parts(VKMTL_TEX_REPLACE, 0, &prefix, sizeof(prefix), bytes, n, -1);
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void*)bytes bytesPerRow:(NSUInteger)bpr {
 	[self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
