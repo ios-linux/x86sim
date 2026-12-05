@@ -904,18 +904,26 @@ impl Server {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let broker_reg = {
-                let mut rg = me.reg.lock().unwrap();
-                // Guard by stable reg_id so a TXT update during probing still publishes with the updated TXT.
-                let Some(i) = rg.regs.iter().position(|r| r.0 == key && r.1.reg_id == reg_id) else { return };
-                rg.regs[i].1.live = true;
-                let reg = rg.regs[i].1.clone();
-                me.enqueue_browse(&rg, &reg, true);
-                me.enqueue_txt(&rg, &reg, None);
-                BrokerReg::from_local(&me.peer_id, &reg, me.advertise_ip)
-            };
-            me.emit_broker(BrokerMsg::Upsert { peer_id: me.peer_id.clone(), epoch: 0, reg: broker_reg });
+            me.publish_local_reg(key, reg_id);
         });
+    }
+
+    fn publish_local_reg(&self, key: (u64, Ctx), reg_id: u64) -> bool {
+        let broker_reg = {
+            let mut rg = self.reg.lock().unwrap();
+            // Guard by stable reg_id so a TXT update during probing still publishes with the updated TXT,
+            // and never publish twice if already live.
+            let Some(i) = rg.regs.iter().position(|r| r.0 == key && r.1.reg_id == reg_id && !r.1.live) else {
+                return false;
+            };
+            rg.regs[i].1.live = true;
+            let reg = rg.regs[i].1.clone();
+            self.enqueue_browse(&rg, &reg, true);
+            self.enqueue_txt(&rg, &reg, None);
+            BrokerReg::from_local(&self.peer_id, &reg, self.advertise_ip)
+        };
+        self.emit_broker(BrokerMsg::Upsert { peer_id: self.peer_id.clone(), epoch: 0, reg: broker_reg });
+        true
     }
 
     fn update_txt(&self, conn: &Conn, ctx: Ctx, reg_index: u32, txt: Vec<u8>, ttl: u32) -> i32 {
@@ -1205,6 +1213,12 @@ fn do_query(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, (name
     let iface = srv.iface(ifindex);
     if skip_local_txt && rrtype == T_TXT {
         if srv.has_service(&name, ifindex) {
+            return;
+        }
+        if srv.host_addrs(&dotted(&name).to_lowercase(), ifindex).is_some() {
+            if flags & (F_RETURN_INTERMEDIATES | F_TIMEOUT) != 0 {
+                conn.reply(reply_op(QUERY), &ctx, 0, iface, ERR_NOSUCHRECORD, &rr(&dotted(&name), rrtype, rrclass, &[], 0));
+            }
             return;
         }
     } else if let Some((local, ttl)) = srv.local_records(&name, rrtype, ifindex) {
@@ -2067,14 +2081,16 @@ mod tests {
                 token: None,
                 advertise_ip: None,
                 node_name: Some("probe-test".into()),
-                probe_delay: Some(Duration::from_millis(80)),
+                // Hold automatic publication until we explicitly trigger publish_local_reg after subscription.
+                probe_delay: Some(Duration::from_secs(60)),
             },
         );
         let (rw, _rr) = UnixStream::pair().unwrap();
         let conn_reg = Conn::new(1, rw);
+        let reg_ctx: Ctx = [1; 8];
         srv.register(
             &conn_reg,
-            [1; 8],
+            reg_ctx,
             Reg {
                 reg_id: 0,
                 generation: 0,
@@ -2090,16 +2106,18 @@ mod tests {
                 advertise_ip: None,
             },
         );
+        let reg_id = srv.reg.lock().unwrap().regs[0].1.reg_id;
 
         let full_name = "ProbingPeer._x86sim-mc._tcp.local.".to_string();
         let (qw, mut qr) = UnixStream::pair().unwrap();
         let conn_q = Conn::new(2, qw);
         let ctx_q: Ctx = [7; 8];
 
-        // Subscribe while the service is still probing (live == false): returns false, registers subscriber.
+        // Subscribe deterministically while the service is still probing (live == false).
         assert!(!srv.subscribe_txt_query(&conn_q, ctx_q, &full_name, T_TXT, 1, 0));
 
-        // Force the probing -> live publication to complete and deliver the single F_ADD reply first.
+        // Explicitly release publication now and verify a single F_ADD reply is delivered.
+        assert!(srv.publish_local_reg((conn_reg.id, reg_ctx), reg_id));
         let (op, flags, ifindex, err, _body) = read_reply(&mut qr);
         assert_eq!((op, flags, ifindex, err), (reply_op(QUERY), F_ADD, 2, ERR_NONE));
         assert!(srv.find("ProbingPeer", "_x86sim-mc._tcp.", "local.").is_some());
@@ -2111,5 +2129,15 @@ mod tests {
         qr.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
         let mut scratch = [0u8; 4];
         assert!(qr.read(&mut scratch).is_err(), "deferred do_query must not send a second TXT reply after probing publication");
+
+        // Registered-host TXT queries must preserve local ERR_NOSUCHRECORD instead of falling through to external DNS.
+        let (hw, mut hr) = UnixStream::pair().unwrap();
+        let conn_h = Conn::new(3, hw);
+        let ctx_h: Ctx = [8; 8];
+        let host = srv.local_hostname.clone();
+        assert!(!srv.subscribe_txt_query(&conn_h, ctx_h, &host, T_TXT, 1, 0));
+        do_query(&srv, &conn_h, ctx_h, F_TIMEOUT | F_RETURN_INTERMEDIATES, 0, (host, T_TXT, 1), true);
+        let (hop, hflags, hifindex, herr, _hbody) = read_reply(&mut hr);
+        assert_eq!((hop, hflags, hifindex, herr), (reply_op(QUERY), 0, 2, ERR_NOSUCHRECORD));
     }
 }
