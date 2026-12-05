@@ -1,0 +1,91 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      run_compatibility_check:
+        description: "Run Rust launcher/mtlvk compatibility checks even when already up to date"
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-sync-x86sim
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      status: ${{ steps.sync.outputs.status }}
+      has_changes: ${{ steps.sync.outputs.has_changes }}
+      conflict: ${{ steps.sync.outputs.conflict }}
+      sync_branch: ${{ steps.sync.outputs.sync_branch }}
+      pr_number: ${{ steps.sync.outputs.pr_number }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+    steps:
+      - name: Checkout maintained branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Synchronize from upstream x86sim/x86sim
+        id: sync
+        env:
+          UPSTREAM_REPO: x86sim/x86sim
+          UPSTREAM_BRANCH: main
+          MAINTAINED_BRANCH: main
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/upstream-sync.py
+
+  compatibility-check:
+    needs: sync
+    if: ${{ !failure() && needs.sync.outputs.conflict != 'true' && (needs.sync.outputs.has_changes == 'true' || inputs.run_compatibility_check == true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout synced ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || 'main' }}
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/launcher/target
+          key: sync-compat-cargo-${{ runner.os }}-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: sync-compat-cargo-${{ runner.os }}-
+
+      - name: Run launcher unit tests and clippy check
+        id: compat
+        run: |
+          cd tools/launcher
+          cargo test --lib
+
+      - name: Report compatibility result on sync PR
+        if: ${{ always() && needs.sync.outputs.pr_number != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          PR_NUMBER: ${{ needs.sync.outputs.pr_number }}
+          RESULT: ${{ steps.compat.outcome }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body "Automated Rust launcher compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}** (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
