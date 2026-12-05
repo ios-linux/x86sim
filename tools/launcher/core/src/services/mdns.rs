@@ -59,6 +59,7 @@ fn reply_op(op: u32) -> u32 {
         _ => 0,
     }
 }
+const F_MORE_COMING: u32 = 0x1;
 const F_ADD: u32 = 0x2;
 const F_DEFAULT: u32 = 0x4;
 const F_RETURN_INTERMEDIATES: u32 = 0x1000;
@@ -563,8 +564,8 @@ impl Server {
                             self.enqueue_browse(&rg, old, false);
                         }
                         self.enqueue_browse(&rg, &reg, true);
-                    } else if prev.as_ref().is_some_and(|p| p.txt != reg.txt) {
-                        self.enqueue_txt(&rg, &reg);
+                    } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
+                        self.enqueue_txt(&rg, &reg, Some(&old.txt));
                     }
                     rg.remote_regs.insert(key, reg);
                 }
@@ -587,13 +588,19 @@ impl Server {
                     return;
                 }
                 let is_new_or_renamed = prev.as_ref().is_none_or(|p| p.name != reg.name || p.rtype != reg.rtype || p.domain != reg.domain);
+                debug!(
+                    "broker upsert peer={peer_id} name={:?} gen={} new={is_new_or_renamed} txt_len={}",
+                    reg.name,
+                    reg.generation,
+                    reg.txt.len()
+                );
                 if is_new_or_renamed {
                     if let Some(old) = &prev {
                         self.enqueue_browse(&rg, old, false);
                     }
                     self.enqueue_browse(&rg, &reg, true);
-                } else if prev.as_ref().is_some_and(|p| p.txt != reg.txt) {
-                    self.enqueue_txt(&rg, &reg);
+                } else if let Some(old) = prev.as_ref().filter(|p| p.txt != reg.txt) {
+                    self.enqueue_txt(&rg, &reg, Some(&old.txt));
                 }
                 rg.remote_regs.insert(key, reg);
             }
@@ -657,16 +664,25 @@ impl Server {
         }
     }
 
-    fn enqueue_txt(&self, rg: &Registry, reg: &Reg) {
+    fn enqueue_txt(&self, rg: &Registry, reg: &Reg, prev_txt: Option<&[u8]>) {
         let full = reg.full_name();
         let full_lc = full.to_lowercase();
         let ttl = if reg.ttl > 0 { reg.ttl } else { 120 };
+        let mut delivered = 0usize;
         for q in &rg.txt_queries {
             if q.rrtype == T_TXT && q.name_lc == full_lc {
+                // Match Apple mDNSResponder: remove the replaced TXT record before adding the new one
+                // so NWBrowser / libsystem_dnssd updates its cached metadata immediately.
+                if let Some(old) = prev_txt.filter(|o| *o != reg.txt.as_slice()) {
+                    let rm_body = rr(&full, T_TXT, q.rrclass, old, 0);
+                    q.conn.reply(reply_op(QUERY), &q.key.1, F_MORE_COMING, self.iface(q.ifindex), ERR_NONE, &rm_body);
+                }
                 let body = rr(&full, T_TXT, q.rrclass, &reg.txt, ttl);
                 q.conn.reply(reply_op(QUERY), &q.key.1, F_ADD, self.iface(q.ifindex), ERR_NONE, &body);
+                delivered += 1;
             }
         }
+        debug!("enqueue_txt {full} -> {delivered} subscriber(s) (txt_len={})", reg.txt.len());
     }
 
     fn register(self: &Arc<Self>, conn: &Arc<Conn>, ctx: Ctx, mut reg: Reg) {
@@ -722,27 +738,24 @@ impl Server {
             let mut rg = self.reg.lock().unwrap();
             let key = (conn.id, ctx);
             let idx = rg.regs.iter().position(|r| r.0 == key).or_else(|| {
-                if ctx == [0; 8] {
-                    let owned: Vec<usize> = rg.regs.iter().enumerate().filter(|(_, r)| r.0.0 == conn.id).map(|(i, _)| i).collect();
-                    match owned.as_slice() {
-                        [i] => Some(*i),
-                        _ => None,
-                    }
-                } else {
-                    None
+                let owned: Vec<usize> = rg.regs.iter().enumerate().filter(|(_, r)| r.0.0 == conn.id).map(|(i, _)| i).collect();
+                match owned.as_slice() {
+                    [i] => Some(*i),
+                    _ => None,
                 }
             });
             let Some(i) = idx else {
+                debug!("update_txt: no matching reg for conn={} ctx={}", conn.id, crate::hex(&ctx));
                 return ERR_NOSUCHRECORD;
             };
-            rg.regs[i].1.txt = norm_txt;
+            let prev_txt = std::mem::replace(&mut rg.regs[i].1.txt, norm_txt);
             if ttl > 0 {
                 rg.regs[i].1.ttl = ttl;
             }
             rg.regs[i].1.generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
             let updated = rg.regs[i].1.clone();
             if updated.live {
-                self.enqueue_txt(&rg, &updated);
+                self.enqueue_txt(&rg, &updated, Some(&prev_txt));
                 Some(BrokerReg::from_local(&self.peer_id, &updated, self.advertise_ip))
             } else {
                 None
@@ -1168,8 +1181,8 @@ impl Session {
                 let rdlen = r.u16()? as usize;
                 let rdata = r.exact(rdlen)?;
                 let ttl = r.u32()?;
-                debug!("update_record reg_index={reg_index:#x} rdlen={rdlen} ttl={ttl}");
                 let err = srv.update_txt(&conn, ctx, reg_index, rdata, ttl);
+                debug!("update_record reg_index={reg_index:#x} rdlen={rdlen} ttl={ttl} err={err}");
                 answer_error(err);
             }
             REG_RECORD => {
