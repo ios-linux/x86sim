@@ -971,15 +971,30 @@ impl Server {
         }
     }
 
-    fn subscribe_txt_query(&self, conn: &Arc<Conn>, ctx: Ctx, name: &str, rrtype: u16, rrclass: u16, ifindex: u32) {
+    /// Registers a T_TXT query subscriber and atomically delivers any currently live matching TXT record
+    /// under the same Registry lock so probing/publication transitions can never duplicate or miss records.
+    /// Returns true if a live local/remote TXT record was already answered atomically.
+    fn subscribe_txt_query(&self, conn: &Arc<Conn>, ctx: Ctx, name: &str, rrtype: u16, rrclass: u16, ifindex: u32) -> bool {
         if rrtype != T_TXT {
-            return;
+            return false;
         }
         let mut rg = self.reg.lock().unwrap();
         let key = (conn.id, ctx);
         let name_lc = dotted(name).to_lowercase();
         rg.txt_queries.retain(|q| q.key != key);
-        rg.txt_queries.push(QuerySub { key, name_lc, rrtype, rrclass, ifindex, conn: conn.clone() });
+        rg.txt_queries.push(QuerySub { key, name_lc: name_lc.clone(), rrtype, rrclass, ifindex, conn: conn.clone() });
+        let mut answered = false;
+        for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
+            let reg_iface = self.iface(reg.ifindex);
+            if reg.live && reg.full_name().to_lowercase() == name_lc && (ifindex == 0 || reg_iface == ifindex) {
+                let ttl = if reg.ttl > 0 { reg.ttl } else { 120 };
+                let reply_iface = if ifindex != 0 { ifindex } else { reg_iface };
+                let body = rr(&dotted(name), T_TXT, rrclass, &reg.txt, ttl);
+                conn.reply(reply_op(QUERY), &ctx, F_ADD, reply_iface, ERR_NONE, &body);
+                answered = true;
+            }
+        }
+        answered
     }
 
     /// a cancelled operation (ctx) or a closed connection (ctx None): its registrations go, browsers hear it
@@ -1064,6 +1079,9 @@ impl Server {
         let n = dotted(name).to_lowercase();
         let rg = self.reg.lock().unwrap();
         for reg in rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()) {
+            if !reg.live {
+                continue;
+            }
             let full = reg.full_name().to_lowercase();
             let reg_iface = self.iface(reg.ifindex);
             if n == full && (ifindex == 0 || reg_iface == ifindex) {
@@ -1317,8 +1335,10 @@ impl Session {
                 let (rrtype, rrclass) = (r.u16()?, r.u16()?);
                 debug!("query {name} {rrtype} {rrclass} flags={flags:#x}");
                 answer_error(ERR_NONE);
-                srv.subscribe_txt_query(&conn, ctx, &name, rrtype, rrclass, ifindex);
-                std::thread::spawn(move || do_query(&srv, &conn, ctx, flags, ifindex, (name, rrtype, rrclass)));
+                let already_answered = srv.subscribe_txt_query(&conn, ctx, &name, rrtype, rrclass, ifindex);
+                if !already_answered {
+                    std::thread::spawn(move || do_query(&srv, &conn, ctx, flags, ifindex, (name, rrtype, rrclass)));
+                }
             }
             GETPROPERTY => {
                 let prop = r.string()?;
@@ -1988,10 +2008,12 @@ mod tests {
         assert_eq!(srv_recv.local_records(&wg_reg.host, T_A, 0).unwrap().0, vec![(vec![10, 204, 0, 2], 7)]);
         assert_eq!(srv_recv.local_records(&wg_reg.full_name(), T_TXT, 0).unwrap().0, vec![(b"\x04r=1!".to_vec(), 7)]);
 
-        // Subscribe unscoped TXT query and verify TXT update carries ifindex=7 (not default 2).
+        // Subscribe unscoped TXT query: verifies atomic initial delivery AND live update carry ifindex=7 (not default 2).
         let (tw, mut tr) = UnixStream::pair().unwrap();
         let conn_txt = Conn::new(30, tw);
-        srv_recv.subscribe_txt_query(&conn_txt, [5; 8], &wg_reg.full_name(), T_TXT, 1, 0);
+        assert!(srv_recv.subscribe_txt_query(&conn_txt, [5; 8], &wg_reg.full_name(), T_TXT, 1, 0));
+        let (op_init, flags_init, if_init, _, _) = read_reply(&mut tr);
+        assert_eq!((op_init, flags_init, if_init), (reply_op(QUERY), F_ADD, 7));
         assert_eq!(srv_wg.update_txt(&conn_wg, ctx_wg, PRIMARY_TXT_REG_INDEX, b"\x04r=2!".to_vec(), 120), ERR_NONE);
         let (op_rm, flags_rm, if_rm, _, _) = read_reply(&mut tr);
         let (op_add, flags_add, if_add, _, _) = read_reply(&mut tr);
