@@ -787,7 +787,7 @@ impl State {
             HELLO => {
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
-                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE);
+                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH);
                 Some(w.0)
             }
             BUF_NEW => {

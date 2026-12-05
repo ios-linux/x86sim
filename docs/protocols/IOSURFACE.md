@@ -195,6 +195,13 @@ alloc = kIOSurfaceAllocSize if given
                     : align64(H*bpr + offset)
 assert alloc != 0 and alloc >= offset + (H-1)*bpr + ((W+ew-1)/ew)*bpe
 ```
+The service advertises 64-byte row alignment and uses a 256-byte default for ordinary allocations.
+For a fresh packed BGRA/RGBA broker allocation with implicit stride, a peer advertising
+`VKMTL_CAP_SURFACE_PITCH` can supply the linear image's measured pitch before publication.
+The service accepts a multiple of 64 covering the texels, preserves a supplied allocation size,
+and verifies that the exported MemoryObject aliases the complete backing file before publishing
+SurfaceState. The fd can include driver padding beyond the logical allocation.
+
 QuartzCore/CoreAnimation mostly passes explicit BytesPerRow/AllocSize/PixelFormat ('BGRA', bpe 4). For planar formats, compute plane offsets sequentially with align64. Plane formats are **[I]**, but the software renderer rarely uses them.
 
 ## 6. Recommended minimal server

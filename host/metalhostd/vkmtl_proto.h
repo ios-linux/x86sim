@@ -15,6 +15,9 @@
 #define VKMTL_CAP_ALLOC_SURFACE 1u
 // Broker appends u64 logical size and u64 page-rounded mapping size. BUF_NEW can reopen the canonical buffer by fd.
 #define VKMTL_CAP_BROKER_SURFACE 2u
+// 48-byte broker request with pitch and mapped zero asks for driver layout.
+// Success returns pitch in reply word 1. Zero logical requests pitch * height; nonzero fixes it. fd size is the mapping length.
+#define VKMTL_CAP_SURFACE_PITCH 4u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 

@@ -197,20 +197,20 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	s->st.planeCount = np;
 	uint64_t alloc = has(props, "IOSurfaceAllocSize") ? num(props, "IOSurfaceAllocSize", 0)
 		: np ? align64(next) : align64((uint64_t)((H + eh - 1) / eh) * bpr + offset);
-	if (!np && H && alloc < offset + (uint64_t)((H + eh - 1) / eh - 1) * bpr + ((W + ew - 1) / ew) * bpe) {
-		free(s);
-		return kIOReturnBadArgument;
-	}
+	bool invalidSize = !np && H && alloc < offset + (uint64_t)((H + eh - 1) / eh - 1) * bpr + ((W + ew - 1) / ew) * bpe;
 	if (!alloc) alloc = 1;  // zero-size surfaces exist (e.g. values-only); give them a page
 	s->st.allocSize = (uint32_t)alloc;
 	size_t pg = (size_t)getpagesize();
 	s->mapsize = (alloc + pg - 1) & ~(pg - 1);
+	bool brokered = !clientShmem && gPending &&
+	    allocateGPUPlane(s, alloc, !has(props, "IOSurfaceBytesPerRow"), has(props, "IOSurfaceAllocSize"));
+	if (!brokered && invalidSize) { free(s); return kIOReturnBadArgument; }
 	if (clientShmem) {
 		void* m = NULL;
 		size_t sz = xpc_shmem_map(clientShmem, &m);
 		if (!sz || sz < alloc) { if (m) munmap(m, sz); free(s); return kIOReturnNoMemory; }
 		s->mem = m; s->mapsize = sz; s->clientMem = true;
-	} else if (!gPending || !allocateGPUPlane(s, alloc)) {
+	} else if (!brokered) {
 		s->mem = mmap(NULL, s->mapsize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 		if (s->mem == MAP_FAILED) { free(s); return kIOReturnNoMemory; }
 	}
@@ -224,7 +224,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
 	*out = s;
 	LOG("create %u: %ux%u '%.4s' bpe %u bpr %u alloc %u planes %u%s\n", s->id, W, H, (char*)&s->st.pixelFormat,
-	    bpe, bpr, s->st.allocSize, np, clientShmem ? " (client memory)" : "");
+	    bpe, s->st.bytesPerRow, s->st.allocSize, np, clientShmem ? " (client memory)" : "");
 	return 0;
 }
 

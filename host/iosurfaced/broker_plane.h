@@ -8,6 +8,7 @@
 static int gpuSocket = -1;
 static uint64_t nextGPUObject = 1;
 static bool incompatibleGPU;
+static bool driverPitch;
 
 static void disconnectGPU(void) {
 	if (gpuSocket >= 0) close(gpuSocket);
@@ -55,6 +56,7 @@ static bool connectGPU(void) {
 	uint32_t nameSize, caps = 0;
 	memcpy(&nameSize, data + 28, 4);
 	if (h.size >= 36 && nameSize <= h.size - 36) memcpy(&caps, data + 32 + nameSize, 4);
+	driverPitch = (caps & VKMTL_CAP_SURFACE_PITCH) != 0;
 	if (caps & VKMTL_CAP_BROKER_SURFACE) return true;
 	incompatibleGPU = true;
 fail:
@@ -67,7 +69,7 @@ static void releaseGPU(uint64_t id) {
 }
 
 // recvmsg must consume the first byte of the reply. A plain read there discards SCM_RIGHTS.
-static bool receivePlane(uint64_t id, int* fd, int32_t* status) {
+static bool receivePlane(uint64_t id, int* fd, int32_t* status, uint32_t* pitch) {
 	vkmtl_hdr h;
 	struct iovec iov = {&h, sizeof(h)};
 	union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int) * 4)]; } control;
@@ -98,6 +100,7 @@ static bool receivePlane(uint64_t id, int* fd, int32_t* status) {
 	    h.op != (VKMTL_TEX_ALLOC_SURFACE | VKMTL_REPLY) || h.seq != id ||
 	    h.size != sizeof(reply) || !transferGPU(reply, sizeof(reply), false)) return false;
 	memcpy(status, reply, sizeof(*status));
+	*pitch = reply[1];
 	return (*status == 0) == (*fd >= 0);
 }
 
@@ -120,14 +123,16 @@ static bool sameBacking(xpc_object_t memory, int fd, size_t bytes) {
 	return same;
 }
 
-static bool allocateGPUPlane(Surf* s, uint64_t logical) {
+static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool fixedSize) {
 	SurfaceState* st = &s->st;
 	uint32_t format = st->pixelFormat == 'BGRA' ? 80 : st->pixelFormat == 'RGBA' ? 70 : 0;
 	uint64_t span = (uint64_t)st->bytesPerRow * st->height;
 	if (!format || !st->width || !st->height || st->planeCount || st->offset || st->bytesPerElement != 4 ||
 	    st->elementWidth != 1 || st->elementHeight != 1 ||
 	    st->bytesPerRow < (uint64_t)st->width * st->bytesPerElement || st->bytesPerRow % st->bytesPerElement ||
-	    logical < span || logical > UINT32_MAX || logical - span >= (size_t)getpagesize() || !connectGPU()) return false;
+	    logical > UINT32_MAX || !connectGPU()) return false;
+	bool negotiate = implicitPitch && driverPitch;
+	if (!negotiate && (logical < span || logical - span >= (size_t)getpagesize())) return false;
 	// llvmpipe lays out an uncompressed 2D image in four-row raster blocks.
 	// Reserve its final partial block before publication. IOSurfaceAllocSize
 	// and the buffer exposed to the client still describe the logical bytes.
@@ -142,17 +147,32 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical) {
 	uint64_t id = nextGPUObject++;
 	struct { uint64_t id; uint32_t w, h, format, usage; uint64_t pitch, logical, mapped; } request =
 	    {id, st->width, st->height, format, 5, st->bytesPerRow, logical, mapped};
+	if (negotiate) {
+		request.pitch = request.mapped = 0;
+		request.logical = fixedSize ? logical : 0;
+	}
+	uint32_t pitch = 0;
 	int fd = -1;
 	int32_t status = -1;
-	if (!sendGPU(VKMTL_TEX_ALLOC_SURFACE, id, &request, sizeof(request)) || !receivePlane(id, &fd, &status)) {
+	if (!sendGPU(VKMTL_TEX_ALLOC_SURFACE, id, &request, sizeof(request)) || !receivePlane(id, &fd, &status, &pitch)) {
 		if (fd >= 0) close(fd);
 		disconnectGPU();
 		return false;
 	}
-	if (status) return false;
+	if (status) return negotiate && allocateGPUPlane(s, logical, false, fixedSize);
 	struct stat info;
 	void* map = MAP_FAILED;
-	if (!fstat(fd, &info) && info.st_size == (off_t)mapped)
+	bool valid = !fstat(fd, &info);
+	if (negotiate) {
+		uint64_t rows = (uint64_t)pitch * st->height;
+		if (!fixedSize) logical = rows;
+		valid = valid && pitch >= (uint64_t)st->width * 4 && !(pitch % 64) &&
+		    logical >= rows && logical - rows < 65536 && logical <= INT32_MAX && info.st_size > 0 && (uint64_t)info.st_size >= logical &&
+		    (uint64_t)info.st_size <= (1ull << 31) && (uint64_t)info.st_size - logical < 65536 &&
+		    !(info.st_size % pg);
+		if (valid) mapped = (size_t)info.st_size;
+	}
+	if (valid && info.st_size == (off_t)mapped)
 		map = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	xpc_object_t memory = map == MAP_FAILED ? NULL : xpc_shmem_create(map, mapped);
 	bool ok = memory && sameBacking(memory, fd, mapped);
@@ -162,6 +182,10 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical) {
 		if (map != MAP_FAILED) munmap(map, mapped);
 		releaseGPU(id);
 		return false;
+	}
+	if (negotiate) {
+		st->bytesPerRow = pitch;
+		st->allocSize = (uint32_t)logical;
 	}
 	s->mapsize = mapped;
 	s->mem = map;

@@ -4,6 +4,7 @@ pub const REPLY: u32 = 0x8000_0000;
 
 pub const CAP_ALLOC_SURFACE: u32 = 1;
 pub const CAP_BROKER_SURFACE: u32 = 2;
+pub const CAP_SURFACE_PITCH: u32 = 4;
 
 pub const HELLO: u32 = 1;
 pub const BUF_NEW: u32 = 2;

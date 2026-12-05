@@ -61,10 +61,19 @@ struct Plane {
     pitch: u64,
     logical: Option<u64>,
     length: usize,
+    negotiated: bool,
 }
 
 impl Plane {
+    #[cfg(test)]
     fn decode(payload: &[u8]) -> Res<Self> {
+        Self::decode_with_layout(payload, |_| None)
+    }
+
+    fn decode_with_layout(
+        payload: &[u8],
+        layout: impl FnOnce(&TextureDescriptor) -> Option<(u64, u64)>,
+    ) -> Res<Self> {
         let mut r = Rd::new(payload);
         let id = r.u64();
         let (width, height, format, usage) = (r.u32(), r.u32(), r.u32(), r.u32());
@@ -75,15 +84,35 @@ impl Plane {
             return Err("invalid surface allocation request".into());
         }
         let format = PixelFormat::try_from(format).map_err(err("surface format"))?;
-        if !matches!(format, PixelFormat::RGBA8Unorm | PixelFormat::BGRA8Unorm)
-            || pitch < u64::from(width) * 4
-            || pitch % 4 != 0
-        {
+        if !matches!(format, PixelFormat::RGBA8Unorm | PixelFormat::BGRA8Unorm) {
             return Err("unsupported surface layout".into());
         }
         let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
         desc.storage_mode = StorageMode::Shared;
         desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
+        let negotiated = pitch == 0 && sizes.is_some_and(|(_, mapped)| mapped == 0);
+        let (pitch, sizes) = if negotiated {
+            let (pitch, required) = layout(&desc).ok_or("no external linear surface layout")?;
+            if pitch > i32::MAX as u64 || pitch % 64 != 0 {
+                return Err("driver pitch violates IOSurface limits".into());
+            }
+            let rows = pitch.checked_mul(height.into()).ok_or("surface size overflow")?;
+            let logical = match sizes {
+                Some((fixed, _)) if fixed != 0 => fixed,
+                _ => rows,
+            };
+            if logical < rows || logical > i32::MAX as u64 {
+                return Err("driver layout exceeds IOSurface length".into());
+            }
+            let mapped = required.max(logical).checked_next_multiple_of(PAGE)
+                .ok_or("surface size overflow")?;
+            (pitch, Some((logical, mapped)))
+        } else {
+            (pitch, sizes)
+        };
+        if pitch < u64::from(width) * 4 || pitch % 4 != 0 {
+            return Err("unsupported surface pitch".into());
+        }
         let span = pitch
             .checked_mul(height.into())
             .ok_or("surface size exceeds buffer limit")?;
@@ -104,13 +133,16 @@ impl Plane {
             pitch,
             logical: sizes.map(|(bytes, _)| bytes),
             length: mapped as usize,
+            negotiated,
         })
     }
 }
 
 impl State {
-    pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File)> {
-        let Plane { id, desc, pitch, logical, length } = Plane::decode(payload)?;
+    pub(super) fn alloc_surface(&mut self, payload: &[u8]) -> Res<(u64, File, u32)> {
+        let Plane { id, desc, pitch, logical, length, negotiated } = Plane::decode_with_layout(
+            payload, |desc| self.device.unpublished_surface_layout(desc),
+        )?;
         let mapped = length as u64;
         let bytes = logical.unwrap_or(mapped);
         if self.objs.contains_key(&id) {
@@ -182,8 +214,12 @@ impl State {
         };
         let t = self.indexed(id, desc.pixel_format, desc.usage, |_, index| {
             // SAFETY: this request made the entire allocation. No fd, buffer id or image has escaped.
-            unsafe { buf.new_unpublished_surface_texture(&desc, index, pitch) }
-                .map_err(err("surface texture"))
+            let texture = unsafe { buf.new_unpublished_surface_texture(&desc, index, pitch) }
+                .map_err(err("surface texture"))?;
+            if negotiated && !texture.host_reads() {
+                return Err("driver layout could not bind shared pages".into());
+            }
+            Ok(texture)
         })?;
         // The initial transition has retired. Initialize even the page-rounded tail before export.
         unsafe { map.base.write_bytes(0, length) };
@@ -203,7 +239,9 @@ impl State {
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
         crate::bufstate::imported(false);
-        Ok((rid, file))
+        // Legacy requests reserve reply word 1 as zero.
+        let reply_pitch = if negotiated { pitch as u32 } else { 0 };
+        Ok((rid, file, reply_pitch))
     }
 }
 
@@ -212,11 +250,11 @@ impl State {
 pub(super) fn send_reply(
     stream: &mut UnixStream,
     seq: u64,
-    result: Res<(u64, File)>,
+    result: Res<(u64, File, u32)>,
 ) -> io::Result<()> {
     let mut w = Wr::default();
     w.u32(TEX_ALLOC_SURFACE | REPLY).u32(16).u64(seq);
-    let (rid, file) = match result {
+    let (rid, file, pitch) = match result {
         Ok(pair) => pair,
         Err(reason) => {
             eprintln!("mtlvk: TEX_ALLOC_SURFACE: {reason}");
@@ -224,7 +262,7 @@ pub(super) fn send_reply(
             return stream.write_all(&w.0);
         }
     };
-    w.i32(0).u32(0).u64(rid);
+    w.i32(0).u32(pitch).u64(rid);
     let mut iov = libc::iovec {
         iov_base: w.0.as_mut_ptr().cast(),
         iov_len: w.0.len(),
@@ -335,6 +373,55 @@ mod tests {
     }
 
     #[test]
+    fn driver_pitch_requires_an_implicit_broker_layout() {
+        let mut w = Wr::default();
+        w.u64(1).u32(804).u32(968).u32(80).u32(5).u64(0).u64(0).u64(0);
+        let decode = |pitch, required| Plane::decode_with_layout(&w.0, |_| Some((pitch, required)));
+        let plane = decode(3264, 3264 * 968).unwrap();
+        assert_eq!(plane.logical, Some(3264 * 968));
+        for pitch in [0, 3200, 3216, 1 << 32] {
+            assert!(decode(pitch, 0).is_err());
+        }
+        assert!(decode(3264, u64::MAX).is_err());
+        let fixed = 3264u64 * 968 + 64;
+        w.0[32..40].copy_from_slice(&fixed.to_le_bytes());
+        assert_eq!(Plane::decode_with_layout(&w.0, |_| Some((3264, 0))).unwrap().logical, Some(fixed));
+        w.0[40] = 1;
+        assert!(Plane::decode_with_layout(&w.0, |_| panic!()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD with coherent host imports"]
+    fn negotiated_compose_surfaces_are_direct() {
+        let (device, _) = crate::open_device().unwrap();
+        let mut state = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        for (id, w, h) in [(1, 804, 1556), (2, 804, 1748), (3, 804, 968), (4, 1206, 2622)] {
+            let mut request = Wr::default();
+            request.u64(id).u32(w).u32(h).u32(80).u32(5).u64(0).u64(0).u64(0);
+            let before = device.counters().metrics();
+            let (_, fd, pitch) = state.alloc_surface(&request.0).unwrap();
+            let after = device.counters().metrics();
+            assert_eq!(after.fresh_host_textures - before.fresh_host_textures, 1);
+            assert_eq!(after.unpublished_textures_staged, before.unpublished_textures_staged);
+            let bytes = u64::from(pitch) * u64::from(h);
+            assert_eq!(state.broker_planes[&id].buffer.length(), bytes);
+            assert!(pitch >= 4 * w && pitch % 64 == 0 && fd.metadata().unwrap().len() >= bytes);
+
+            let mut client = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+            let mut buffer = Wr::default();
+            buffer.u64(10).u64(bytes).u64(0).u64(0).u32(1).u32(1);
+            let reply = client.handle(BUF_NEW, &buffer.0, Some(fd.into())).unwrap();
+            assert_eq!(reply.len(), 20);
+            let mut texture = Wr::default();
+            texture.u64(11).u64(10).u32(2).u32(80).u64(w.into()).u64(h.into()).u64(1)
+                .u32(1).u32(1).u64(1).u64(0).u64(1).u32(0x05040302).u32(1)
+                .u64(0).u64(pitch.into()).u32(1).u32(0).u32(1);
+            assert_eq!(client.handle(TEX_NEW_BUF, &texture.0, None).unwrap()[0], 0);
+            assert!(Arc::ptr_eq(&client.broker_planes[&11], &state.broker_planes[&id]));
+        }
+    }
+
+    #[test]
     #[ignore = "requires the qualification lavapipe ICD with coherent host imports"]
     fn lavapipe_publishes_initialized_direct_and_staged_planes() {
         use std::os::unix::fs::FileExt;
@@ -352,7 +439,7 @@ mod tests {
                 w.u64(pitch * 8).u64(length as u64);
             }
             let before = device.counters().metrics();
-            let (_, file) = state.alloc_surface(&w.0).unwrap();
+            let (_, file, _) = state.alloc_surface(&w.0).unwrap();
             let after = device.counters().metrics();
             assert_eq!(
                 after.fresh_host_textures - before.fresh_host_textures,
@@ -380,7 +467,7 @@ mod tests {
         let mut metal = State::new(device, Arc::new(|_, _, _| {})).unwrap();
         let mut request = Wr::default();
         request.u64(1).u32(64).u32(8).u32(80).u32(5).u64(256).u64(2048).u64(4096);
-        let (_, file) = broker.alloc_surface(&request.0).unwrap();
+        let (_, file, _) = broker.alloc_surface(&request.0).unwrap();
         let pattern: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         file.write_all_at(&pattern, 0).unwrap();
 
@@ -423,7 +510,7 @@ mod tests {
         let (mut tx, mut rx) = UnixStream::pair().unwrap();
         for success in [false, true] {
             let result = if success {
-                Ok((42, File::open("/dev/null").unwrap()))
+                Ok((42, File::open("/dev/null").unwrap(), 3264))
             } else {
                 Err("unsupported".into())
             };
@@ -441,7 +528,7 @@ mod tests {
             let mut b = Rd::new(&body);
             assert_eq!(
                 (b.i32(), b.u32(), b.u64()),
-                if success { (0, 0, 42) } else { (-1, 0, 0) }
+                if success { (0, 3264, 42) } else { (-1, 0, 0) }
             );
         }
     }
