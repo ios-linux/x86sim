@@ -9,7 +9,8 @@
 //!
 //! iOS 27 launches apps built with its SDK only with the scene life cycle: an app names its scene delegate in
 //! info-plist; tao 0.37+ (Tauri 2.12) has TaoSceneDelegate to name; older tao (Dioxus 0.7) and winit before 0.31 (Bevy)
-//! make windows the old way, so RustSceneAdapter (tools/dev/rust/scene-adapter.m) attaches them to the scene.
+//! make windows the old way, so RustSceneAdapter (tools/dev/rust/scene-adapter.m) attaches them to the scene, and
+//! holds the library's launch handling until the scene connects (a window sized without a scene is sized 0x0).
 //!
 //! Tauri 2 apps (what `tauri ios build` and its Xcode project do): the crate's staticlib linked with a main() that
 //! calls start_app, tauri's Swift half (mobile/ios-api) built with Linux Swift for the iOS triple, the frontend built

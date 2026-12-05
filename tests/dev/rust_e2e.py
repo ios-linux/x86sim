@@ -8,8 +8,9 @@ ld64.lld, the .app around the binary), installs and launches it; then the app's 
            "Tap me" turns "Taps: 0" into "Taps: 1".
   tauri    tauri-hello: Tauri 2 (tao + WKWebView, Tauri's Swift half built with Linux Swift). The page's
            heading is in the snapshot; tapping "Greet" calls the Rust command, whose answer appears on the page.
-  dioxus   dioxus-hello: Dioxus mobile (tao + WKWebView, no dx). "Dioxus on x86Sim" in the snapshot; a
-           tap on "Count" turns "Count: 0" into "Count: 1".
+  dioxus   dioxus-hello: Dioxus mobile (tao 0.34 + WKWebView, the scene adapter, no dx). "Dioxus on x86Sim" in the
+           snapshot; a tap on "Count" turns "Count: 0" into "Count: 1".
+           Both: the web view fills the screen (a window sized before it had a scene left it a strip).
   bevy     bevy-hello: Bevy 0.20 (winit 0.30 + wgpu on Metal, the scene adapter). No accessibility: the
            snapshot reads "Bevy on x86Sim" by OCR; a tap on "Taps: 0" (found by OCR) turns it into "Taps: 1".
 
@@ -30,12 +31,12 @@ from mcp_e2e import Mcp  # noqa: E402
 
 SAMPLES_DIR = os.path.join(ROOT, "tests/dev/samples")
 
-# name: (sample dir, text that shows the UI is up, what to tap, the text the tap brings, use OCR)
+# name: (sample dir, text that shows the UI is up, what to tap, the text the tap brings, use OCR, its UI is a web view)
 SAMPLES = {
-    "hello": ("rust/hello-uikit", "Hello from Rust", "Tap me", "Taps: 1", False),
-    "tauri": ("rust/tauri-hello", "Tauri on x86Sim", "Greet", "Hello from Rust, x86Sim!", False),
-    "dioxus": ("rust/dioxus-hello", "Dioxus on x86Sim", "Count", "Count: 1", False),
-    "bevy": ("rust/bevy-hello", "Bevy on x86Sim", "Taps: 0", "Taps: 1", True),
+    "hello": ("rust/hello-uikit", "Hello from Rust", "Tap me", "Taps: 1", False, False),
+    "tauri": ("rust/tauri-hello", "Tauri on x86Sim", "Greet", "Hello from Rust, x86Sim!", False, True),
+    "dioxus": ("rust/dioxus-hello", "Dioxus on x86Sim", "Count", "Count: 1", False, True),
+    "bevy": ("rust/bevy-hello", "Bevy on x86Sim", "Taps: 0", "Taps: 1", True, False),
 }
 
 
@@ -56,28 +57,34 @@ class Run:
         return None
 
     def labels(self, ocr):
+        """(the snapshot's text, each element's label and value, the snapshot)"""
         text, st, err, _ = self.m.call("snapshot", json=True, ocr=ocr)
         if err:
-            return text, []
-        return text, [(e.get("label") or "") + " " + (e.get("value") or "") for e in (st or {}).get("elements", [])]
+            return text, [], {}
+        return text, [(e.get("label") or "") + " " + (e.get("value") or "") for e in (st or {}).get("elements", [])], st or {}
 
     def sample(self, name):
-        rel, up, tap, after, ocr = SAMPLES[name]
+        rel, up, tap, after, ocr, web = SAMPLES[name]
         proj = os.path.join(SAMPLES_DIR, rel)
         t0 = time.monotonic()
         text, st, err, dt = self.m.call("dev_run", project=proj)
         if not self.check(f"{name}: built on Linux, installed and launched", not err, "%.0f s: %s" % (dt, text[-600:].replace("\n", " | "))):
             return
         self.m.call("wait_for", target=up, timeout=120)
-        snap, lab = self.labels(ocr)
+        snap, lab, st = self.labels(ocr)
         # OCR may get the case of a letter wrong ("Bevy On x86Sim")
         seen = (lambda l: up.lower() in l.lower()) if ocr else (lambda l: up in l)
         self.check(f"{name}: the snapshot shows its UI", any(seen(l) for l in lab), "%r in %s" % (up, [l for l in lab if l.strip()][:12]))
+        if web:
+            views = [e["frame"] for e in st.get("elements", []) if e.get("role") == "webview"]
+            full = [0, 0] + list(st.get("screen") or [])
+            fills = len(full) == 4 and any(all(abs(a - b) <= 1 for a, b in zip(f, full)) for f in views)
+            self.check(f"{name}: the web view fills the screen", fills, "web view %s, screen %s" % (views, full[2:]))
         text, _, err, _ = self.m.call("tap", target=tap)
         self.check(f"{name}: tap {tap!r}", not err, text[:200].replace("\n", " | "))
         text, _, err, _ = self.m.call("wait_for", target=after, timeout=30)
         if err:
-            _, lab = self.labels(ocr)
+            _, lab, _ = self.labels(ocr)
             err = not any(after in l for l in lab)
         self.check(f"{name}: the tap changed the app ({after!r})", not err, "%.0f s total" % (time.monotonic() - t0))
 
