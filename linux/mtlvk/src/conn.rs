@@ -21,7 +21,7 @@ use metal2vulkan_runtime::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
@@ -2538,16 +2538,33 @@ fn payload_storage<'a>(cached: &'a mut Vec<u8>, temporary: &'a mut Vec<u8>, size
     &mut cached[..size]
 }
 
+// Caller holds the connection writer across the complete frame, including short writes.
+fn write_frame(writer: &mut impl Write, op: u32, seq: u64, payload: &[u8]) -> io::Result<()> {
+    let mut header = [0; 16];
+    header[..4].copy_from_slice(&op.to_le_bytes());
+    header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    header[8..].copy_from_slice(&seq.to_le_bytes());
+    if payload.is_empty() {
+        return writer.write_all(&header);
+    }
+    let mut parts = [IoSlice::new(&header), IoSlice::new(payload)];
+    let mut pending = &mut parts[..];
+    while !pending.is_empty() {
+        match writer.write_vectored(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn serve(n: usize, device: Device, stream: UnixStream) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let event_writer = writer.clone();
     let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
-        let mut m = Vec::with_capacity(16 + payload.len());
-        m.extend_from_slice(&op.to_le_bytes());
-        m.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        m.extend_from_slice(&seq.to_le_bytes());
-        m.extend_from_slice(&payload);
-        let _ = event_writer.lock().unwrap().write_all(&m);
+        let _ = write_frame(&mut *event_writer.lock().unwrap(), op, seq, &payload);
     });
     let mut state = match State::new(device, out.clone()) {
         Ok(s) => s,
@@ -3069,6 +3086,56 @@ pub fn selftest_compute(device: &Device, metallib: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_frame_writes_original_payload_and_resumes_short_writes() {
+        struct ShortWriter<'a> {
+            body: &'a [u8],
+            bytes: Vec<u8>,
+            limit: usize,
+            calls: usize,
+        }
+
+        impl Write for ShortWriter<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("expected vectored frame")
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    assert_eq!(parts.len(), 2);
+                    assert_eq!(parts[1].as_ptr(), self.body.as_ptr());
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let start = self.bytes.len();
+                for part in parts {
+                    let n = part.len().min(self.limit - (self.bytes.len() - start));
+                    self.bytes.extend_from_slice(&part[..n]);
+                }
+                Ok(self.bytes.len() - start)
+            }
+        }
+
+        let body = [20, 21, 22, 23];
+        let op = 0x04030201;
+        let seq = 0x100f0e0d0c0b0a09;
+        for limit in [1, 15, 16, 17, 20] {
+            let mut writer = ShortWriter { body: &body, bytes: Vec::new(), limit, calls: 0 };
+            write_frame(&mut writer, op, seq, &body).unwrap();
+            assert_eq!(writer.bytes, [1, 2, 3, 4, 4, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23]);
+            if limit == 20 {
+                assert_eq!(writer.calls, 2); // interruption followed by one successful write
+            }
+        }
+        let mut stalled = ShortWriter { body: &body, bytes: Vec::new(), limit: 0, calls: 0 };
+        assert_eq!(write_frame(&mut stalled, op, seq, &body).unwrap_err().kind(), io::ErrorKind::WriteZero);
+        let mut empty = Vec::new();
+        write_frame(&mut empty, op, seq, &[]).unwrap();
+        assert_eq!(empty, [1, 2, 3, 4, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16]);
+    }
 
     #[test]
     fn payload_storage_reuses_only_the_announced_prefix() {
