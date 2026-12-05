@@ -340,6 +340,29 @@ thread_local! {
     static BOUND: RefCell<HashMap<(u32, u32), (u64, u64)>> = RefCell::new(HashMap::new());
     static SAMPLED: RefCell<Vec<(Texture, u64)>> = const { RefCell::new(Vec::new()) };
 }
+
+/// x86Sim perf: BOUND (the render buffer bindings) is read only at a draw while SAMPLED_MATCH is set, which only
+/// MTLVK_DUMP_SAMPLED_BY does: without that knob no binding is noted. Every buffer bind of every pass hashed an insert
+/// into it for a debug dump nobody asked for.
+fn bound_set(track: bool, stage: u32, index: u32, b: u64, off: u64) {
+    if track {
+        BOUND.with(|m| {
+            m.borrow_mut().insert((stage, index), (b, off));
+        });
+    }
+}
+
+/// The new offset of a binding [`bound_set`] noted (setVertexBufferOffset: / setFragmentBufferOffset:).
+fn bound_offset(track: bool, stage: u32, index: u32, off: u64) {
+    if track {
+        BOUND.with(|m| {
+            if let Some(e) = m.borrow_mut().get_mut(&(stage, index)) {
+                e.1 = off;
+            }
+        });
+    }
+}
+
 static DUMP_T0: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 
 /// x86Sim debug knobs, read once (several are looked at for every command).
@@ -2339,9 +2362,7 @@ impl State {
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
-                BOUND.with(|m| {
-                    m.borrow_mut().insert((stage, index), (b, off));
-                });
+                bound_set(KNOBS.dump_sampled_by.is_some(), stage, index, b, off);
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   buffer {b:#x} +{off} stage {stage} index {index}");
                 }
@@ -2359,11 +2380,7 @@ impl State {
             }
             C_RE_BUFFER_OFFSET => {
                 let (off, stage, index) = (c.u64(), c.u32(), c.u32());
-                BOUND.with(|m| {
-                    if let Some(e) = m.borrow_mut().get_mut(&(stage, index)) {
-                        e.1 = off;
-                    }
-                });
+                bound_offset(KNOBS.dump_sampled_by.is_some(), stage, index, off);
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   buffer offset +{off} stage {stage} index {index}");
                 }
@@ -3442,5 +3459,19 @@ mod tests {
         idx.release_unused_index(IndexClass::Texture, b);
         assert_eq!(idx.take_ready(IndexClass::Texture), Some(b));
         idx.end_flight(e1);
+    }
+
+    /// Without MTLVK_DUMP_SAMPLED_BY no render buffer binding is noted; with it BOUND keeps each one and its offset.
+    #[test]
+    fn render_buffer_bindings_are_noted_only_for_the_sampled_by_dump() {
+        BOUND.with(|m| m.borrow_mut().clear());
+        bound_set(false, 0, 1, 0xb0, 16);
+        bound_offset(false, 0, 1, 32);
+        assert!(BOUND.with(|m| m.borrow().is_empty()));
+        bound_set(true, 1, 2, 0xb1, 8);
+        bound_offset(true, 1, 2, 64);
+        // an offset for a slot never bound notes nothing
+        bound_offset(true, 0, 9, 4);
+        assert_eq!(BOUND.with(|m| m.borrow().clone()), HashMap::from([((1, 2), (0xb1, 64))]));
     }
 }

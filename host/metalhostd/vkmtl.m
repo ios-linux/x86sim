@@ -788,7 +788,7 @@ static void vk_check_all_listeners(void) {
 // ---------------------------------------------------------------------------------------------------------
 // Command queues, buffers, encoders
 
-@class VKMTLCommandBuffer;
+@class VKMTLCommandBuffer, VKMTLRenderCommandEncoder;
 @interface VKMTLCommandQueue : VKMTLObject {
 @public
 	NSUInteger _max;
@@ -819,15 +819,24 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	pthread_mutex_t _lock;
 	pthread_cond_t _cond;
 	NSMutableArray* _keep;     // resources used (retained until completion, like retainedReferences)
+	wb_recent _kept;           // x86Sim: the last few objects put in _keep (one bound again adds nothing: see -keep:)
 	uint32_t* _surfs; uint32_t _nsurfs;  // IOSurfaces under textures in _keep: their implicit-sync counts (see vk_pending)
 	VKMTLCommandBuffer* _onext;           // the queue's enqueue order (VKMTLCommandQueue _ohead), under its _olock
 	BOOL _enqueued, _ready;               // in that order / committed, waiting for the ones enqueued before it
+	// x86Sim: the render encoder recording straight into _cmds (unretained: it retains this command buffer; nil: none)
+	// and where its C_RENDER_PASS is (see -vkOpenPass:pass:)
+	VKMTLRenderCommandEncoder* _openPass;
+	wb_pass _openAt;
 }
 - (void)vkSend;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
 - (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n;
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count;
 - (void)keep:(id)o;
+- (BOOL)vkOpenPass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p;
+- (void)vkClosePass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p;
+- (void)vkDetachPass;
+- (void)vkDropPass:(VKMTLRenderCommandEncoder*)e;
 @end
 
 static NSMutableDictionary* g_inflight; // @(cb id) -> VKMTLCommandBuffer
@@ -1339,14 +1348,19 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 - (void)dealloc { vk_send(VKMTL_OBJ_DEL, &_vkid, 8); [super dealloc]; }
 @end
 
-// The encoder records into its own list; endEncoding sends the pass (with the store actions known by then), the
-// list, and RE_END to the command buffer.
+// x86Sim: the encoder records straight into its command buffer's list, after a C_RENDER_PASS reserved where it begins;
+// endEncoding writes the pass (with the store actions known by then) over that reservation and adds RE_END. A list of
+// its own (_rc) took every render command once more: grown by realloc as the pass went on and then copied whole into
+// the command buffer's. It is still the encoder's list when anything else reaches the command buffer before
+// endEncoding (Metal forbids it): -[VKMTLCommandBuffer vkDetachPass] moves the pass there, and endEncoding sends it as
+// before (the pass, that list, RE_END).
 @interface VKMTLRenderCommandEncoder : VKMTLEncoder {
 @public
 	vkmtl_pass _pass;
 	wbuf _rc;
 	uint32_t _rcount;
 	BOOL _ended;
+	BOOL _inPlace;                // recording into _cb's list (its _openPass); NO: into _rc
 	id<MTLBuffer> _vis;           // Platforms 2: the pass's visibilityResultBuffer
 	NSMutableIndexSet* _visOffsets;  // offsets a draw's visibility query writes
 }
@@ -1378,13 +1392,18 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	_pass.renderTargetWidth = p.renderTargetWidth; _pass.renderTargetHeight = p.renderTargetHeight;
 	_pass.renderTargetArrayLength = p.renderTargetArrayLength; _pass.defaultRasterSampleCount = p.defaultRasterSampleCount;
 	_vis = [p.visibilityResultBuffer retain];
+	_inPlace = [cb vkOpenPass:self pass:&_pass];
 	return self;
 }
-- (void)dealloc { free(_rc.p); [_vis release]; [_visOffsets release]; [super dealloc]; }
-// x86Sim: one command, its fixed fields (prefix) and the caller's bytes (body) written into the list in one copy each
+- (void)dealloc {
+	if (_inPlace) [_cb vkDropPass:self];  // released without endEncoding: nothing of the pass is sent, as before
+	free(_rc.p); [_vis release]; [_visOffsets release]; [super dealloc];
+}
+// x86Sim: one command, its fixed fields (prefix) and the caller's bytes (body) written into the list in one copy each:
+// the command buffer's own list while the pass is in place there, else the encoder's
 - (void)cmd:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
-	if (wb_cmd(&_rc, kind, p, pn, d, n) < 0) { VKLOG("render command %u: %zu bytes do not fit a command", kind, n); return; }
-	_rcount++;
+	if (wb_cmd(_inPlace ? &_cb->_cmds : &_rc, kind, p, pn, d, n) < 0) { VKLOG("render command %u: %zu bytes do not fit a command", kind, n); return; }
+	if (_inPlace) _cb->_count++; else _rcount++;
 }
 - (void)cmd:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self cmd:kind prefix:d size:n body:NULL length:0]; }
 - (void)endEncoding {
@@ -1396,9 +1415,15 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	all[VKMTL_MAX_COLOR] = &_pass.depth; all[VKMTL_MAX_COLOR + 1] = &_pass.stencil;
 	for (int i = 0; i < VKMTL_MAX_COLOR + 2; i++)
 		if (all[i]->storeAction == MTLStoreActionUnknown) all[i]->storeAction = all[i]->resolveTexture ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
-	[_cb addCommand:VKMTL_C_RENDER_PASS data:&_pass size:sizeof(_pass)];
-	[_cb appendCommands:_rc.p size:_rc.n count:_rcount];
-	[_cb addCommand:VKMTL_C_RE_END data:NULL size:0];
+	if (_inPlace) {
+		// the pass's commands are in the command buffer's list already: the final pass over its C_RENDER_PASS, then RE_END
+		_inPlace = NO;
+		[_cb vkClosePass:self pass:&_pass];
+	} else {
+		[_cb addCommand:VKMTL_C_RENDER_PASS data:&_pass size:sizeof(_pass)];
+		[_cb appendCommands:_rc.p size:_rc.n count:_rcount];
+		[_cb addCommand:VKMTL_C_RE_END data:NULL size:0];
+	}
 	// Platforms 2: occlusion queries answer "visible". Visibility results are not carried to mtlvk, and the buffer was
 	// left as it was: RealityKit's occlusion culling read stale results and dropped whole meshes at random each frame
 	// (visionOS's room flickered: no walls in one frame, no furniture in the next). Every queried draw now reports
@@ -1654,16 +1679,53 @@ static _Atomic uint32_t* vk_pending(void) {
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
 }
-- (void)keep:(id)o { if (o) [_keep addObject:o]; }
+// x86Sim: an object bound again (the pass's pipeline and buffers at every draw, ...) is in _keep already: added once, not
+// retained and released again for each bind, and walked once by -vkSend. Every pointer in _kept is retained by _keep
+// until -finishWithStatus: empties both, so none is freed (and its address reused) while it is there.
+- (void)keep:(id)o { if (o && !wb_recent_note(&_kept, (const void*)o)) [_keep addObject:o]; }
 // x86Sim: {u32 kind, u32 size, prefix, body} reserved once at the end of the list and filled in place
 - (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
+	if (_openPass) [self vkDetachPass];
 	if (wb_cmd(&_cmds, kind, p, pn, d, n) < 0) { VKLOG("command %u: %zu bytes do not fit a command", kind, n); return; }
 	_count++;
 }
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self addCommand:kind prefix:d size:n body:NULL length:0]; }
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count {
+	if (_openPass) [self vkDetachPass];
 	if (n) wb_put(&_cmds, d, n);
 	_count += count;
+}
+// x86Sim: render encoder e begins: its C_RENDER_PASS is reserved at the end of the list and its commands follow it in
+// place (VKMTLRenderCommandEncoder). NO when this command buffer is committed already (Metal forbids it): the encoder
+// keeps a list of its own, which goes nowhere, as before.
+- (BOOL)vkOpenPass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p {
+	if (_status >= MTLCommandBufferStatusCommitted) return NO;
+	if (_openPass) [self vkDetachPass];
+	_openAt = wb_pass_open(&_cmds, &_count, p, (uint32_t)sizeof(*p));
+	_openPass = e;
+	return YES;
+}
+// e's endEncoding: its final pass (the store actions set late) over the reservation, and RE_END
+- (void)vkClosePass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p {
+	if (_openPass != e) return;
+	wb_pass_patch(&_cmds, _openAt, p, (uint32_t)sizeof(*p));
+	_openPass = nil;
+	[self addCommand:VKMTL_C_RE_END data:NULL size:0];
+}
+// Something else reached the list before the open pass's endEncoding (another encoder's or this command buffer's
+// command, its commit): the pass's commands go to the encoder's own list, which its endEncoding sends as before
+- (void)vkDetachPass {
+	VKMTLRenderCommandEncoder* e = _openPass;
+	if (!e) return;
+	_openPass = nil;
+	e->_inPlace = NO;
+	wb_pass_detach(&_cmds, &_count, _openAt, (uint32_t)sizeof(vkmtl_pass), &e->_rc, &e->_rcount);
+}
+// The open pass's encoder was released without endEncoding: none of it is sent
+- (void)vkDropPass:(VKMTLRenderCommandEncoder*)e {
+	if (_openPass != e) return;
+	_openPass = nil;
+	wb_pass_detach(&_cmds, &_count, _openAt, (uint32_t)sizeof(vkmtl_pass), NULL, NULL);
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)g_device; }
 - (id<MTLCommandQueue>)commandQueue { return (id<MTLCommandQueue>)_queue; }
@@ -1721,6 +1783,8 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)commit {
 	if (_status >= MTLCommandBufferStatusCommitted) { VKLOG("command buffer committed twice"); return; }
+	// x86Sim: a render encoder not ended yet is not sent (it was in a list of its own until its endEncoding)
+	if (_openPass) [self vkDetachPass];
 	_status = MTLCommandBufferStatusCommitted;
 	pthread_mutex_lock(&g_inflight_lock);
 	if (!g_inflight) g_inflight = [[NSMutableDictionary alloc] init];
@@ -1791,6 +1855,7 @@ static _Atomic uint32_t* vk_pending(void) {
 	free(_surfs); _surfs = NULL; _nsurfs = 0;
 	for (MTLCommandBufferHandler h in done) h((id<MTLCommandBuffer>)self);
 	[done release];
+	wb_recent_clear(&_kept);  // before _keep lets go of the objects it points to
 	[_keep removeAllObjects];
 	pthread_mutex_lock(&_lock);
 	pthread_cond_broadcast(&_cond);

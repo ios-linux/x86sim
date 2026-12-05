@@ -37,4 +37,49 @@ static inline int wb_cmd(wbuf* b, uint32_t kind, const void* prefix, uint32_t pr
 	if (body_size) memcpy(w + 8 + prefix_size, body, body_size);
 	return 0;
 }
+
+// x86Sim: a render pass recorded straight into its command buffer's list. Where the encoder begins, its C_RENDER_PASS
+// command is reserved (the pass as known then) and its commands follow in place; at endEncoding the final pass (the
+// store actions set late) goes over the reservation, found by offset since the list moves as it grows. There is no
+// list of the pass's own to grow by realloc and then copy whole into the command buffer's.
+typedef struct { size_t at; uint32_t count; } wb_pass;  // the C_RENDER_PASS command's offset; the list's count before it
+
+// Reserves the C_RENDER_PASS command (pass_size bytes of pass) at the end of b, counted in *count.
+static inline wb_pass wb_pass_open(wbuf* b, uint32_t* count, const void* pass, uint32_t pass_size) {
+	wb_pass at = { b->n, *count };
+	(void)wb_cmd(b, VKMTL_C_RENDER_PASS, pass, pass_size, NULL, 0);  // cannot fail: no body
+	(*count)++;
+	return at;
+}
+// The final pass over the reservation.
+static inline void wb_pass_patch(wbuf* b, wb_pass at, const void* pass, uint32_t pass_size) {
+	memcpy(b->p + at.at + 8, pass, pass_size);
+}
+// Takes the pass out of b (b and *count are as before wb_pass_open). Its commands (those after its C_RENDER_PASS) go to
+// the end of out and their number onto *out_count; with out NULL they are dropped.
+static inline void wb_pass_detach(wbuf* b, uint32_t* count, wb_pass at, uint32_t pass_size, wbuf* out, uint32_t* out_count) {
+	size_t body = at.at + 8 + pass_size;
+	if (out) {
+		wb_put(out, b->p + body, b->n - body);
+		*out_count += *count - at.count - 1;
+	}
+	b->n = at.at;
+	*count = at.count;
+}
+
+// x86Sim: the last few distinct objects a command buffer kept for its commands (VKMTLCommandBuffer _keep). Apps bind the
+// same pipeline, buffers and textures draw after draw, and each bind put the object in _keep once more: a retain then, a
+// release at completion and one more entry for -vkSend to walk. p is never NULL.
+#define WB_RECENT 8
+typedef struct { const void* p[WB_RECENT]; uint32_t next; } wb_recent;
+
+// 1 when p is among the last noted (nothing changes); otherwise p is noted over the oldest and the answer is 0.
+static inline int wb_recent_note(wb_recent* r, const void* p) {
+	for (uint32_t i = 0; i < WB_RECENT; i++)
+		if (r->p[i] == p) return 1;
+	r->p[r->next] = p;
+	r->next = (r->next + 1) % WB_RECENT;
+	return 0;
+}
+static inline void wb_recent_clear(wb_recent* r) { memset(r, 0, sizeof(*r)); }
 #endif
