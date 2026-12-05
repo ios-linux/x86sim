@@ -2521,6 +2521,23 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
     format!("pid {} {prog}", cred.pid)
 }
 
+// Keep ordinary command streams warm without pinning a connection's largest texture upload.
+const RETAIN_PAYLOAD: usize = 256 * 1024;
+
+fn payload_storage<'a>(cached: &'a mut Vec<u8>, temporary: &'a mut Vec<u8>, size: usize) -> &'a mut [u8] {
+    if size > RETAIN_PAYLOAD {
+        *temporary = vec![0; size];
+        return temporary.as_mut_slice();
+    }
+    if size > cached.capacity() {
+        cached.reserve_exact(size.next_power_of_two() - cached.len());
+    }
+    if size > cached.len() {
+        cached.resize(size, 0);
+    }
+    &mut cached[..size]
+}
+
 pub fn serve(n: usize, device: Device, stream: UnixStream) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let event_writer = writer.clone();
@@ -2543,6 +2560,7 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     let fd = stream.as_raw_fd();
     state.peer = peer_of(fd);
     let mut reader = &stream;
+    let mut cached = Vec::new();
     eprintln!("mtlvk: conn{n}: connected");
     loop {
         let (hdr, passed) = match recv_header(fd) {
@@ -2555,28 +2573,29 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
         let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let mut payload = vec![0u8; size];
-        if reader.read_exact(&mut payload).is_err() {
+        // SAFETY: recvmsg gave us this fd; close it even if the body is truncated.
+        let passed = passed.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+        let mut temporary = Vec::new();
+        let payload = payload_storage(&mut cached, &mut temporary, size);
+        if reader.read_exact(payload).is_err() {
             eprintln!("mtlvk: conn{n}: truncated message");
             return;
         }
         if state.log {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
         }
-        // SAFETY: recvmsg gave us this fd; nothing else owns it.
-        let passed = passed.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
         let stats_req = STATS_REQ.load(std::sync::atomic::Ordering::Relaxed);
         if stats_req != state.stats_seen {
             state.stats_seen = stats_req;
             state.print_stats();
         }
-        if let Some(result) = surface::dispatch(op, seq, passed.is_some(), || state.alloc_surface(&payload)) {
+        if let Some(result) = surface::dispatch(op, seq, passed.is_some(), || state.alloc_surface(payload)) {
             if seq != 0 && surface::send_reply(&mut writer.lock().unwrap(), seq, result).is_err() {
                 return;
             }
             continue;
         }
-        let reply = state.handle(op, &payload, passed);
+        let reply = state.handle(op, payload, passed);
         if let Some(reply) = reply {
             if seq != 0 {
                 out(op | REPLY, seq, reply);
@@ -3050,6 +3069,65 @@ pub fn selftest_compute(device: &Device, metallib: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_storage_reuses_only_the_announced_prefix() {
+        let (mut cached, mut temporary) = (Vec::new(), Vec::new());
+        let full = payload_storage(&mut cached, &mut temporary, RETAIN_PAYLOAD);
+        full.fill(0xac);
+        let address = full.as_ptr();
+        for size in [0, 3, 4096, RETAIN_PAYLOAD] {
+            let body = payload_storage(&mut cached, &mut temporary, size);
+            assert_eq!(body.as_ptr(), address);
+            assert_eq!(body.len(), size);
+            assert!(body.iter().all(|&byte| byte == 0xac));
+        }
+        payload_storage(&mut cached, &mut temporary, RETAIN_PAYLOAD + 1).fill(0x37);
+        assert_eq!(cached.as_ptr(), address);
+        assert!(cached.iter().all(|&byte| byte == 0xac));
+    }
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD"]
+    fn receive_reuse_preserves_buffer_write_boundaries() {
+        fn send(stream: &mut UnixStream, op: u32, seq: u64, body: &[u8]) {
+            let mut frame = Wr::default();
+            frame.u32(op).u32(body.len() as u32).u64(seq).bytes(body);
+            stream.write_all(&frame.0).unwrap();
+        }
+        fn reply(stream: &mut UnixStream, op: u32, seq: u64) -> Vec<u8> {
+            let mut header = [0; 16];
+            stream.read_exact(&mut header).unwrap();
+            let mut r = Rd::new(&header);
+            assert_eq!(r.u32(), op | REPLY);
+            let size = r.u32() as usize;
+            assert_eq!(r.u64(), seq);
+            let mut bytes = vec![0; size];
+            stream.read_exact(&mut bytes).unwrap();
+            bytes
+        }
+        let (device, _) = crate::open_device().unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let worker = std::thread::spawn(move || serve(0, device, server));
+        let mut new = Wr::default();
+        new.u64(1).u64(4).u64(0).u64(0).u32(0).u32(0);
+        send(&mut client, BUF_NEW, 1, &new.0);
+        assert_eq!(&reply(&mut client, BUF_NEW, 1)[..4], &[0; 4]);
+        let mut write = Wr::default();
+        write.u64(1).u64(0).u64(4).bytes(&[1, 2, 3, 4]);
+        send(&mut client, BUF_WRITE, 0, &write.0);
+        // BUF_WRITE clips its declared byte count to the data actually in the frame.
+        write.0[8] = 1; // write at offset one; consuming stale bytes would alter the tail
+        write.0.truncate(25);
+        write.0[24] = 9;
+        send(&mut client, BUF_WRITE, 0, &write.0);
+        write.0[8] = 0;
+        send(&mut client, BUF_READ, 2, &write.0[..24]);
+        assert_eq!(reply(&mut client, BUF_READ, 2), [0, 0, 0, 0, 0, 0, 0, 0, 1, 9, 3, 4]);
+        drop(client);
+        worker.join().unwrap();
+    }
 
     /// VKMTL_CPS_NEW's stage input block as metalhostd writes it (vk_put_stage_input): the check
     /// p27-pipeline-layout-descriptors' two floats per thread in x, plus a dynamic-stride layout and an indexed step.
