@@ -484,6 +484,7 @@ type VramKey = (u64, u64, u64, u64, u64, u64, u32);
 
 pub type Sink = Arc<dyn Fn(u32, u64, Vec<u8>) + Send + Sync>;
 
+#[cfg(feature = "surface-diag")]
 #[derive(Default)]
 struct SurfaceDiag {
     tex_new_buf_calls: u64,
@@ -500,6 +501,7 @@ struct SurfaceDiag {
     getbytes_bytes: u64,
 }
 
+#[cfg(feature = "surface-diag")]
 #[derive(Default)]
 struct ProxyBlits {
     count: u64,
@@ -507,6 +509,7 @@ struct ProxyBlits {
     unknown_bytes: u64,
 }
 
+#[cfg(feature = "surface-diag")]
 impl ProxyBlits {
     fn record(&mut self, texture: &Texture) {
         self.count += 1;
@@ -518,6 +521,7 @@ impl ProxyBlits {
     }
 }
 
+#[cfg(feature = "surface-diag")]
 impl SurfaceDiag {
     fn report(&self, conn: usize, final_report: bool) {
         eprintln!(
@@ -544,6 +548,7 @@ impl SurfaceDiag {
 
 pub struct State {
     device: Device,
+    #[cfg(feature = "surface-diag")]
     surface_diag: Option<SurfaceDiag>,
     objs: HashMap<u64, Obj>,
     /// The current encoder's pipeline is an Obj::RpsFailed / PsoFailed: its draws / dispatches are skipped
@@ -621,6 +626,7 @@ fn tex_bytes(d: &TextureDescriptor) -> u64 {
 
 impl Drop for State {
     fn drop(&mut self) {
+        #[cfg(feature = "surface-diag")]
         if let Some(diag) = &self.surface_diag {
             diag.report(self.conn, true);
         }
@@ -692,6 +698,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!("mtlvk metrics: {:?}", self.device.counters().metrics());
+        #[cfg(feature = "surface-diag")]
         if let Some(diag) = &self.surface_diag {
             diag.report(self.conn, false);
             self.device.log_surface_diagnostics(false);
@@ -735,6 +742,7 @@ impl State {
         }
         Ok(State {
             device,
+            #[cfg(feature = "surface-diag")]
             surface_diag: None,
             objs: HashMap::new(),
             skip_draws: Cell::new(false),
@@ -904,11 +912,13 @@ impl State {
                 None
             }
             TEX_GETBYTES => {
+                #[cfg(feature = "surface-diag")]
                 if let Some(diag) = &mut self.surface_diag {
                     diag.getbytes_calls += 1;
                 }
                 match self.tex_getbytes(&mut r) {
                     Ok(data) => {
+                        #[cfg(feature = "surface-diag")]
                         if let Some(diag) = &mut self.surface_diag {
                             diag.getbytes_bytes += data.len() as u64;
                         }
@@ -1088,6 +1098,7 @@ impl State {
                 Some(w.0)
             }
             TEX_NEW_BUF => {
+                #[cfg(feature = "surface-diag")]
                 if let Some(diag) = &mut self.surface_diag {
                     diag.tex_new_buf_calls += 1;
                 }
@@ -1192,6 +1203,7 @@ impl State {
                 Ok((b, how)) => {
                     let is_udmabuf = how == "a udmabuf";
                     crate::bufstate::imported(is_udmabuf);
+                    #[cfg(feature = "surface-diag")]
                     if let Some(diag) = &mut self.surface_diag {
                         if is_udmabuf {
                             diag.udmabuf_imports += 1;
@@ -1220,6 +1232,7 @@ impl State {
         self.objs.insert(id, Obj::Buf(b));
         self.kinds.insert(id, (if shared { Kind::BufMirror } else { Kind::BufCopy }, length));
         if shared {
+            #[cfg(feature = "surface-diag")]
             if let Some(diag) = &mut self.surface_diag {
                 diag.mirror_buffers += 1;
             }
@@ -1392,10 +1405,12 @@ impl State {
             && desc.width as u64 * desc.height as u64 >= *VRAM_MIN_PIXELS
         {
             let key = self.buf_keys.get(&buf).map(|k| (k.0, k.1, k.2 + offset, bpr, desc.width as u64, desc.height as u64, desc.pixel_format.as_raw()));
+            #[cfg(feature = "surface-diag")]
             if let Some(diag) = &mut self.surface_diag {
                 diag.proxy_eligible += 1;
             }
             let shared = key.and_then(|k| self.shared_vram.get(&k).cloned());
+            #[cfg(feature = "surface-diag")]
             let reused = shared.is_some();
             let vram = match shared {
                 Some(v) => {
@@ -1420,6 +1435,7 @@ impl State {
             };
             match vram {
                 Ok(v) => {
+                    #[cfg(feature = "surface-diag")]
                     if let Some(diag) = &mut self.surface_diag {
                         diag.proxy_textures += 1;
                         if reused {
@@ -1448,6 +1464,7 @@ impl State {
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
+        #[cfg(feature = "surface-diag")]
         if let Some(diag) = &mut self.surface_diag {
             diag.over_buffer_textures += 1;
         }
@@ -1855,6 +1872,7 @@ impl State {
         }
         enc.end()?;
         let written = std::mem::take(&mut *self.written.borrow_mut());
+        #[cfg(feature = "surface-diag")]
         let mut writebacks = self.surface_diag.as_ref().map(|_| ProxyBlits::default());
         if !written.is_empty() {
             sum.proxy_copies = written.len();
@@ -1866,6 +1884,7 @@ impl State {
                     let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
                     let copy = be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back"));
                     r = r.and(copy);
+                    #[cfg(feature = "surface-diag")]
                     if let Some(diag) = &mut writebacks {
                         // These totals are published only if every blit and the commit succeed.
                         diag.record(v);
@@ -1920,6 +1939,7 @@ impl State {
         let _ = token.set(t);
         // a commit that fails runs no handler: its entry goes now
         cb.commit().inspect_err(|_| crate::hang::done(t, false)).map_err(err("commit"))?;
+        #[cfg(feature = "surface-diag")]
         if let (Some(diag), Some(blits)) = (&mut self.surface_diag, writebacks) {
             diag.writeback.count += blits.count;
             diag.writeback.bytes += blits.bytes;
@@ -2577,7 +2597,12 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
     format!("pid {} {prog}", cred.pid)
 }
 
-pub fn serve(n: usize, device: Device, stream: UnixStream, surface_diag: bool) {
+pub fn serve(
+    n: usize,
+    device: Device,
+    stream: UnixStream,
+    #[cfg(feature = "surface-diag")] surface_diag: bool,
+) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
         let mut m = Vec::with_capacity(16 + payload.len());
@@ -2595,7 +2620,10 @@ pub fn serve(n: usize, device: Device, stream: UnixStream, surface_diag: bool) {
         }
     };
     state.conn = n;
-    state.surface_diag = surface_diag.then(SurfaceDiag::default);
+    #[cfg(feature = "surface-diag")]
+    {
+        state.surface_diag = surface_diag.then(SurfaceDiag::default);
+    }
     let fd = stream.as_raw_fd();
     state.peer = peer_of(fd);
     let mut reader = &stream;

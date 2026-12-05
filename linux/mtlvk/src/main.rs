@@ -42,7 +42,7 @@ extern "C" fn on_usr1(_: libc::c_int) {
 /// - The in-memory memo (MTLVK_MEMO_MB): the new runtime keeps the last 1,024 compiled contents by its own rule, and
 ///   its lowerings on disk in `pipeline_cache_dir` (MTLVK_PIPELINE_CACHE, default $XDG_CACHE_HOME/metal2vulkan-rt;
 ///   MTLVK_PIPELINE_CACHE_MB caps the lowerings, default the runtime's 128).
-fn open_device(surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
+fn open_device(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
     let instance = Instance::new(&[]).map_err(|e| format!("Vulkan instance: {e}"))?;
@@ -63,8 +63,10 @@ fn open_device(surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     let gpu = all.swap_remove(pick);
     eprintln!("mtlvk: GPU {} ({}, {}, {}) id {} [asked: {want}]", gpu.name, gpu.kind, gpu.driver, gpu.pci(), gpu.uuid);
     let physical = physical.swap_remove(pick);
+    #[cfg(feature = "surface-diag")]
+    let mut o = DeviceOptions::with_surface_diagnostics(surface_diag);
+    #[cfg(not(feature = "surface-diag"))]
     let mut o = DeviceOptions::default();
-    o.surface_diagnostics = surface_diag;
     let dir = std::env::var_os("MTLVK_PIPELINE_CACHE").map(std::path::PathBuf::from).or_else(|| {
         let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?;
         Some(base.join("metal2vulkan-rt"))
@@ -171,7 +173,7 @@ fn phone_users(sock: &str) -> usize {
 /// its socket (a darlingserver's X86SIM_MTLVK_SOCKET) for MTLVK_IDLE_EXIT seconds (default 30; 0 = never; a boot's
 /// darlingserver exists ~1 s after mtlvk, and a restart's new darlingserver names the socket before its old one is
 /// gone or within seconds). The socket is unlinked first, so a boot that looks for it starts a fresh mtlvk.
-fn start_idle_exit(sock: String, diag_device: Option<Device>) {
+fn start_idle_exit(sock: String, #[cfg(feature = "surface-diag")] diag_device: Option<Device>) {
     let secs = std::env::var("MTLVK_IDLE_EXIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(30.0);
     if secs <= 0.0 {
         return;
@@ -198,6 +200,7 @@ fn start_idle_exit(sock: String, diag_device: Option<Device>) {
             std::thread::sleep(std::time::Duration::from_millis(300));
             if CONNS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 eprintln!("mtlvk: no phone and no connection for {secs} s: exiting (MTLVK_IDLE_EXIT)");
+                #[cfg(feature = "surface-diag")]
                 if let Some(device) = &diag_device {
                     device.log_surface_diagnostics(true);
                 }
@@ -258,8 +261,13 @@ fn main() {
             }
         });
     }
+    #[cfg(feature = "surface-diag")]
     let surface_diag = std::env::var_os("MTLVK_SURFACE_DIAG").is_some_and(|v| v == "1");
-    let (device, gpu) = match open_device(surface_diag) {
+    let device_result = open_device(
+        #[cfg(feature = "surface-diag")]
+        surface_diag,
+    );
+    let (device, gpu) = match device_result {
         Ok(d) => d,
         Err(e) => {
             eprintln!("mtlvk: no Vulkan device: {e}");
@@ -294,7 +302,11 @@ fn main() {
     });
     eprintln!("mtlvk: listening on {path}");
     bufstate::init(&path, &name);
-    start_idle_exit(path.clone(), surface_diag.then(|| device.clone()));
+    start_idle_exit(
+        path.clone(),
+        #[cfg(feature = "surface-diag")]
+        surface_diag.then(|| device.clone()),
+    );
     for (n, stream) in listener.incoming().enumerate() {
         match stream {
             Ok(s) => {
@@ -305,7 +317,13 @@ fn main() {
                     .name(format!("conn{n}"))
                     .spawn(move || {
                         let _g = guard;
-                        conn::serve(n, device, s, surface_diag)
+                        conn::serve(
+                            n,
+                            device,
+                            s,
+                            #[cfg(feature = "surface-diag")]
+                            surface_diag,
+                        )
                     })
                     .ok();
             }
