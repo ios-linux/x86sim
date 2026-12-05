@@ -898,14 +898,16 @@ impl Server {
             self.emit_broker(BrokerMsg::Remove { peer_id: self.peer_id.clone(), epoch: 0, reg_id: old_id });
         }
         // browsers hear of it once it would have been probed, as with the real daemon
-        let me = self.clone();
-        let delay = self.probe_delay;
-        std::thread::spawn(move || {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            me.publish_local_reg(key, reg_id);
-        });
+        if self.probe_delay != Duration::MAX {
+            let me = self.clone();
+            let delay = self.probe_delay;
+            std::thread::spawn(move || {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                me.publish_local_reg(key, reg_id);
+            });
+        }
     }
 
     fn publish_local_reg(&self, key: (u64, Ctx), reg_id: u64) -> bool {
@@ -2081,8 +2083,8 @@ mod tests {
                 token: None,
                 advertise_ip: None,
                 node_name: Some("probe-test".into()),
-                // Hold automatic publication until we explicitly trigger publish_local_reg after subscription.
-                probe_delay: Some(Duration::from_secs(60)),
+                // Disable automatic publication so explicit publish_local_reg controls the transition deterministically.
+                probe_delay: Some(Duration::MAX),
             },
         );
         let (rw, _rr) = UnixStream::pair().unwrap();
