@@ -2401,10 +2401,15 @@ mod tests {
         let prefix = t.join("a64testprefix");
         std::fs::create_dir_all(&prefix).unwrap();
         let server = t.join("darlingserver");
-        std::fs::write(&server, "#!/bin/sh\nwhile :; do sleep 0.2; done\n").unwrap();
+        // Block in a shell builtin: a forked helper briefly inherits the server comm and argv.
+        std::fs::write(&server, "#!/bin/sh\nread -r line\n").unwrap();
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = || {
-            let c = Command::new(&server).args([prefix.as_os_str(), "1000".as_ref(), "1000".as_ref(), "4".as_ref(), "0".as_ref()]).spawn().unwrap();
+            let c = Command::new(&server)
+                .args([prefix.as_os_str(), "1000".as_ref(), "1000".as_ref(), "4".as_ref(), "0".as_ref()])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
             let t0 = std::time::Instant::now();
             while !prefix_servers(&prefix).contains(&(c.id() as i32)) {
                 assert!(t0.elapsed().as_secs() < 5, "stand-in server not found");
