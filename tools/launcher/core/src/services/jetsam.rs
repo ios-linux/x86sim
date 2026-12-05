@@ -46,6 +46,16 @@ com.apple.MobileAsset.DownloadService.Builtin,siriactionsd,assetsubscriptiond,Ap
 const RESIDENT: &str = "UserFontManager,fontservicesd,nsurlsessiond,axassetsd,assistantd";
 /// reclaimed even while dirty (an XPC transaction nobody ends; RAM 4, RAM 10)
 const DIRTY_OK: &str = "siriactionsd,corespeechd";
+/// background asset-extraction and Siri/media housekeeping daemons whose Linux threads are demoted to nice 19 +
+/// SCHED_IDLE so explicit on-demand work still completes on idle cores without starving foreground apps or mtlvk
+#[rustfmt::skip]
+const BACKGROUND_CPU: &[&str] = &[
+    "STExtractionService", "STExtractionService.privileged", "com.apple.StreamingUnzipService",
+    "com.apple.StreamingUnzipService.privileged", "com.apple.MobileAsset.DownloadService.Builtin", "mobileassetd",
+    "assetsubscriptiond", "localspeechrecognition", "assistant_cdmd", "siriknowledged", "siriactionsd",
+    "siriinferenced", "sirittsd", "corespeechd", "biomed", "passd", "financed", "assetsd", "medialibraryd",
+    "itunescloudd",
+];
 /// system apps and UI angels: never reclaimed, never "the app in front" (Platforms 1/2, RAM 14: visionOS shell apps,
 /// watch / TV home, the iPad widget renderer)
 #[rustfmt::skip]
@@ -100,6 +110,8 @@ pub trait World {
     /// a Linux process's start (epoch s), 0 if gone
     fn start_of(&mut self, lpid: i64) -> f64;
     fn kill(&mut self, lpid: i64) -> bool;
+    /// lowers every Linux thread of a background extraction/housekeeping daemon to nice 19 / SCHED_IDLE
+    fn deprioritize(&mut self, _lpid: i64) {}
 }
 
 /// X86SIM_JETSAM_<knob> and its default
@@ -135,6 +147,7 @@ pub struct Config {
     xpc_idle: bool,
     warn: bool,
     webkit_with_app: bool,
+    bg_cpu: bool,
     hot: HashSet<String>,
     demand: HashSet<String>,
     resident: HashSet<String>,
@@ -180,6 +193,7 @@ impl Config {
             xpc_idle: on("XPC"),
             warn: on("WARN"),
             webkit_with_app: on("WEBKIT"),
+            bg_cpu: on("BG_CPU"),
             hot: set_of("HOT", HOT),
             demand: set_of("DEMAND", DEMAND),
             resident,
@@ -396,6 +410,33 @@ impl World for Live {
         // SAFETY: kill(2) has no memory preconditions
         i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGKILL) } == 0)
     }
+
+    fn deprioritize(&mut self, lpid: i64) {
+        let Ok(pid) = i32::try_from(lpid) else { return };
+        if pid <= 0 {
+            return;
+        }
+        // Apply to every thread in /proc/<pid>/task so multi-threaded extractors (STExtractionService) yield all workers.
+        let mut tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|&t| t > 0)
+            .collect();
+        if tids.is_empty() {
+            tids.push(pid);
+        }
+        // SAFETY: sched_param is a plain C POD struct with sched_priority = 0 for SCHED_IDLE.
+        let param: libc::sched_param = unsafe { std::mem::zeroed() };
+        for tid in tids {
+            // SAFETY: lowering thread priority / policy to SCHED_IDLE needs no privileges on Linux.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 19);
+                libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+            }
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -424,6 +465,7 @@ pub struct Jetsam {
     killed_at: HashMap<String, f64>,
     instant: HashMap<String, i32>,
     seen: HashMap<Key, Seen>,
+    deprioritized: HashSet<Key>,
 }
 
 struct Row {
@@ -443,6 +485,12 @@ fn has_any(exe: &str, keys: &[&str]) -> bool {
 
 pub fn name_of(exe: &str) -> &str {
     exe.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// True when `exe` is a background asset-extraction or Siri/media housekeeping daemon to run at nice 19 / SCHED_IDLE.
+pub fn is_background_cpu(exe: &str) -> bool {
+    let name = name_of(exe);
+    BACKGROUND_CPU.contains(&name) || name.starts_with("com.apple.siri.")
 }
 
 fn host_path(p: &str) -> &str {
@@ -583,6 +631,7 @@ impl Jetsam {
         self.came_back(&procs);
         let live: HashSet<Key> = procs.iter().map(|(d, p)| (*d, p.start.to_bits())).collect();
         self.seen.retain(|k, _| live.contains(k));
+        self.deprioritized.retain(|k| live.contains(k));
         let mut rows = vec![];
         for (dpid, p) in procs {
             let key = (dpid, p.start.to_bits());
@@ -686,6 +735,9 @@ impl Jetsam {
         let warm = now - inp.max(self.start) < self.cfg.k("IDLE_HOT");
         let host_apps = app_rows.iter().any(|&i| !has_any(&rows[i].exe, UISVC));
         for r in &rows {
+            if self.cfg.bg_cpu && !status && is_background_cpu(&r.exe) && (self.deprioritized.insert(r.key) || !r.idle) {
+                w.deprioritize(r.lpid);
+            }
             if r.exe.contains(".appex/") {
                 if (self.cfg.webkit_with_app && r.exe.contains("com.apple.WebKit.") && host_apps) || has_any(&r.exe, NEVER_EXT) {
                     continue;
@@ -885,5 +937,112 @@ mod tests {
         assert_eq!(name_of("/Volumes/SystemRoot/x/Foo.app/Foo"), "Foo");
         assert_eq!(name_of("/usr/libexec/trustd/"), "trustd");
         assert_eq!(host_path("/Volumes/SystemRoot/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn background_cpu_classifier_matches_extraction_and_siri_only() {
+        for exe in [
+            "/System/Library/PrivateFrameworks/StreamingExtractor.framework/XPCServices/STExtractionService.xpc/STExtractionService",
+            "/System/Library/PrivateFrameworks/StreamingExtractor.framework/XPCServices/STExtractionService.privileged.xpc/STExtractionService.privileged",
+            "/System/Library/PrivateFrameworks/StreamingZip.framework/XPCServices/com.apple.StreamingUnzipService.xpc/com.apple.StreamingUnzipService",
+            "/System/Library/PrivateFrameworks/MobileAssetDaemon.framework/XPCServices/com.apple.MobileAsset.DownloadService.Builtin.xpc/com.apple.MobileAsset.DownloadService.Builtin",
+            "/usr/libexec/mobileassetd",
+            "/usr/libexec/assetsubscriptiond",
+            "/System/Library/PrivateFrameworks/EmbeddedAcousticRecognition.framework/XPCServices/com.apple.siri.embeddedspeech.xpc/com.apple.siri.embeddedspeech",
+            "/usr/libexec/localspeechrecognition",
+            "/usr/libexec/biomed",
+            "/usr/libexec/passd",
+            "/usr/libexec/financed",
+        ] {
+            assert!(is_background_cpu(exe), "expected background cpu match for {exe}");
+        }
+        for exe in [
+            "/var/containers/Bundle/Application/X/Qualification.app/Qualification",
+            "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            "/usr/libexec/backboardd",
+            "/System/Library/CoreServices/InputUI.app/InputUI",
+            "/usr/libexec/assistantd",
+            "/usr/libexec/nsurlsessiond",
+            "/Volumes/SystemRoot/host/iosurfaced/arm64/iosurfaced",
+            "/Volumes/SystemRoot/host/metalhostd/arm64/metalhostd",
+        ] {
+            assert!(!is_background_cpu(exe), "foreground/core process must not be deprioritized: {exe}");
+        }
+    }
+
+    struct MockWorld {
+        now: f64,
+        procs: Procs,
+        deprioritized: Vec<i64>,
+    }
+
+    impl World for MockWorld {
+        fn now(&mut self) -> f64 {
+            self.now
+        }
+        fn procs(&mut self) -> Procs {
+            self.procs.clone()
+        }
+        fn marks(&mut self, _jetsam: bool) -> Marks {
+            HashMap::new()
+        }
+        fn ask_front(&mut self, _pids: &[i64]) {}
+        fn front_state(&mut self) -> Option<Front> {
+            None
+        }
+        fn wait_front(&mut self, _pids: &[i64], _dumps: &[(i64, String)]) -> Option<Front> {
+            None
+        }
+        fn start_of(&mut self, _lpid: i64) -> f64 {
+            0.0
+        }
+        fn kill(&mut self, _lpid: i64) -> bool {
+            false
+        }
+        fn deprioritize(&mut self, lpid: i64) {
+            self.deprioritized.push(lpid);
+        }
+    }
+
+    #[test]
+    fn sweep_deprioritizes_active_extraction_and_reapplies_until_idle() {
+        let cfg = Config { knobs: KNOBS.into_iter().collect(), bg_cpu: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg, 100.0);
+        let ext = "/System/Library/PrivateFrameworks/StreamingExtractor.framework/XPCServices/STExtractionService.xpc/STExtractionService".to_string();
+        let app = "/var/containers/Bundle/Application/X/Qualification.app/Qualification".to_string();
+        let mut w = MockWorld {
+            now: 100.0,
+            procs: vec![
+                (10, Proc { lpid: 11077, exe: ext.clone(), start: 90.0, cpu: 1.0 }),
+                (11, Proc { lpid: 12309, exe: app.clone(), start: 95.0, cpu: 5.0 }),
+            ],
+            deprioritized: vec![],
+        };
+        // First sweep: STExtractionService deprioritized; Qualification untouched.
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.deprioritized, vec![11077]);
+
+        // While actively burning CPU (+4.0s CPU over 4s), re-applied to catch newly spawned worker threads.
+        w.now = 104.0;
+        w.procs[0].1.cpu = 5.0;
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.deprioritized, vec![11077, 11077]);
+
+        // Once CPU-idle over CPU_WIN (10s), no further deprioritize syscalls.
+        w.now = 115.0;
+        w.procs[0].1.cpu = 5.0;
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.deprioritized, vec![11077, 11077]);
+
+        // Dry-run status mode and bg_cpu=false never deprioritize.
+        let mut j_off = Jetsam::new(Config { knobs: KNOBS.into_iter().collect(), bg_cpu: false, ..Default::default() }, 100.0);
+        w.deprioritized.clear();
+        w.now = 120.0;
+        w.procs[0].1.cpu = 10.0;
+        j_off.sweep(&mut w, false, false);
+        assert!(w.deprioritized.is_empty());
+        let mut j_st = Jetsam::new(Config { knobs: KNOBS.into_iter().collect(), bg_cpu: true, ..Default::default() }, 100.0);
+        j_st.sweep(&mut w, false, true);
+        assert!(w.deprioritized.is_empty());
     }
 }

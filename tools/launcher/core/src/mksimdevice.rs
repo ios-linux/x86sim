@@ -25,6 +25,21 @@ const EAGER: [&str; 15] = [
 /// XPC activities no code registers any more (iOS 27.2): libxpc held a transaction for them and searchd stayed dirty
 const STALE_ACTIVITIES: [(&str, &[&str]); 1] = [("com.apple.searchd", &["com.apple.searchd.loadtrial", "com.apple.searchd.defrag", "com.apple.searchd.sendmlfeedback"])];
 
+/// On-demand MachServices daemons whose LaunchEvents (xpc.activity timers / notifyd.matching triggers) otherwise wake
+/// background MobileAsset downloads/extractions (STExtractionService: ~90-161% CPU) and unrequested Siri / Wallet /
+/// Biome / Photos / Media / Keyboard prewarm storms during active app runs. Keeping their MachServices intact preserves
+/// every iOS app capability on demand. X86SIM_EAGER=1, X86SIM_LAUNCH_EVENTS=1, or listing a job in X86SIM_EAGER_JOBS
+/// restores Apple's LaunchEvents as shipped.
+#[rustfmt::skip]
+const QUIET_LAUNCH_EVENTS: [&str; 24] = [
+    "com.apple.mobileassetd", "com.apple.assetsubscriptiond", "com.apple.TextInput.kbd", "com.apple.fontservicesd",
+    "com.apple.accessibility.axassetsd", "com.apple.assistantd", "com.apple.corespeechd", "com.apple.assistant_cdmd",
+    "com.apple.sirittsd", "com.apple.siriinferenced", "com.apple.siriknowledged", "com.apple.siriactionsd",
+    "com.apple.passd", "com.apple.financed", "com.apple.biomed", "com.apple.assetsd", "com.apple.medialibraryd",
+    "com.apple.itunescloudd", "com.apple.searchd", "com.apple.corespotlightservice", "com.apple.mediaanalysisd",
+    "com.apple.UsageTrackingAgent", "com.apple.WebBookmarks.webbookmarksd", "com.apple.contactsd",
+];
+
 /// dyld_sim finds the simulator root by this part of its path (every runtime's shape on a Mac)
 const SIMRUNTIME_ROOT: &str = "simruntime/Contents/Resources/RuntimeRoot";
 
@@ -597,6 +612,30 @@ fn prepare_data(c: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Trims eager startup and unsolicited background LaunchEvents from a runtime job's plist so on-demand MachServices
+/// daemons stay dormant until an app actually looks them up (and run at low CPU/IO priority if woken on demand).
+fn trim_runtime_plist(job: &str, p: &mut Dictionary, env: &Env) {
+    // slim by default: jobs with MachServices start at their first lookup, not at boot (~100 MB each), except EAGER
+    // (X86SIM_EAGER=1: all as Apple ships them; X86SIM_EAGER_JOBS: more)
+    let eager = EAGER.contains(&job) || env.list("X86SIM_EAGER_JOBS", ',').contains(&job);
+    if !env.is("X86SIM_EAGER", "1") && !eager && p.get("MachServices").is_some_and(truthy) {
+        p.remove("RunAtLoad");
+        let ka = p.get("KeepAlive");
+        if ka == Some(&Value::Boolean(true)) || ka.and_then(Value::as_dictionary).is_some_and(|d| d.contains_key("SuccessfulExit")) {
+            p.remove("KeepAlive");
+        }
+        if !env.is("X86SIM_LAUNCH_EVENTS", "1") && QUIET_LAUNCH_EVENTS.contains(&job) {
+            p.remove("LaunchEvents");
+            p.insert("Nice".into(), Value::from(19i64));
+            p.insert("LowPriorityBackgroundIO".into(), true.into());
+        }
+    }
+    // X86SIM_DELAY_SB=1: SpringBoard not at load (the caller kickstarts it after backboardd)
+    if job == "com.apple.SpringBoard" && env.is("X86SIM_DELAY_SB", "1") {
+        p.remove("RunAtLoad");
+    }
+}
+
 /// A job's EnvironmentVariables, made when it has none
 fn env_vars(p: &mut Dictionary) -> Option<&mut Dictionary> {
     if !p.contains_key("EnvironmentVariables") {
@@ -632,20 +671,7 @@ fn runtime_job(c: &Ctx, flags: &mut Flags, job: &str, angels: &Path, udid: &str,
     if p.get("LimitLoadToSessionType").and_then(Value::as_string) == Some("System") {
         p.remove("LimitLoadToSessionType");
     }
-    // slim by default: jobs with MachServices start at their first lookup, not at boot (~100 MB each), except EAGER
-    // (X86SIM_EAGER=1: all as Apple ships them; X86SIM_EAGER_JOBS: more)
-    let eager = EAGER.contains(&job) || c.env.list("X86SIM_EAGER_JOBS", ',').contains(&job);
-    if !c.env.is("X86SIM_EAGER", "1") && !eager && p.get("MachServices").is_some_and(truthy) {
-        p.remove("RunAtLoad");
-        let ka = p.get("KeepAlive");
-        if ka == Some(&Value::Boolean(true)) || ka.and_then(Value::as_dictionary).is_some_and(|d| d.contains_key("SuccessfulExit")) {
-            p.remove("KeepAlive");
-        }
-    }
-    // X86SIM_DELAY_SB=1: SpringBoard not at load (the caller kickstarts it after backboardd)
-    if job == "com.apple.SpringBoard" && c.env.is("X86SIM_DELAY_SB", "1") {
-        p.remove("RunAtLoad");
-    }
+    trim_runtime_plist(job, p, c.env);
     let mut envs: Vec<(String, String)> = vec![];
     if c.env.is("X86SIM_JOBLOG", "1") {
         p.insert("StandardOutPath".into(), c.log(job).into());
@@ -1186,5 +1212,83 @@ mod tests {
         assert_eq!(locale(&e("C.UTF-8")), "en_US");
         assert_eq!(locale(&e("sr_RS@latin")), "sr_RS");
         assert_eq!(locale(&Env::default().set("LANG", "fr_FR").set("LC_ALL", "")), "fr_FR");
+    }
+
+    fn sample_daemon_plist(with_mach: bool) -> Dictionary {
+        let mut p = dict([
+            ("RunAtLoad", true.into()),
+            ("KeepAlive", true.into()),
+            ("LaunchEvents", dict([("com.apple.xpc.activity", dict([("com.apple.bg.sync", dict([("Repeating", true.into())]).into())]).into())]).into()),
+        ]);
+        if with_mach {
+            p.insert("MachServices".into(), dict([("com.apple.service.xpc", true.into())]).into());
+        }
+        p
+    }
+
+    #[test]
+    fn quiet_launch_events_stripped_while_preserving_mach_services() {
+        let env = Env::default();
+        for job in [
+            "com.apple.mobileassetd",
+            "com.apple.assetsubscriptiond",
+            "com.apple.TextInput.kbd",
+            "com.apple.assistantd",
+            "com.apple.corespeechd",
+            "com.apple.passd",
+            "com.apple.financed",
+            "com.apple.biomed",
+            "com.apple.assetsd",
+            "com.apple.medialibraryd",
+        ] {
+            let mut p = sample_daemon_plist(true);
+            trim_runtime_plist(job, &mut p, &env);
+            assert!(p.contains_key("MachServices"), "{job}: MachServices must stay intact for on-demand launch");
+            assert!(!p.contains_key("RunAtLoad"), "{job}: RunAtLoad should be removed");
+            assert!(!p.contains_key("KeepAlive"), "{job}: KeepAlive should be removed");
+            assert!(!p.contains_key("LaunchEvents"), "{job}: LaunchEvents should be removed");
+            assert_eq!(p.get("Nice").and_then(Value::as_signed_integer), Some(19), "{job}: Nice should be 19");
+            assert_eq!(p.get("LowPriorityBackgroundIO").and_then(Value::as_boolean), Some(true), "{job}: LowPriorityBackgroundIO should be true");
+        }
+    }
+
+    #[test]
+    fn launch_events_kept_for_eager_overrides_other_daemons_and_non_mach_jobs() {
+        // EAGER job keeps RunAtLoad, KeepAlive and LaunchEvents.
+        let mut sb = sample_daemon_plist(true);
+        trim_runtime_plist("com.apple.SpringBoard", &mut sb, &Env::default());
+        assert!(sb.contains_key("RunAtLoad") && sb.contains_key("KeepAlive") && sb.contains_key("LaunchEvents"));
+        assert!(!sb.contains_key("Nice"));
+
+        // Core non-quiet MachServices daemon keeps LaunchEvents (e.g. background URLSession callbacks).
+        let mut ns = sample_daemon_plist(true);
+        trim_runtime_plist("com.apple.nsurlsessiond", &mut ns, &Env::default());
+        assert!(!ns.contains_key("RunAtLoad") && !ns.contains_key("KeepAlive"));
+        assert!(ns.contains_key("LaunchEvents") && !ns.contains_key("Nice"));
+
+        // Safety invariant: a job without MachServices never loses LaunchEvents.
+        let mut no_mach = sample_daemon_plist(false);
+        trim_runtime_plist("com.apple.mobileassetd", &mut no_mach, &Env::default());
+        assert!(no_mach.contains_key("LaunchEvents") && !no_mach.contains_key("Nice"));
+
+        // Escape hatches restore Apple's LaunchEvents.
+        for env in [
+            Env::default().set("X86SIM_LAUNCH_EVENTS", "1"),
+            Env::default().set("X86SIM_EAGER", "1"),
+            Env::default().set("X86SIM_EAGER_JOBS", "com.apple.mobileassetd"),
+        ] {
+            let mut ma = sample_daemon_plist(true);
+            trim_runtime_plist("com.apple.mobileassetd", &mut ma, &env);
+            assert!(ma.contains_key("LaunchEvents") && !ma.contains_key("Nice"));
+        }
+    }
+
+    #[test]
+    fn quiet_launch_events_disjoint_from_eager_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for job in QUIET_LAUNCH_EVENTS {
+            assert!(!EAGER.contains(&job), "{job} appears in both EAGER and QUIET_LAUNCH_EVENTS");
+            assert!(seen.insert(job), "duplicate job {job} in QUIET_LAUNCH_EVENTS");
+        }
     }
 }
