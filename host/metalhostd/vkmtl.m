@@ -34,7 +34,7 @@
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
-#include "vkmtl_proto.h"
+#include "vkmtl_send.h"
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
@@ -59,15 +59,6 @@ static pthread_cond_t g_pcond = PTHREAD_COND_INITIALIZER;
 
 static uint64_t vk_new_id(void) { return atomic_fetch_add(&g_next_id, 1); }
 
-static int write_all(int fd, const void* p, size_t n) {
-	const char* c = p;
-	while (n) {
-		ssize_t w = write(fd, c, n);
-		if (w < 0) { if (errno == EINTR) continue; return -1; }
-		c += w; n -= w;
-	}
-	return 0;
-}
 static int read_all(int fd, void* p, size_t n) {
 	char* c = p;
 	while (n) {
@@ -79,29 +70,19 @@ static int read_all(int fd, void* p, size_t n) {
 	return 0;
 }
 
-// Sends one message (with an fd as SCM_RIGHTS when fd >= 0).
-static void vk_send_seq(uint32_t op, uint64_t seq, const void* payload, uint32_t size, int fd) {
-	vkmtl_hdr h = { op, size, seq };
+static void vk_send_parts(uint32_t op, uint64_t seq, const void* prefix, uint32_t prefix_size,
+	const void* body, size_t body_size, int fd) {
 	pthread_mutex_lock(&g_send_lock);
-	if (g_sock < 0) { pthread_mutex_unlock(&g_send_lock); return; }
-	if (fd >= 0) {
-		struct iovec iov = { &h, sizeof(h) };
-		union { struct cmsghdr c; char buf[CMSG_SPACE(sizeof(int))]; } u;
-		memset(&u, 0, sizeof(u));
-		struct msghdr m = { 0 };
-		m.msg_iov = &iov; m.msg_iovlen = 1;
-		m.msg_control = u.buf; m.msg_controllen = sizeof(u.buf);
-		struct cmsghdr* c = CMSG_FIRSTHDR(&m);
-		c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-		memcpy(CMSG_DATA(c), &fd, sizeof(int));
-		ssize_t n;
-		do { n = sendmsg(g_sock, &m, 0); } while (n < 0 && errno == EINTR);
-		if (n != sizeof(h)) VKLOG("sendmsg with fd: %zd errno %d", n, errno);
-	} else {
-		write_all(g_sock, &h, sizeof(h));
+	int sock = g_sock;
+	if (sock >= 0 && vk_write_frame(sock, op, seq, prefix, prefix_size, body, body_size, fd) < 0) {
+		VKLOG("send op %u: %s", op, strerror(errno));
+		// A partial frame cannot be resumed by another sender. Wake the connection-loss reader.
+		shutdown(sock, SHUT_RDWR);
 	}
-	if (size) write_all(g_sock, payload, size);
 	pthread_mutex_unlock(&g_send_lock);
+}
+static void vk_send_seq(uint32_t op, uint64_t seq, const void* payload, uint32_t size, int fd) {
+	vk_send_parts(op, seq, payload, size, NULL, 0, fd);
 }
 static void vk_send(uint32_t op, const void* payload, uint32_t size) { vk_send_seq(op, 0, payload, size, -1); }
 
@@ -1794,12 +1775,10 @@ static _Atomic uint32_t* vk_pending(void) {
 		atomic_fetch_add(&pend[sid % IOSURF_PENDING_N], 1);
 	}
 	vk_push_copied();
-	wbuf b = { 0 };
-	wb_u64(&b, _queue->_vkid); wb_u64(&b, _vkid); wb_u32(&b, _count); wb_u32(&b, 0);
-	wb_put(&b, _cmds.p, _cmds.n);
+	struct { uint64_t queue, cb; uint32_t count, pad; } prefix = { _queue->_vkid, _vkid, _count, 0 };
+	_Static_assert(sizeof(prefix) == 24, "CB_COMMIT prefix wire size");
 	VKTRACE("commit cb %llu: %u commands, %zu bytes", _vkid, _count, _cmds.n);
-	vk_send(VKMTL_CB_COMMIT, b.p, (uint32_t)b.n);
-	free(b.p);
+	vk_send_parts(VKMTL_CB_COMMIT, 0, &prefix, sizeof(prefix), _cmds.p, _cmds.n, -1);
 	pthread_mutex_lock(&_lock);
 	pthread_cond_broadcast(&_cond);
 	pthread_mutex_unlock(&_lock);
@@ -1898,11 +1877,13 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (void)vkFlush {
 	pthread_mutex_lock(&_olock);
 	while (_ohead && _ohead->_ready) {
-		VKMTLCommandBuffer* c = _ohead;
+		// A fast completion can drop the inflight reference while vkSend still uses c.
+		VKMTLCommandBuffer* c = [_ohead retain];
 		_ohead = c->_onext;
 		if (!_ohead) _otail = nil;
 		c->_onext = nil; c->_enqueued = NO;
 		[c vkSend];
+		[c release];
 	}
 	if (_ohead) VKTRACE("queue %llu: cb %llu waits for cb %llu (enqueued before it, not committed)", _vkid, _otail->_vkid, _ohead->_vkid);
 	pthread_mutex_unlock(&_olock);
