@@ -14,11 +14,13 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <unistd.h>
 
 // from simax.m
 id simax_find_oid(NSString* oid);
 UIResponder* simax_first_responder(void);
 NSString* simax_hex(id o);
+NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy);
 int simax_input_privacy(id e, uint64_t t);
 
 static BOOL isa_(id o, NSString* cls) {
@@ -44,12 +46,13 @@ static NSArray* rect_a(CGRect f) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // focus
-static NSDictionary* focus_info(void) {
+static NSDictionary* focus_info(NSString* expected) {
 	UIResponder* r = simax_first_responder();
 	if (!r) return @{ @"focused": @NO };
 	NSMutableDictionary* d = [NSMutableDictionary dictionary];
 	NSString* cls = NSStringFromClass([r class]);
 	d[@"focused"] = @YES;
+	d[@"pid"] = @(getpid());
 	d[@"oid"] = simax_hex(r);
 	d[@"class"] = cls;
 	BOOL input = [r conformsToProtocol:@protocol(UIKeyInput)];
@@ -58,6 +61,13 @@ static NSDictionary* focus_info(void) {
 	uint64_t rt = 0;
 	@try { rt = [r accessibilityTraits]; } @catch (id ex) { rt = 0; }
 	int privacy = simax_input_privacy(r, rt);
+	NSString* binding = expected ? simax_input_binding(r, expected, &privacy) : nil;
+	if (binding) {
+		input = YES;
+		d[@"text_input"] = @YES;
+		d[@"input_binding"] = binding;
+		d[@"expected_oid"] = expected;
+	}
 	BOOL secure = (privacy == 1);
 	if ([cls containsString:@"WKContentView"]) {
 		kind = @"web";
@@ -95,6 +105,6 @@ static NSDictionary* focus_info(void) {
 BOOL simax_controls_handle(NSString* op, NSDictionary* req, void (^reply)(NSDictionary*));
 
 BOOL simax_actions_handle(NSString* op, NSDictionary* req, void (^reply)(NSDictionary*)) {
-	if ([op isEqualToString:@"focus"]) { reply(focus_info()); return YES; }
+	if ([op isEqualToString:@"focus"]) { reply(focus_info(req[@"expected_oid"])); return YES; }
 	return simax_controls_handle(op, req, reply);   // control, setvalue (simax_controls.m)
 }

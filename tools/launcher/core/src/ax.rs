@@ -218,6 +218,9 @@ pub struct Snapshot {
     /// processes on screen that did not answer in time (busy main thread)
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub busy: Vec<String>,
+    /// At least one foreground tree was unavailable or partial during this collection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub foreground_incomplete: bool,
     /// the front app's interface orientation as a turn of the panel (0 portrait, 90, 180, 270): `screen` and points
     /// given to tap / swipe are in it
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -418,6 +421,9 @@ impl Snapshot {
             out += &format!("front {} -> {}\n", prev.front.join(", "), self.front.join(", "));
         }
         for e in &self.elements {
+            if e.role == "securefield" || old.get(e.r.as_str()).is_some_and(|o| o.role == "securefield") {
+                continue;
+            }
             match old.get(e.r.as_str()) {
                 None => out += &format!("+ {}\n", e.line(self.screen)),
                 Some(o) => {
@@ -446,7 +452,7 @@ impl Snapshot {
             }
         }
         for e in &prev.elements {
-            if !new.contains(e.r.as_str()) {
+            if e.role != "securefield" && !new.contains(e.r.as_str()) {
                 out += &format!("- {}\n", e.line(prev.screen));
             }
         }
@@ -480,11 +486,6 @@ pub(crate) fn endpoints(inst: &Instance) -> Vec<Endpoint> {
     v
 }
 
-fn forget(sock: &Path) {
-    let _ = std::fs::remove_file(sock);
-    let _ = std::fs::remove_file(sock.with_extension("fg"));
-}
-
 /// connect() that never blocks: a suspended process never accepts, and once its backlog is full a blocking connect
 /// would wait forever (EAGAIN here instead)
 fn connect_nb(sock: &Path) -> std::io::Result<UnixStream> {
@@ -513,12 +514,11 @@ fn connect_nb(sock: &Path) -> std::io::Result<UnixStream> {
     }
 }
 
-/// One request to one process; Ok(None): the process is gone (its socket removed)
+/// One request to one process; Ok(None): the socket was unavailable or the peer closed without replying
 pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<Value>> {
     let mut s = match connect_nb(sock) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
-            forget(sock);
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -537,28 +537,44 @@ pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<
     Ok(Some(serde_json::from_str(&line)?))
 }
 
+// Enumerate the markers themselves, so a missing socket cannot hide an owner.
+fn foreground_sockets(inst: &Instance) -> Result<HashSet<PathBuf>> {
+    let dir = inst.ring.parent().unwrap_or(Path::new("/tmp"));
+    let prefix = format!("x86sim-ax-{}-", if inst.udid.is_empty() { "phone" } else { &inst.udid });
+    let mut sockets = HashSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".fg") {
+            sockets.insert(entry.path().with_extension("sock"));
+        }
+    }
+    Ok(sockets)
+}
+
 /// The same request to every process on screen, in parallel.
 ///
 /// A process FrontBoard suspended can keep its `.fg` marker: an extension whose scene stays in the foreground while
 /// RunningBoard suspends it (MercuryPoster, the wallpaper poster renderer, from every boot on; a view service after
 /// its app closed it). Its threads never run, so it never answers, and waiting the whole timeout for it made a
 /// phone's first snapshot take 6 s. SpringBoard's answer lists those processes (`suspended`): once it has come, the
-/// ones in that list are not waited for. Their markers go (simax makes them again when they come back on screen) and
-/// they are left out of the answers. Their requests finish on their own in the background.
-fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Vec<(PathBuf, u64, Result<Value>)> {
+/// ones in that list are not waited for. Their requests finish on their own in the background.
+/// The guest retains ownership of the marker across probes.
+fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Result<Vec<(PathBuf, u64, Result<Value>)>> {
+    let sockets = foreground_sockets(inst)?;
     let t_start = Instant::now();
     let deadline = t_start + timeout + Duration::from_millis(250);
-    let eps: Vec<Endpoint> = endpoints(inst).into_iter().filter(|e| e.fg).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut pending: HashSet<PathBuf> = HashSet::new();
-    for ep in eps {
+    for sock in sockets {
         let (tx, req) = (tx.clone(), req.clone());
-        let t = if stuck.contains(&pid_of_sock(&ep.sock)) { Duration::from_millis(80) } else { timeout };
-        pending.insert(ep.sock.clone());
+        let t = if stuck.contains(&pid_of_sock(&sock)) { Duration::from_millis(80) } else { timeout };
+        pending.insert(sock.clone());
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let r = ask(&ep.sock, &req, t);
-            let _ = tx.send((ep.sock, t0.elapsed().as_millis() as u64, r));
+            let r = ask(&sock, &req, t);
+            let _ = tx.send((sock, t0.elapsed().as_millis() as u64, r));
         });
     }
     drop(tx);
@@ -567,9 +583,9 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
     let mut handle = |p: PathBuf, ms: u64, r: Result<Option<Value>>, pending: &mut HashSet<PathBuf>, suspended: &mut Option<HashSet<u32>>, out: &mut Vec<(PathBuf, u64, Result<Value>)>| {
         pending.remove(&p);
         match r {
-            Ok(None) => {}
+            Ok(None) => out.push((p, ms, Err(anyhow!("missing foreground reply")))),
             Ok(Some(v)) => {
-                if v["bundle"] == SPRINGBOARD {
+                if v["bundle"] == SPRINGBOARD && v["pid"].as_u64() == Some(u64::from(pid_of_sock(&p))) {
                     if let Some(a) = v["suspended"].as_array() {
                         *suspended = Some(a.iter().filter_map(Value::as_u64).map(|p| p as u32).collect());
                     }
@@ -582,9 +598,7 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
     while !pending.is_empty() {
         if let Some(sus) = &suspended {
             if pending.iter().all(|p| sus.contains(&pid_of_sock(p))) {
-                for p in pending.drain() {
-                    let _ = std::fs::remove_file(p.with_extension("fg"));
-                }
+                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("suspended foreground process")))));
                 break;
             }
         }
@@ -602,24 +616,29 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
                 }
                 let elapsed_ms = t_start.elapsed().as_millis() as u64;
                 for p in pending.drain() {
-                    if suspended.as_ref().is_some_and(|sus| sus.contains(&pid_of_sock(&p))) {
-                        let _ = std::fs::remove_file(p.with_extension("fg"));
-                    } else {
-                        out.push((p, elapsed_ms, Err(anyhow!("overall ask_fg deadline exceeded"))));
-                    }
+                    out.push((p, elapsed_ms, Err(anyhow!("overall ask_fg deadline exceeded"))));
                 }
                 break;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("missing foreground worker")))));
+                break;
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// One request to one process of the phone (its reader's socket by pid): the inspector's actions
 pub fn ask_pid(inst: &Instance, pid: u32, req: &Value, timeout: Duration) -> Result<Value> {
     let sock = sock_of_pid(inst, pid).ok_or_else(|| anyhow!("process {pid} is gone"))?;
     ask(&sock, req, timeout)?.ok_or_else(|| anyhow!("process {pid} did not answer"))
+}
+
+pub(crate) fn foreground_socket(inst: &Instance, pid: u32) -> Option<PathBuf> {
+    let mut sockets = endpoints(inst).into_iter().filter(|e| e.fg && pid_of_sock(&e.sock) == pid);
+    let socket = sockets.next()?.sock;
+    sockets.next().is_none().then_some(socket)
 }
 
 pub(crate) fn pid_of_sock(p: &Path) -> u32 {
@@ -994,10 +1013,21 @@ pub fn snapshot(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         // in (simax waits for them, up to half the request's time; a runtime without UIKit's bundle loader answers at
         // once): a fresh phone's first snapshot then listed no home-screen icons. Once more after they load.
         settle(inst, Duration::from_millis(300), Duration::from_secs(2));
+        let incomplete = s.foreground_incomplete;
         s = snapshot_once(inst, opt)?;
+        s.foreground_incomplete |= incomplete;
     }
     s.finish();
     Ok(s)
+}
+
+fn valid_receiver_elements(v: &Value) -> bool {
+    v.as_array().is_some_and(|rows| rows.iter().all(|e| {
+        ["role", "oid"].iter().all(|k| e[*k].as_str().is_some_and(|s| !s.is_empty()))
+            && e["focused"].is_boolean()
+            && ["enabled", "web", "offscreen"].iter().all(|k| e.get(*k).is_none_or(Value::is_boolean))
+            && e["frame"].as_array().is_some_and(|r| r.len() == 4 && r.iter().all(Value::is_number))
+    }))
 }
 
 fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
@@ -1006,12 +1036,14 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let timeout = Duration::from_millis(if opt.timeout_ms > 0 { opt.timeout_ms } else { 6000 });
     let mut st = load_refs(inst);
     let t_ask0 = Instant::now();
-    let answers = ask_fg(inst, &req, timeout, &st.stuck);
+    let answers = ask_fg(inst, &req, timeout, &st.stuck)?;
+    let answered: HashSet<PathBuf> = answers.iter().map(|a| a.0.clone()).collect();
     let ask_ms = t_ask0.elapsed().as_millis() as u64;
     let timing_on = std::env::var_os("X86SIM_AX_TIMING").is_some() || std::env::var_os("X86SIM_AX_DEBUG").is_some();
     let mut ep_timings: Vec<String> = Vec::new();
     let was_stuck = std::mem::take(&mut st.stuck);
     let mut snap = Snapshot { phone: inst.name.clone(), platform: inst.platform.clone(), ..Default::default() };
+    snap.foreground_incomplete = !foreground_sockets(inst)?.is_subset(&answered);
     let mut fronts: Vec<(u32, String, bool)> = Vec::new();
     // each app's main window on the display (simax offsets an iPadOS window by its scene's place)
     let mut app_rects: HashMap<String, [f64; 4]> = HashMap::new();
@@ -1024,7 +1056,7 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let mut pixels: Vec<crate::ocr::Region> = Vec::new();
     let n_answers = answers.len();
     // SpringBoard's word on the device: locked, and the processes FrontBoard suspended
-    let sb = answers.iter().filter_map(|a| a.2.as_ref().ok()).find(|v| v["bundle"] == SPRINGBOARD);
+    let sb = answers.iter().find_map(|(sock, _, result)| result.as_ref().ok().filter(|v| v["bundle"] == SPRINGBOARD && v["pid"].as_u64() == Some(u64::from(pid_of_sock(sock)))));
     snap.locked = sb.and_then(|v| v["locked"].as_bool()).unwrap_or(false);
     let suspended: HashSet<u32> = sb.and_then(|v| v["suspended"].as_array()).into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as u32).collect();
     for (sock, ep_ms, r) in answers {
@@ -1044,12 +1076,12 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
                 }
                 if suspended.contains(&pid) {
                     // suspended (a view service such as SafariViewService after its app closed it keeps a foreground
-                    // scene): not on screen. Its marker goes; simax makes it again when the process comes back.
-                    let _ = std::fs::remove_file(sock.with_extension("fg"));
+                    // scene): exclude it from this collection. The guest owns the marker.
                     continue;
                 }
                 // no answer at all: hung, or suspended (an extension RunningBoard suspended keeps its .fg: it draws
                 // nothing either). Said once (the first time), then it gets a short timeout until it answers again.
+                snap.foreground_incomplete = true;
                 st.stuck.insert(pid);
                 let who =
                     format!("{} (pid {pid}: {})", fg_bundle(&sock), if was_stuck.contains(&pid) { "still no answer".to_string() } else { format!("no answer in {:.1} s", timeout.as_secs_f64()) });
@@ -1065,10 +1097,12 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         };
         let bundle = v["bundle"].as_str().unwrap_or("").to_string();
         if let Some(e) = v["error"].as_str() {
+            snap.foreground_incomplete = true;
             snap.busy.push(format!("{bundle} (pid {}: {e})", v["pid"].as_u64().unwrap_or(0)));
             continue;
         }
         if let Some(n) = v["web_pending"].as_u64() {
+            snap.foreground_incomplete |= n != 0;
             snap.busy.push(format!("{bundle} web content ({n} frame(s) did not answer in time; their elements are missing)"));
         }
         if v["animating"].as_bool().unwrap_or(false) {
@@ -1077,10 +1111,14 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         if v["ax_fresh"].as_bool().unwrap_or(false) {
             snap.ax_fresh = true;
         }
+        snap.foreground_incomplete |= bundle.is_empty() || v["pid"].as_u64() != Some(u64::from(pid_of_sock(&sock)));
         let state = v["state"].as_str().unwrap_or("");
         if state != "active" && state != "inactive" {
+            snap.foreground_incomplete |= !matches!(state, "background" | "none");
             continue;
         }
+        snap.foreground_incomplete |= !valid_receiver_elements(&v["elements"])
+            || v.get("partial").is_some_and(|flag| flag.as_bool() != Some(false));
         let proc_space = geo.space(&v);
         let pid = v["pid"].as_u64().unwrap_or(0) as u32;
         // the focus (tvOS): the active process's focused item
@@ -1124,7 +1162,7 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
                 r: String::new(),
                 role: e["role"].as_str().unwrap_or("element").to_string(),
                 label: s(&e["label"]),
-                value: s(&e["value"]),
+                value: (e["role"] != "securefield").then(|| s(&e["value"])).flatten(),
                 id: s(&e["id"]),
                 hint: s(&e["hint"]),
                 href: s(&e["href"]),
@@ -1578,7 +1616,7 @@ pub(crate) fn hid_for(inst: &Instance, sp: Space) -> Hid {
 /// The front app's space now: a quick `info` of the processes on screen (no walk), else the last snapshot's, else the
 /// device orientation's
 pub fn front_space(inst: &Instance) -> Space {
-    let answers = ask_fg(inst, &json!({"op": "info"}), Duration::from_millis(1500), &load_refs(inst).stuck);
+    let answers = ask_fg(inst, &json!({"op": "info"}), Duration::from_millis(1500), &load_refs(inst).stuck).unwrap_or_default();
     let geo = Geometry::of(inst);
     let front = last(inst).map(|s| s.front).unwrap_or_default();
     let mut best: Option<((u8, usize), Space)> = None;
@@ -1800,10 +1838,16 @@ impl Outcome {
 /// Tap an element (ref, id:, text) or a point ("x y"). On an Apple TV (no touchscreen: the Siri Remote moves a focus)
 /// the focus is moved onto the element with the remote's arrows and select is pressed, as XCUIRemote does.
 pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<Outcome> {
+    tap_checked(inst, target, hold_ms, after, &mut || Ok(()))
+}
+
+fn tap_checked(inst: &Instance, target: &str, hold_ms: u64, after: After, check: &mut impl FnMut() -> Result<()>) -> Result<Outcome> {
     if inst.platform == "tvos" {
+        check()?;
         return tv_select(inst, target, hold_ms, after);
     }
     if inst.platform == "xros" {
+        check()?;
         return xr_activate(inst, target, hold_ms, after);
     }
     let (x, y, what, before, sp) = match parse_target(target) {
@@ -1827,6 +1871,7 @@ pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<
         }
     };
     anyhow::ensure!(simhid_up(inst), "{}: its touch input (host/indigohid) does not answer (is the device still starting?)", inst.name);
+    check()?;
     touch_at(inst, sp, x, y, hold_ms);
     let verb = if hold_ms >= 500 { "long-pressed" } else { "tapped" };
     let mut did = format!("{verb} {what} at ({x:.0},{y:.0})");
@@ -2087,6 +2132,11 @@ pub(crate) fn scroll_into_view(inst: &Instance, e: &El) -> Result<()> {
 /// Types text into the focused field as the software keyboard does (insertText: of its UIKeyInput: any Unicode, no
 /// lost keys); `clear` empties it first, `submit` ends with return. `keys`: hardware key presses instead (US layout).
 pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<Outcome> {
+    type_text_checked(inst, text, clear, submit, keys, after, || Ok(()))
+}
+
+pub(crate) fn type_text_checked(inst: &Instance, text: &str, clear: bool, submit: bool, keys: bool, after: After,
+                                mut check: impl FnMut() -> Result<()>) -> Result<Outcome> {
     let before = last(inst);
     if keys {
         // clear: the field emptied by the app first (as without keys), then the key presses
@@ -2096,6 +2146,7 @@ pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: b
         let mut h = Hid::new(&inst.sock);
         for c in text.chars() {
             let crate::keymap::Stroke { usage: u, shift } = crate::keymap::us_stroke(c).ok_or_else(|| anyhow!("no US key for {c:?} (type without keys)"))?;
+            check()?;
             if shift {
                 h.key(true, 225);
             }
@@ -2107,6 +2158,7 @@ pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: b
             std::thread::sleep(Duration::from_millis(20));
         }
         if submit {
+            check()?;
             h.key(true, 0x28);
             h.key(false, 0x28);
         }
@@ -2129,12 +2181,22 @@ pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: b
                 // press makes UIKit take a hardware keyboard as in use, and the software keyboard then never showed
                 // again on this device (not even after a relaunch), so every later form laid out without it
                 if let Some(k) = snapshot(inst, SnapOpts::default()).ok().and_then(|s| software_return_key(&s).cloned()) {
-                    if tap(inst, &format!("@{}", k.r), 60, After::None).is_ok() {
+                    let mut refused = None;
+                    let tapped = tap_checked(inst, &format!("@{}", k.r), 60, After::None, &mut || {
+                        if let Err(err) = check() {
+                            refused = Some(err);
+                            bail!("key destination changed");
+                        }
+                        Ok(())
+                    });
+                    if let Some(err) = refused { return Err(err); }
+                    if tapped.is_ok() {
                         std::thread::sleep(Duration::from_millis(if i + 1 < steps.len() { 600 } else { 400 }));
                         continue;
                     }
                 }
                 let h = h.get_or_insert_with(|| Hid::new(&inst.sock));
+                check()?;
                 h.key(true, 0x28);
                 h.key(false, 0x28);
                 // the Return goes through backboardd to the app's event queue and the next text through simax to its
@@ -2159,7 +2221,7 @@ pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: b
 }
 
 #[derive(Debug, PartialEq)]
-enum TypeStep<'a> {
+pub(crate) enum TypeStep<'a> {
     /// insertText: into the focused field (clear: empty it first)
     Text { text: &'a str, clear: bool },
     /// the Return key (HID usage 0x28)
@@ -2168,7 +2230,7 @@ enum TypeStep<'a> {
 
 /// What `type` does: the text's lines through the app (insertText:), a Return key press between them, and one at the
 /// end for `submit`. `clear` goes with the first insert (an empty one when the text starts with a newline).
-fn type_steps(text: &str, clear: bool, submit: bool) -> Vec<TypeStep<'_>> {
+pub(crate) fn type_steps(text: &str, clear: bool, submit: bool) -> Vec<TypeStep<'_>> {
     let mut v = Vec::new();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
@@ -2798,6 +2860,16 @@ pub fn keyboard(inst: &Instance, what: &str, how: &str, after: After) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_or_malformed_editor_rows_cannot_establish_ownership() {
+        for row in [json!({}), json!({"role":"textfield","oid":"x","frame":[0,0,1,1]}),
+                    json!({"oid":"x","focused":true,"frame":[0,0,1,1]}),
+                    json!({"oid":"","role":"textfield","focused":true,"frame":[0,0,1,1]})] {
+            assert!(!valid_receiver_elements(&json!([row])));
+        }
+    }
+
 
     fn el(r: &str, pid: u32, oid: &str, role: &str, label: &str, y: f64) -> El {
         El { r: r.into(), pid, oid: oid.into(), role: role.into(), label: Some(label.into()), app: "a".into(), layer: "app".into(), frame: [0.0, y, 100.0, 40.0], enabled: true, ..Default::default() }

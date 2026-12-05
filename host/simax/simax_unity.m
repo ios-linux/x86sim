@@ -395,6 +395,13 @@ static NSString* inst_key(Obj* comp) {
 	return ok ? [NSString stringWithFormat:@"unity:%d", u_i32(id_, 0)] : [@"unity:" stringByAppendingString:hexp(comp)];
 }
 
+// Treat unavailable traits as protected. Password and Pin are content types 7 and 8.
+static BOOL plain_component(Obj* field) {
+	int content = u_i32(u_get(field, "contentType"), -1);
+	int input = u_i32(u_get(field, "inputType"), -1);
+	return content >= 0 && content != 7 && content != 8 && (input == 0 || input == 1);
+}
+
 // uGUI / TextMeshPro
 static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 	Klass *button = u_class("UnityEngine.UI", "Button"), *toggle = u_class("UnityEngine.UI", "Toggle"),
@@ -412,8 +419,8 @@ static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 			value = fmtf(u_f32(u_get(c, "value"), 0));
 			cls = @"UnityEngine.UI.Slider";
 		} else if (u_is(c, input) || u_is(c, tmpin)) {
-			role = @"textfield";
-			value = u_str(u_get(c, "text"));
+			role = plain_component(c) ? @"textfield" : @"securefield";
+			if ([role isEqual:@"textfield"]) value = u_str(u_get(c, "text"));
 			label = text_of(u_get(c, "placeholder"));
 			cls = u_is(c, input) ? @"UnityEngine.UI.InputField" : @"TMPro.TMP_InputField";
 		} else if (u_is(c, text) || u_is(c, tmptext)) {
@@ -438,7 +445,7 @@ static void ugui(Geo* g, NSArray* comps, NSMutableArray* out) {
 		if (out.count == before) continue;
 		NSMutableDictionary* d = out.lastObject;
 		if (![role isEqualToString:@"text"] && !u_b(u_call(c, "IsInteractable", 0, NULL, NULL, NULL), YES)) d[@"enabled"] = @NO;
-		if ([role isEqualToString:@"textfield"] && u_b(u_get(c, "isFocused"), NO)) d[@"focused"] = @YES;
+		if (([role isEqual:@"textfield"] || [role isEqual:@"securefield"]) && u_b(u_get(c, "isFocused"), NO)) d[@"focused"] = @YES;
 		if ([role isEqualToString:@"adjustable"]) {
 			d[@"min"] = @(u_f32(u_get(c, "minValue"), 0));
 			d[@"max"] = @(u_f32(u_get(c, "maxValue"), 1));
@@ -479,7 +486,11 @@ static void uitk_walk(Geo* g, Obj* ve, UV2 p0, UV2 k, NSString* path, NSMutableA
 				label = u_str(u_get(ve, "label"));
 				Obj* val = u_get(ve, "value");
 				if (!strcmp(kind, "Toggle")) { role = @"switch"; value = u_b(val, NO) ? @"1" : @"0"; }
-				else if (!strcmp(kind, "TextField")) { role = @"textfield"; value = u_str(val); }
+				else if (!strcmp(kind, "TextField")) {
+					BOOL protected = u_b(u_get(ve, "isPasswordField"), YES);
+					role = protected ? @"securefield" : @"textfield";
+					if (!protected) value = u_str(val);
+				}
 				else { role = @"adjustable"; value = !strcmp(kind, "SliderInt") ? [NSString stringWithFormat:@"%d", u_i32(val, 0)] : fmtf(u_f32(val, 0)); }
 			}
 			if (!label) label = u_str(u_get(ve, "name"));
@@ -632,6 +643,9 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 		for (NSValue* v in u_objects(@[ [NSValue valueWithPointer:k] ])) {
 			Obj* f = v.pointerValue;
 			if (!u_b(u_get(f, "isFocused"), NO)) continue;
+			if (req[@"expected_oid"] && (![req[@"expected_oid"] isEqual:hexp(f)] ||
+				![req[@"component"] isEqual:inst_key(f)] || !plain_component(f) ||
+				!u_b(u_get(f, "isActiveAndEnabled"), NO))) continue;
 			NSString* old = clear ? @"" : (u_str(u_get(f, "text")) ?: @"");
 			NSString* now = [old stringByAppendingString:t];
 			void* a[] = { u_mkstr(now) };
@@ -643,6 +657,7 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			if (kb) u_call(kb, "set_text", 1, NULL, a, NULL);
 			Obj* ev = u_get(f, "onEndEdit");
 			if (ev) u_call(ev, "Invoke", 1, NULL, a, NULL);
+			if (req[@"expected_oid"]) return @{ @"inserted": @YES, @"expected_oid": hexp(f) };
 			BOOL pwd = (u_i32(u_get(f, "contentType"), 0) == 7);  // ContentType.Password
 			NSMutableDictionary* r = [NSMutableDictionary dictionaryWithDictionary:@{
 				@"typed": @(t.length),
@@ -652,6 +667,7 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			return r;
 		}
 	}
+	if (req[@"expected_oid"]) return nil;
 	// UI Toolkit: the focused element of a document's panel, when it is a text field
 	Klass* doc = u_class("UnityEngine.UIElements", "UIDocument");
 	if (doc)
