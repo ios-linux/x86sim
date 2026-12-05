@@ -1073,6 +1073,16 @@ impl Server {
         matched.then_some(addrs)
     }
 
+    /// True if `name` matches any registered local or remote service (live or still probing) on `ifindex`.
+    fn has_service(&self, name: &str, ifindex: u32) -> bool {
+        let n = dotted(name).to_lowercase();
+        let rg = self.reg.lock().unwrap();
+        rg.regs.iter().map(|(_, r)| r).chain(rg.remote_regs.values()).any(|reg| {
+            let reg_iface = self.iface(reg.ifindex);
+            n == reg.full_name().to_lowercase() && (ifindex == 0 || reg_iface == ifindex)
+        })
+    }
+
     /// (rdata, ifindex) list + ttl for SRV / TXT of a registered service's full name, A / AAAA of a registering host;
     /// None if the name is not ours
     fn local_records(&self, name: &str, rrtype: u16, ifindex: u32) -> Option<(Vec<(Vec<u8>, u32)>, u32)> {
@@ -1191,9 +1201,13 @@ fn do_addrinfo(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, pr
     }
 }
 
-fn do_query(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, (name, rrtype, rrclass): (String, u16, u16)) {
+fn do_query(srv: &Server, conn: &Conn, ctx: Ctx, flags: u32, ifindex: u32, (name, rrtype, rrclass): (String, u16, u16), skip_local_txt: bool) {
     let iface = srv.iface(ifindex);
-    if let Some((local, ttl)) = srv.local_records(&name, rrtype, ifindex) {
+    if skip_local_txt && rrtype == T_TXT {
+        if srv.has_service(&name, ifindex) {
+            return;
+        }
+    } else if let Some((local, ttl)) = srv.local_records(&name, rrtype, ifindex) {
         for (rdata, reply_iface) in &local {
             conn.reply(reply_op(QUERY), &ctx, F_ADD, *reply_iface, ERR_NONE, &rr(&dotted(&name), rrtype, rrclass, rdata, ttl));
         }
@@ -1337,7 +1351,10 @@ impl Session {
                 answer_error(ERR_NONE);
                 let already_answered = srv.subscribe_txt_query(&conn, ctx, &name, rrtype, rrclass, ifindex);
                 if !already_answered {
-                    std::thread::spawn(move || do_query(&srv, &conn, ctx, flags, ifindex, (name, rrtype, rrclass)));
+                    // For T_TXT queries, subscribe_txt_query already checked local/remote live records under the Registry lock,
+                    // so do_query skips the second local registry lookup (preventing duplicate F_ADD across probing->live)
+                    // while still resolving external DNS TXT records if any.
+                    std::thread::spawn(move || do_query(&srv, &conn, ctx, flags, ifindex, (name, rrtype, rrclass), rrtype == T_TXT));
                 }
             }
             GETPROPERTY => {
@@ -2039,5 +2056,60 @@ mod tests {
         assert_eq!((op_gone, f_gone, if_gone), (reply_op(BROWSE), 0, 9));
         let (top_gone, tf_gone, tif_gone, _, _) = read_reply(&mut tr);
         assert_eq!((top_gone, tf_gone, tif_gone), (reply_op(QUERY), 0, 9));
+    }
+
+    #[test]
+    fn txt_query_during_probing_delivers_single_add_without_duplicate() {
+        let srv = Server::new(
+            2,
+            BrokerConfig {
+                broker_addr: None,
+                token: None,
+                advertise_ip: None,
+                node_name: Some("probe-test".into()),
+                probe_delay: Some(Duration::from_millis(80)),
+            },
+        );
+        let (rw, _rr) = UnixStream::pair().unwrap();
+        let conn_reg = Conn::new(1, rw);
+        srv.register(
+            &conn_reg,
+            [1; 8],
+            Reg {
+                reg_id: 0,
+                generation: 0,
+                name: "ProbingPeer".into(),
+                rtype: "_x86sim-mc._tcp.".into(),
+                domain: "local.".into(),
+                host: srv.local_hostname.clone(),
+                port: 43000u16.to_be_bytes().to_vec(),
+                txt: b"\x04p=1!".to_vec(),
+                ttl: 120,
+                ifindex: 2,
+                live: false,
+                advertise_ip: None,
+            },
+        );
+
+        let full_name = "ProbingPeer._x86sim-mc._tcp.local.".to_string();
+        let (qw, mut qr) = UnixStream::pair().unwrap();
+        let conn_q = Conn::new(2, qw);
+        let ctx_q: Ctx = [7; 8];
+
+        // Subscribe while the service is still probing (live == false): returns false, registers subscriber.
+        assert!(!srv.subscribe_txt_query(&conn_q, ctx_q, &full_name, T_TXT, 1, 0));
+
+        // Force the probing -> live publication to complete and deliver the single F_ADD reply first.
+        let (op, flags, ifindex, err, _body) = read_reply(&mut qr);
+        assert_eq!((op, flags, ifindex, err), (reply_op(QUERY), F_ADD, 2, ERR_NONE));
+        assert!(srv.find("ProbingPeer", "_x86sim-mc._tcp.", "local.").is_some());
+
+        // Now run the deferred worker do_query(..., skip_local_txt = true) AFTER publication,
+        // including F_TIMEOUT | F_RETURN_INTERMEDIATES flags: must neither duplicate F_ADD nor emit negative reply.
+        do_query(&srv, &conn_q, ctx_q, F_TIMEOUT | F_RETURN_INTERMEDIATES, 0, (full_name, T_TXT, 1), true);
+
+        qr.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+        let mut scratch = [0u8; 4];
+        assert!(qr.read(&mut scratch).is_err(), "deferred do_query must not send a second TXT reply after probing publication");
     }
 }
