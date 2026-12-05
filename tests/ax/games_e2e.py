@@ -123,7 +123,10 @@ class Games(Run):
 
     def unityfake(self, app, stripped):
         tag = "unityfake%s" % (" stripped" if stripped else "")
-        if not self.launch(app, UNITY, "Score: 0", {"X86UNITY_STRIPPED": "1"} if stripped else None):
+        env = {"X86UNITY_TEST_GUARD": "1"}
+        if stripped:
+            env.update(X86UNITY_STRIPPED="1", X86UNITY_TMP="1")
+        if not self.launch(app, UNITY, "Score: 0", env):
             self.check("%s: app up (the reader lists Score: 0)" % tag, False)
             return
         s, _ = self.m.snap()

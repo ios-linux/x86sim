@@ -660,7 +660,7 @@ NSDictionary* simax_unity_type(NSDictionary* req) {
 			if (!u_b(u_get(f, "isFocused"), NO)) continue;
 			if (req[@"expected_oid"] && (![req[@"expected_oid"] isEqual:hexp(f)] ||
 				![req[@"component"] isEqual:inst_key(f)] || !plain_component(f) ||
-				!u_b(u_get(f, "isActiveAndEnabled"), NO) ||
+				u_b(u_get(f, "readOnly"), YES) || !u_b(u_get(f, "isActiveAndEnabled"), NO) ||
 				!u_b(u_call(f, "IsInteractable", 0, NULL, NULL, NULL), NO))) continue;
 			if (req[@"expected_oid"] && [req[@"check"] boolValue])
 				return @{ @"inserted": @YES, @"expected_oid": hexp(f), @"protected": @NO };

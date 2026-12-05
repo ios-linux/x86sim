@@ -105,7 +105,9 @@ PAGES = {
 <script>setTimeout(() => { const t = Date.now(); while (Date.now() - t < 20000) {} document.title = 'Done'; }, 2000)</script>""",
     "/form.html": """<!doctype html><meta name=viewport content='width=device-width'><title>Form</title>
 <form id=f onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'Sent ' + q.value"><input id=q name=q
- placeholder="Web field" style="font-size:20px;width:80%"></form><p id=out>Not sent</p>""",
+ placeholder="Web field" style="font-size:20px;width:80%"></form><p id=out>Not sent</p>
+<div contenteditable id=masked style="-webkit-text-security:disc">masked-editor-marker</div>
+<input type=search id=search style="-webkit-text-security:disc" value="masked-search-marker">""",
     "/inner.html": """<!doctype html><title>Inner</title><body style="margin:8px">
 <button id=b onclick="this.textContent='Clicked ' + location.search.slice(1)">Press inner</button>
 <p>Inside frame text</p><script>document.title = 'Inner ' + location.search.slice(1)</script>""",
@@ -384,7 +386,13 @@ class Run:
         # a web form, typed into from Safari
         self.m.call("open_url", url="http://127.0.0.1:%d/form.html" % port, after="none")
         self.m.call("wait_for", target="Not sent", timeout=60)
-        self.m.call("tap", target="Web field", after="none")
+        scene, _ = self.m.snap()
+        for ident in ("masked", "search"):
+            self.check("type: masked web " + ident, bool(els(scene, id="^" + ident + "$", role="^securefield$")))
+        action, _, err, _ = self.m.call("tap", target="Web field", after="full")
+        self.check("type: ordinary action includes form snapshot", not err and "Not sent" in action)
+        for marker in ("masked-editor-marker", "masked-search-marker"):
+            self.check("type: web editor text stays private", marker not in json.dumps(scene) and marker not in action)
         time.sleep(1.5)   # the web view takes the focus a moment after the tap (text inserted before it is lost)
         self.m.call("type", text="abc\n", after="none")
         ok = not self.m.call("wait_for", target="Sent abc", timeout=10)[2]

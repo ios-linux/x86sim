@@ -8,6 +8,7 @@
 // X86UNITY_STRIPPED=1: Object.FindObjectsByType / FindObjectsOfType are missing (code stripping); SceneManager and the
 // transform walk are there (the reader's fallback). Every touch / text change is logged as an X86TEST line.
 #import <UIKit/UIKit.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -236,7 +237,9 @@ static Obj* m_worldCorners(Obj* s, void** a) {
 	return NULL;
 }
 static Obj* m_rootCanvas(Obj* s, void** a) { return s; }
-static Obj* m_renderMode(Obj* s, void** a) { return box_i(0); }
+static Obj* m_zero(Obj* s, void** a) { return box_i(0); }
+static int read_only;
+static Obj* m_readOnly(Obj* s, void** a) { return read_only < 0 ? NULL : box_b(read_only); }
 static Obj* m_null(Obj* s, void** a) { return NULL; }
 static Obj* g_cam;
 static Obj* m_main(Obj* s, void** a) { return g_cam; }
@@ -319,7 +322,7 @@ static void build_types(void) {
 	kButton = defk("UnityEngine.UI", "Button", kSelectable);
 	kToggle = defk("UnityEngine.UI", "Toggle", kSelectable);
 	kSlider = defk("UnityEngine.UI", "Slider", kSelectable);
-	kInputField = defk("UnityEngine.UI", "InputField", kSelectable);
+	kInputField = getenv("X86UNITY_TMP") ? defk("TMPro", "TMP_InputField", kSelectable) : defk("UnityEngine.UI", "InputField", kSelectable);
 	kGraphic = defk("UnityEngine.UI", "Graphic", kBehaviour);
 	kText = defk("UnityEngine.UI", "Text", kGraphic);
 	kEvent = defk("UnityEngine.Events", "UnityEvent`1", NULL);
@@ -346,7 +349,7 @@ static void build_types(void) {
 	defm(kTransform, "GetChild", 1, NULL, m_getChild, 0);
 	defm(kRectTransform, "GetWorldCorners", 1, NULL, m_worldCorners, 0);
 	defm(kCanvas, "get_rootCanvas", 0, NULL, m_rootCanvas, 0);
-	defm(kCanvas, "get_renderMode", 0, NULL, m_renderMode, 0);
+	defm(kCanvas, "get_renderMode", 0, NULL, m_zero, 0);
 	defm(kCanvas, "get_worldCamera", 0, NULL, m_null, 0);
 	defm(kCamera, "get_main", 0, NULL, m_main, 1);
 	defm(kCamera, "WorldToScreenPoint", 1, "UnityEngine.Vector3", m_w2s, 0);
@@ -361,6 +364,9 @@ static void build_types(void) {
 	defm(kSlider, "get_value", 0, NULL, m_value, 0);
 	defm(kSlider, "get_minValue", 0, NULL, m_min, 0);
 	defm(kSlider, "get_maxValue", 0, NULL, m_max, 0);
+	defm(kInputField, "get_contentType", 0, NULL, m_zero, 0);
+	defm(kInputField, "get_inputType", 0, NULL, m_zero, 0);
+	defm(kInputField, "get_readOnly", 0, NULL, m_readOnly, 0);
 	defm(kInputField, "get_text", 0, NULL, m_inText, 0);
 	defm(kInputField, "set_text", 1, NULL, m_setInText, 0);
 	defm(kInputField, "get_isFocused", 0, NULL, m_focused, 0);
@@ -473,6 +479,32 @@ int32_t il2cpp_string_length(Obj* s) { return *(int32_t*)((char*)s + 16); }
 uint32_t il2cpp_array_length(Obj* a) { return (uint32_t)((Arr*)a)->len; }
 Obj* il2cpp_array_new(Klass* k, uintptr_t n) { return mkarr(k, n); }
 
+// Exercise the injected writer directly with a focused plain field and a valid binding.
+static void test_read_only(void) {
+	const char* path = getenv("X86SIM_AX_DYLIB");
+	void* handle = path ? dlopen(path, RTLD_NOLOAD | RTLD_LAZY) : NULL;
+	NSCAssert(handle, @"simax unavailable");
+	NSDictionary* (*writer)(NSDictionary*) = dlsym(handle, "simax_unity_type");
+	NSCAssert(writer, @"simax Unity writer unavailable");
+	int iid = *(int32_t*)il2cpp_object_unbox(m_iid((Obj*)g_input, NULL));
+	NSMutableDictionary* req = [@{ @"expected_oid": [NSString stringWithFormat:@"%lx", (unsigned long)(uintptr_t)g_input],
+		@"component": [NSString stringWithFormat:@"unity:%d", iid], @"text": @"guard probe", @"check": @YES } mutableCopy];
+	g_input->focused = 1;
+	NSCAssert([writer(req)[@"inserted"] boolValue], @"writable control must accept a key check");
+	Obj* old = g_input->text;
+	for (read_only = -1; read_only <= 1; read_only += 2) {
+		for (NSNumber* check in @[@YES, @NO]) {
+			req[@"check"] = check;
+			NSCAssert(![writer(req)[@"inserted"] boolValue], @"read-only or unavailable must reject");
+			NSCAssert(g_input->text == old && !g_input->ended, @"writer changed the protected field");
+		}
+	}
+	read_only = 0;
+	g_input->focused = 0;
+	[req release];
+	dlclose(handle);
+}
+
 // -- the view
 @interface UnityView : UIView
 @end
@@ -528,6 +560,8 @@ static void refresh(void) {
 	x86unity_log("scene", g_stripped ? "stripped" : "full");
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+	static BOOL tested;
+	if (!tested && getenv("X86UNITY_TEST_GUARD")) { test_read_only(); tested = YES; }
 	CGPoint p = [touches.anyObject locationInView:self];
 	// front-most first: the last made
 	for (int i = ngo - 1; i >= 0; i--) {

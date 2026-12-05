@@ -2133,7 +2133,7 @@ pub(crate) fn scroll_into_view(inst: &Instance, e: &El) -> Result<()> {
 /// Types text into the focused field as the software keyboard does (insertText: of its UIKeyInput: any Unicode, no
 /// lost keys); `clear` empties it first, `submit` ends with return. `keys`: hardware key presses instead (US layout).
 pub fn type_text(inst: &Instance, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<Outcome> {
-    type_text_checked(inst, text, clear, submit, keys, after, || Ok(()))
+    crate::axact::type_into(inst, None, text, clear, submit, keys, after)
 }
 
 pub(crate) fn type_text_checked(inst: &Instance, text: &str, clear: bool, submit: bool, keys: bool, after: After,

@@ -1113,8 +1113,13 @@ mod tests {
         let secret = "private-input-marker";
         let receiver = std::thread::spawn(move || {
             // A missing, refused, legacy or malformed peer blocks typing before the focus request.
-            for (round, secure) in [false, false, false, false, false, false, false, true, true, false, false].into_iter().enumerate() {
-                let ops: &[&str] = if round < 6 { &["tree"] } else { &["tree", "focus", "insert_bound"] };
+            for round in 0..=12 {
+                let secure = matches!(round, 7 | 8);
+                let ops: &[&str] = match round {
+                    0..=5 => &["tree"],
+                    12 => &["tree", "focus"], // unknown initial privacy
+                    _ => &["tree", "focus", "insert_bound"],
+                };
                 for &op in ops {
                     let (mut stream, _) = listener.accept().unwrap();
                     let mut line = String::new();
@@ -1126,8 +1131,9 @@ mod tests {
                         "tree" => json!({"bundle":"app","pid":42,"state":"active","partial":false,"screen":[100,200],"elements":[
                             {"oid":"x","role":role,"focused":true,"frame":[0,0,50,20]},
                             {"oid":"mirror","role":"text","focused":false,"label":secret,"frame":[0,60,50,20]}]}),
-                        "focus" => json!({"kind":role,"privacy":if secure {"secure"} else {"plain"}, "pid":42,
+                        "focus" => json!({"kind":role,"privacy":if secure {"secure"} else if round == 12 {"unknown"} else {"plain"}, "pid":42,
                             "focused":true,"text_input":true,"expected_oid":"x","oid":"x","input_binding":"grant"}),
+                        _ if round == 11 => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","value":secret}),
                         _ => json!({"inserted":true,"pid":42,"oid":"x","expected_oid":"x","protected":secure || round >= 9,"value":secret}),
                     };
                     writeln!(stream, "{reply}").unwrap();
@@ -1165,12 +1171,15 @@ mod tests {
         let plain = type_into(&inst, None, "ordinary", false, false, false, After::None).unwrap();
         assert!(plain.did.contains("ordinary"));
         // Initially secure, then initially plain with a protected final insert acknowledgment.
-        for after in [After::Full, After::Diff, After::Full, After::Diff] {
-            let reply = type_into(&inst, None, secret, false, false, false, after).unwrap();
+        for after in [After::Full, After::Diff, After::Full, After::Diff, After::Full] {
+            let reply = ax::type_text(&inst, secret, false, false, false, after).unwrap();
             assert!(reply.screen.is_none() && reply.diff.is_none());
             assert!(!reply.text().contains(secret));
             assert!(!serde_json::to_string(&reply).unwrap().contains(secret));
         }
+        let err = ax::type_text(&inst, secret, false, false, false, After::Diff).unwrap_err();
+        assert!(err.to_string().contains("cannot confirm input privacy"));
+        assert!(!err.to_string().contains(secret));
         receiver.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
