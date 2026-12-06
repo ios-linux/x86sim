@@ -2411,7 +2411,7 @@ static void serve(int fd) {
 				// this runs outside the @try below: a timeout that is no number ("timeout": []) must not raise here
 				id tv = req[@"timeout"];
 				double timeout = [tv isKindOfClass:[NSNumber class]] ? [tv doubleValue] : 5.0;
-				if (!(timeout >= 0.1)) timeout = 0.1;
+				if (!(timeout >= 0.05)) timeout = 0.05;
 				if (timeout > 600) timeout = 600;
 				__block NSData* answer = nil;
 				dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -2419,8 +2419,8 @@ static void serve(int fd) {
 				dispatch_async(dispatch_get_main_queue(), ^{
 					uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 					@try {
-						// Let the socket worker return its timeout if this write is already overdue.
-						if ([req[@"op"] isEqual:@"insert_bound"] && (t1 - t0) >= timeout * NSEC_PER_SEC) return;
+						// Drop any queued request whose caller already timed out so cold launches do not accumulate stale tree walks.
+						if ((t1 - t0) >= (uint64_t)(timeout * (double)NSEC_PER_SEC)) return;
 						handle(req, ^(NSDictionary* r) {
 							NSMutableDictionary* m = [r mutableCopy];
 							m[@"wait_ms"] = @((t1 - t0) / 1000000);
@@ -2447,16 +2447,8 @@ out:
 }
 
 static void* listen_thread(void* arg) {
-	struct sockaddr_un a = { 0 };
-	int s = socket(AF_UNIX, SOCK_STREAM, 0);
-	a.sun_family = AF_UNIX;
-	strlcpy(a.sun_path, g_path, sizeof(a.sun_path));
-	unlink(g_path);
-	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 4) != 0) {
-		alog("cannot listen on %s: errno %d", g_path, errno);
-		close(s);
-		return NULL;
-	}
+	int s = (int)(intptr_t)arg;
+	if (s < 0) return NULL;
 	alog("listening on %s", g_path);
 	for (;;) {
 		// Darling's accept() needs an address buffer (simhid listen_thread)
@@ -2506,9 +2498,29 @@ static void cleanup(void) {
 }
 
 static void start(void) {
+	struct sockaddr_un a = { 0 };
+	int s = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (s < 0) {
+		alog("cannot create socket for %s: errno %d", g_path, errno);
+		return;
+	}
+	a.sun_family = AF_UNIX;
+	strlcpy(a.sun_path, g_path, sizeof(a.sun_path));
+	unlink(g_path);
+	// Bind and listen synchronously before writing .fg so host snapshots never observe a .fg marker before the socket is accepting.
+	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 4) != 0) {
+		alog("cannot listen on %s: errno %d", g_path, errno);
+		close(s);
+		return;
+	}
 	atexit(cleanup);
 	pthread_t t;
-	pthread_create(&t, NULL, listen_thread, NULL);
+	if (pthread_create(&t, NULL, listen_thread, (void*)(intptr_t)s) != 0) {
+		alog("cannot spawn listen_thread for %s: errno %d", g_path, errno);
+		close(s);
+		cleanup();
+		return;
+	}
 	pthread_detach(t);
 	NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
 	for (NSString* n in @[ UIApplicationWillEnterForegroundNotification, UIApplicationDidBecomeActiveNotification ])
