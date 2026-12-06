@@ -1410,8 +1410,7 @@ mod tests {
                 Err("unsupported".into())
             };
             send_reply(&mut tx, 9, result).unwrap();
-            let (header, fd) = rbuf.recv_header().unwrap();
-            assert_eq!(fd.is_some(), success);
+            let (header, hdr_start) = rbuf.recv_header().unwrap();
             let mut h = Rd::new(&header);
             assert_eq!(
                 (h.u32(), h.u32(), h.u64()),
@@ -1419,6 +1418,8 @@ mod tests {
             );
             let mut body = [0; 16];
             rbuf.read_exact(&mut body).unwrap();
+            let fd = rbuf.take_fd_for_frame(hdr_start, false);
+            assert_eq!(fd.is_some(), success);
             let mut b = Rd::new(&body);
             assert_eq!(
                 (b.i32(), b.u32(), b.u64()),

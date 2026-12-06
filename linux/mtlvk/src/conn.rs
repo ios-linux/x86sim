@@ -4061,7 +4061,21 @@ struct Att {
 
 const RECV_BUF_CAP: usize = 64 * 1024;
 
-/// Buffered Unix-stream frame reader that coalesces small reads while keeping exact `SCM_RIGHTS` byte-offset alignment.
+/// Returns whether a client->server VKMTL frame carries an `SCM_RIGHTS` fd in its wire contract.
+fn frame_expects_fd(op: u32, payload: &[u8]) -> bool {
+    match op {
+        BUF_NEW => payload.len() >= 36 && u32::from_le_bytes(payload[32..36].try_into().unwrap()) != 0,
+        TEX_BIND_SURFACE => true,
+        _ => false,
+    }
+}
+
+/// Buffered Unix-stream frame reader that coalesces small reads while keeping exact `SCM_RIGHTS` alignment.
+///
+/// Linux `unix_stream_read_generic()` may coalesce earlier non-fd skbs with at most one `SCM_RIGHTS` skb in a
+/// single `recvmsg` span `[msg_start, msg_end)` (and always stops before a second `SCM_RIGHTS` skb). Recording
+/// each fd with its `[msg_start, msg_end)` span and matching it after reading `(op, payload)` binds every fd
+/// to its exact `BUF_NEW(has_fd!=0)` / `TEX_BIND_SURFACE` frame without breaking coalesced reads.
 struct RecvBuf {
     fd: RawFd,
     buf: Vec<u8>,
@@ -4069,7 +4083,7 @@ struct RecvBuf {
     len: usize,
     stream_pos: u64,
     stream_end: u64,
-    fds: VecDeque<(u64, OwnedFd)>,
+    fds: VecDeque<(u64, u64, OwnedFd)>,
 }
 
 impl RecvBuf {
@@ -4101,6 +4115,7 @@ impl RecvBuf {
             }
             let msg_start = self.stream_end;
             self.stream_end += n as u64;
+            let msg_end = self.stream_end;
             // SAFETY: walking the control messages written by recvmsg.
             unsafe {
                 let mut cm = libc::CMSG_FIRSTHDR(&msg);
@@ -4109,7 +4124,7 @@ impl RecvBuf {
                         let count = ((*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
                         let data = libc::CMSG_DATA(cm) as *const RawFd;
                         for i in 0..count {
-                            self.fds.push_back((msg_start, OwnedFd::from_raw_fd(*data.add(i))));
+                            self.fds.push_back((msg_start, msg_end, OwnedFd::from_raw_fd(*data.add(i))));
                         }
                     }
                     cm = libc::CMSG_NXTHDR(&msg, cm);
@@ -4146,23 +4161,42 @@ impl RecvBuf {
         Ok(())
     }
 
-    /// Reads one 16-byte message header, picking up the first SCM_RIGHTS fd aligned to its byte range.
-    fn recv_header(&mut self) -> io::Result<([u8; 16], Option<OwnedFd>)> {
+    /// Reads one 16-byte message header and returns `(hdr, hdr_start_offset)`.
+    fn recv_header(&mut self) -> io::Result<([u8; 16], u64)> {
         let hdr_start = self.stream_pos;
         let mut hdr = [0u8; 16];
         self.read_exact(&mut hdr)?;
-        let hdr_end = self.stream_pos;
-        let mut passed = None;
-        while let Some(&(off, _)) = self.fds.front() {
-            if off >= hdr_end {
+        Ok((hdr, hdr_start))
+    }
+
+    /// Claims the `SCM_RIGHTS` fd belonging to the frame that started at `hdr_start`.
+    fn take_fd_for_frame(&mut self, hdr_start: u64, expects_fd: bool) -> Option<OwnedFd> {
+        while let Some(&(_, msg_end, _)) = self.fds.front() {
+            if msg_end <= hdr_start {
+                self.fds.pop_front();
+            } else {
                 break;
             }
-            let (fd_off, fd) = self.fds.pop_front().unwrap();
-            if fd_off >= hdr_start && passed.is_none() {
+        }
+        let at_span_end = self.pos == self.len;
+        if !expects_fd && !at_span_end {
+            return None;
+        }
+        let mut passed = None;
+        if let Some(&(msg_start, msg_end, _)) = self.fds.front() {
+            if hdr_start >= msg_start && hdr_start < msg_end {
+                let (_, _, fd) = self.fds.pop_front().unwrap();
                 passed = Some(fd);
+                while let Some(&(next_start, _, _)) = self.fds.front() {
+                    if next_start == msg_start {
+                        self.fds.pop_front();
+                    } else {
+                        break;
+                    }
+                }
             }
         }
-        Ok((hdr, passed))
+        passed
     }
 }
 
@@ -4251,7 +4285,7 @@ pub fn serve(
     let mut cached = Vec::new();
     eprintln!("mtlvk: conn{n}: connected");
     loop {
-        let (hdr, passed) = match rx.recv_header() {
+        let (hdr, hdr_start) = match rx.recv_header() {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("mtlvk: conn{n}: closed ({e})");
@@ -4267,6 +4301,7 @@ pub fn serve(
             eprintln!("mtlvk: conn{n}: truncated message");
             return;
         }
+        let passed = rx.take_fd_for_frame(hdr_start, frame_expects_fd(op, payload));
         if state.log {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
         }
@@ -5734,34 +5769,43 @@ mod tests {
         let (tx, rx_stream) = UnixStream::pair().unwrap();
         let fd2 = make_pipe_with(b"FD2");
         let fd4 = make_pipe_with(b"FD4");
+        let mut buf_new_no_fd = Wr::default();
+        buf_new_no_fd.u64(1).u64(64).u64(0).u64(0).u32(0).u32(0);
+        let mut buf_new_with_fd = Wr::default();
+        buf_new_with_fd.u64(2).u64(4096).u64(0).u64(0).u32(1).u32(0);
         let large_body: Vec<u8> = (0..(RECV_BUF_CAP + 4096)).map(|i| (i % 251) as u8).collect();
 
         // Spawn writer because large_body may exceed default AF_UNIX socket buffer on some kernels.
+        let b0 = buf_new_no_fd.0.clone();
+        let b1 = buf_new_with_fd.0.clone();
         let large_clone = large_body.clone();
         let writer = std::thread::spawn(move || {
-            send_frame(&tx, 1, 11, b"hello", None);
-            send_frame(&tx, 2, 22, b"with-fd-2", Some(fd2.as_raw_fd()));
-            send_frame(&tx, 3, 33, b"after-fd", None);
-            send_frame(&tx, 4, 44, &large_clone, Some(fd4.as_raw_fd()));
-            send_frame(&tx, 5, 55, b"post-large", None);
+            send_frame(&tx, OBJ_DEL, 11, &[1, 2, 3, 4, 5, 6, 7, 8], None);
+            send_frame(&tx, BUF_NEW, 15, &b0, None);
+            send_frame(&tx, BUF_NEW, 22, &b1, Some(fd2.as_raw_fd()));
+            send_frame(&tx, SYNC, 33, &[], None);
+            send_frame(&tx, TEX_BIND_SURFACE, 44, &large_clone, Some(fd4.as_raw_fd()));
+            send_frame(&tx, OBJ_DEL, 55, &[9, 8, 7, 6, 5, 4, 3, 2], None);
         });
 
         let mut rx = RecvBuf::new(rx_stream.as_raw_fd());
         let expected: Vec<(u32, u64, &[u8], Option<&[u8]>)> = vec![
-            (1, 11, b"hello", None),
-            (2, 22, b"with-fd-2", Some(b"FD2")),
-            (3, 33, b"after-fd", None),
-            (4, 44, large_body.as_slice(), Some(b"FD4")),
-            (5, 55, b"post-large", None),
+            (OBJ_DEL, 11, &[1, 2, 3, 4, 5, 6, 7, 8], None),
+            (BUF_NEW, 15, buf_new_no_fd.0.as_slice(), None),
+            (BUF_NEW, 22, buf_new_with_fd.0.as_slice(), Some(b"FD2")),
+            (SYNC, 33, &[], None),
+            (TEX_BIND_SURFACE, 44, large_body.as_slice(), Some(b"FD4")),
+            (OBJ_DEL, 55, &[9, 8, 7, 6, 5, 4, 3, 2], None),
         ];
         for (want_op, want_seq, want_body, want_tag) in expected {
-            let (hdr, passed) = rx.recv_header().unwrap();
+            let (hdr, hdr_start) = rx.recv_header().unwrap();
             let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
             let size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
             let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
             assert_eq!((op, seq, size), (want_op, want_seq, want_body.len()));
             let mut body = vec![0u8; size];
             rx.read_exact(&mut body).unwrap();
+            let passed = rx.take_fd_for_frame(hdr_start, frame_expects_fd(op, &body));
             assert_eq!(body.as_slice(), want_body);
             match (passed, want_tag) {
                 (Some(fd), Some(tag)) => {
