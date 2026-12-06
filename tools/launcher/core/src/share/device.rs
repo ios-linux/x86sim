@@ -235,8 +235,8 @@ impl Devices {
         } else if let Some(on) = b["increase_contrast"].as_bool() {
             cli(inst, &["ui", "increase_contrast", if on { "enabled" } else { "disabled" }])
         } else if let Some(v) = b["fidelity"].as_str() {
-            if !["fast", "high"].contains(&v) {
-                return Err(bad(400, "fidelity: fast or high"));
+            if !["1x", "fast", "high"].contains(&v) {
+                return Err(bad(400, "fidelity: 1x, fast or high"));
             }
             cli(inst, &["fidelity", v])
         } else if let Some(on) = b["hw_keyboard"].as_bool() {

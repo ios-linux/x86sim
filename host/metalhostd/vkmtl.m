@@ -188,7 +188,9 @@ static void* vk_call_fd(uint32_t op, const void* payload, uint32_t size, int fd,
 static void* vk_call(uint32_t op, const void* payload, uint32_t size, uint32_t* out_size) { return vk_call_fd(op, payload, size, -1, out_size); }
 
 @class VKMTLCommandBuffer;
+__thread pid_t g_vkmtl_client_pid = 0;
 static void vk_cb_done(uint64_t cb, uint32_t status, uint32_t error, double start, double end);
+static void vk_wake_all_inflight(void);
 
 static void* vk_reader(void* arg) {
 	(void)arg;
@@ -235,6 +237,7 @@ static void* vk_reader(void* arg) {
 	g_sock = -1;
 	pthread_cond_broadcast(&g_pcond);
 	pthread_mutex_unlock(&g_plock);
+	vk_wake_all_inflight();
 	return NULL;
 }
 
@@ -2038,7 +2041,10 @@ static _Atomic uint32_t* vk_pending(void) {
 	// reports scheduled before completed.
 	NSArray* sched = nil;
 	@synchronized (self) {
+		pthread_mutex_lock(&_lock);
 		if (_status < MTLCommandBufferStatusScheduled) _status = MTLCommandBufferStatusScheduled;
+		pthread_cond_broadcast(&_cond);
+		pthread_mutex_unlock(&_lock);
 		sched = _scheduled;
 		_scheduled = nil;
 	}
@@ -2197,7 +2203,9 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 			_error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain code:er ?: MTLCommandBufferErrorInternal userInfo:nil];
 			VKLOG("command buffer %llu failed (status %u error %u)", _vkid, st, er);
 		}
+		pthread_mutex_lock(&_lock);
 		_status = st;
+		pthread_mutex_unlock(&_lock);
 		done = _completed;
 		_completed = nil;
 	}
@@ -2217,7 +2225,7 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 }
 - (void)waitUntilScheduled {
 	pthread_mutex_lock(&_lock);
-	while (_status < MTLCommandBufferStatusScheduled) pthread_cond_wait(&_cond, &_lock);
+	while (_status < MTLCommandBufferStatusScheduled && g_sock >= 0) pthread_cond_wait(&_cond, &_lock);
 	pthread_mutex_unlock(&_lock);
 }
 - (void)waitUntilCompleted {
@@ -2226,6 +2234,18 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 	pthread_mutex_unlock(&_lock);
 }
 @end
+
+static void vk_wake_all_inflight(void) {
+	pthread_mutex_lock(&g_inflight_lock);
+	NSArray* cbs = g_inflight ? [[g_inflight allValues] copy] : nil;
+	pthread_mutex_unlock(&g_inflight_lock);
+	for (VKMTLCommandBuffer* cb in cbs) {
+		pthread_mutex_lock(&cb->_lock);
+		pthread_cond_broadcast(&cb->_cond);
+		pthread_mutex_unlock(&cb->_lock);
+	}
+	[cbs release];
+}
 
 static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double start, double end) {
 	pthread_mutex_lock(&g_inflight_lock);
@@ -2682,6 +2702,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	q->_vkid = vk_new_id();
 	q->_max = n;
 	vk_send(VKMTL_QUEUE_NEW, &q->_vkid, 8);
+	fprintf(stderr, "vkmtl: queue %llu -> guest pid %d\n", (unsigned long long)q->_vkid, (int)g_vkmtl_client_pid);
 	return (id<MTLCommandQueue>)q;
 }
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor*)d {

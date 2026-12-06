@@ -76,9 +76,9 @@ enum Cmd {
     },
     /// The device's time zone (an Olson name, or host: the host's); applies at its next boot
     Timezone { zone: Option<String> },
-    /// fast: a 3x iPhone at 2x scale + Reduce Transparency and Reduce Motion; high: native, every effect
+    /// 1x: 1x scale (fast CI) + Reduce Transparency/Motion; fast: 3x iPhone at 2x + reduced effects; high: native
     Fidelity {
-        #[arg(value_parser = ["fast", "high"])]
+        #[arg(value_parser = ["1x", "fast", "high"])]
         mode: Option<String>,
     },
     /// The device back to a new one (it must be off)
@@ -532,7 +532,7 @@ impl Ctx<'_, '_> {
         let f = self.dev.join("fidelity");
         if let Some(p) = mode {
             std::fs::write(&f, format!("{p}\n")).context("x86sim fidelity")?;
-            let v = if p == "fast" { "enabled" } else { "disabled" };
+            let v = if matches!(p.as_str(), "fast" | "1x") { "enabled" } else { "disabled" };
             for w in ["reduce_transparency", "reduce_motion"] {
                 if self.running() {
                     self.helper("ui", json!({"what": w, "value": v}))?;

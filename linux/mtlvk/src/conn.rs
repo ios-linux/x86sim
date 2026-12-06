@@ -1255,7 +1255,15 @@ pub struct State {
     /// SIGUSR1 stats: which process keeps the GPU busy
     pub peer: String,
     commits: u64,
+    queue_stats: HashMap<u64, Arc<QueueStat>>,
     pso_names: IdMap<Arc<str>>,
+}
+
+#[derive(Default)]
+struct QueueStat {
+    cbs: std::sync::atomic::AtomicU64,
+    passes: std::sync::atomic::AtomicU64,
+    wall_ns: std::sync::atomic::AtomicU64,
 }
 
 /// x86Sim RAM 2: where a buffer's or texture's bytes live.
@@ -1362,6 +1370,29 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!("mtlvk stats: conn{} broker_views_created={}", self.conn, self.broker_views_created);
+        let mut qrows: Vec<(u64, u64, u64, u64)> = self
+            .queue_stats
+            .iter()
+            .map(|(&qid, s)| {
+                (
+                    qid,
+                    s.cbs.load(std::sync::atomic::Ordering::Relaxed),
+                    s.passes.load(std::sync::atomic::Ordering::Relaxed),
+                    s.wall_ns.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .collect();
+        qrows.sort_by_key(|r| r.0);
+        for (qid, cbs, passes, wall_ns) in qrows {
+            eprintln!(
+                "mtlvk stats: conn{} queue {} cbs={} passes={} wall_ms={:.1}",
+                self.conn,
+                qid,
+                cbs,
+                passes,
+                wall_ns as f64 / 1e6
+            );
+        }
         let m = self.device.counters().metrics();
         eprintln!("mtlvk metrics: {m:?}");
         #[cfg(feature = "surface-diag")]
@@ -1520,6 +1551,7 @@ impl State {
             conn: 0,
             peer: String::new(),
             commits: 0,
+            queue_stats: HashMap::new(),
             pso_names: IdMap::default(),
         })
     }
@@ -3257,6 +3289,8 @@ impl State {
             DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let out = self.out.clone();
+        let qstat = self.queue_stats.entry(queue).or_insert_with(|| Arc::new(QueueStat::default())).clone();
+        let qstat_start = std::time::Instant::now();
         let t_commit = (*TIMING).then(|| std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new()));
         let t_commit2 = t_commit.clone();
         // Noted before add_completed_handler/commit: avoids per-CB Arc<OnceLock<u64>> allocation;
@@ -3265,6 +3299,9 @@ impl State {
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
             drop(flight);
+            qstat.cbs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            qstat.passes.fetch_add(npass as u64, std::sync::atomic::Ordering::Relaxed);
+            qstat.wall_ns.fetch_add(qstat_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if token != 0 {
                 crate::hang::done(token, matches!(cb.status(), CommandBufferStatus::Completed));
             }

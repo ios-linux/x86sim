@@ -215,12 +215,23 @@ fn device_type(root: &Path, dev: &Path) -> Result<DevType> {
     let model = std::fs::read_to_string(dev.join("model")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "iPhone 17".into());
     let mut types: HashMap<String, DevType> = serde_json::from_slice(&std::fs::read(root.join("cli/lib/devicetypes-a64.json"))?)?;
     let mut dt = types.remove(&model).with_context(|| format!("unknown model {model:?}"))?;
-    // fidelity "fast": a 3x model's screen at 2x (the same points in 4/9 of the pixels, as Apple's "at 1080p" types)
-    if std::fs::read_to_string(dev.join("fidelity")).is_ok_and(|f| f.trim() == "fast") && dt.scale.parse::<f64>().ok() == Some(3.0) {
+    // fidelity "fast": a 3x model's screen at 2x (the same points in 4/9 of the pixels, as Apple's "at 1080p" types).
+    // fidelity "1x": any >1x model's screen at 1x (same logical points, 1/4 of 2x pixels for fast CI / multi-device).
+    let fidelity = std::fs::read_to_string(dev.join("fidelity")).ok();
+    let fidelity = fidelity.as_deref().map(str::trim);
+    let orig_scale = dt.scale.parse::<f64>().ok();
+    if fidelity == Some("fast") && orig_scale == Some(3.0) {
         let two_thirds = |s: &str| (s.parse::<i64>().unwrap_or(0) * 2 / 3).to_string();
         (dt.w, dt.h) = (two_thirds(&dt.w), two_thirds(&dt.h));
         dt.scale = "2.000000".into();
         dt.pitch = format!("{:.6}", dt.pitch.parse::<f64>().unwrap_or(0.0) * 2.0 / 3.0);
+    } else if fidelity == Some("1x") {
+        if let Some(s) = orig_scale.filter(|&s| s > 1.0) {
+            let div = |v: &str| ((v.parse::<f64>().unwrap_or(0.0) / s).round() as i64).to_string();
+            (dt.w, dt.h) = (div(&dt.w), div(&dt.h));
+            dt.scale = "1.000000".into();
+            dt.pitch = format!("{:.6}", dt.pitch.parse::<f64>().unwrap_or(0.0) / s);
+        }
     }
     Ok(dt)
 }

@@ -42,6 +42,7 @@ extern void VKMTLSocketAddress(struct sockaddr_un* a);
 // MTLSimImplementation+0x218c / +0x1f6c) and every client loses Metal. Instead such a connection is cancelled (the
 // client sees XPC_ERROR_CONNECTION_INVALID) and logged.
 extern pid_t x86_xpc_connection_get_pid(xpc_connection_t c) __asm__("_xpc_connection_get_pid");
+extern __thread pid_t g_vkmtl_client_pid;
 static void (*real_set_event_handler)(xpc_connection_t, xpc_handler_t);
 static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 	xpc_handler_t hc = Block_copy(h);  // MRC: kept for the connection's lifetime
@@ -56,7 +57,9 @@ static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 			xpc_connection_cancel(r);
 			return;
 		}
+		g_vkmtl_client_pid = r ? x86_xpc_connection_get_pid(r) : 0;
 		hc(e);
+		g_vkmtl_client_pid = 0;
 		if (init && ctx && !ctx[2])
 			fprintf(stderr, "metalhostd: pid %d init (connectionType %lld, processRef %llu) found no application\n",
 				x86_xpc_connection_get_pid(r), xpc_dictionary_get_int64(e, "connectionType"), xpc_dictionary_get_uint64(e, "processRef"));
