@@ -3518,7 +3518,7 @@ mod tests {
                     "locked": false,
                     "suspended": [],
                     "screen": [390.0, 844.0, 3.0],
-                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
+                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0], "screen": [390.0, 844.0, 3.0]}],
                     "elements": []
                 });
                 let _ = stream.write_all(format!("{reply}\n").as_bytes());
@@ -3549,7 +3549,7 @@ mod tests {
                     "state": "active",
                     "partial": false,
                     "screen": [390.0, 844.0, 3.0],
-                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
+                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0], "screen": [390.0, 844.0, 3.0]}],
                     "elements": [{"oid": "0x2", "role": "button", "label": "Ready", "focused": false, "enabled": true, "frame": [10.0, 20.0, 120.0, 40.0]}]
                 });
                 let _ = stream.write_all(format!("{reply}\n").as_bytes());
