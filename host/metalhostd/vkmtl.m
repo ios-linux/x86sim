@@ -2884,20 +2884,34 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	free(r);
 	return (id<MTLSamplerState>)s;
 }
-static char kIOSurfBufKey;
-static char kIOSurfTexKey;
-enum { VK_IOSURF_TEX_CACHE_MAX = 4 };
+enum { VK_IOSURF_CACHE_MAX = 16, VK_IOSURF_TEX_CACHE_MAX = 4 };
+typedef struct {
+	uint32_t sid;
+	uint64_t lru;
+	VKMTLBuffer* buf;
+	NSMutableArray* texs;
+} vk_iosurf_cache_entry;
+static vk_iosurf_cache_entry g_iosurf_cache[VK_IOSURF_CACHE_MAX];
+static uint64_t g_iosurf_lru_seq = 0;
 static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static vk_iosurf_cache_entry* vk_iosurf_find_locked(uint32_t sid) {
+	for (int i = 0; i < VK_IOSURF_CACHE_MAX; i++) {
+		if (g_iosurf_cache[i].buf && g_iosurf_cache[i].sid == sid) return &g_iosurf_cache[i];
+	}
+	return NULL;
+}
 
 // x86Sim: stage 5
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane {
 	if (!s) return nil;
+	uint32_t sid = IOSurfaceGetID(s);
 	// Platforms 2: MTLSimDriver opens a shared texture (newSharedTextureWithHandle: in the client) by sending its
 	// handle's surface here: a share token of newSharedTextureWithDescriptor: is that texture itself, not its pages
 	pthread_mutex_lock(&g_shared_lock);
-	VKMTLTexture* shared = g_shared_tex ? [[g_shared_tex objectForKey:(id)(uintptr_t)IOSurfaceGetID(s)] retain] : nil;
+	VKMTLTexture* shared = g_shared_tex ? [[g_shared_tex objectForKey:(id)(uintptr_t)sid] retain] : nil;
 	pthread_mutex_unlock(&g_shared_lock);
-	if (shared) { VKLOG("IOSurface %u is a shared texture's token: that texture", IOSurfaceGetID(s)); return (id<MTLTexture>)shared; }
+	if (shared) { VKLOG("IOSurface %u is a shared texture's token: that texture", sid); return (id<MTLTexture>)shared; }
 	// the surface's memory in this process (mapped from iosurfaced's MemoryObject): a buffer over it (memfd, syscall
 	// 599) and the plane's texture over that buffer -- the GPU renders into the same pages every process maps
 	void* base = IOSurfaceGetBaseAddress(s);
@@ -2905,50 +2919,71 @@ static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 	size_t planes = IOSurfaceGetPlaneCount(s);
 	size_t off = planes ? (size_t)((char*)IOSurfaceGetBaseAddressOfPlane(s, plane) - (char*)base) : 0;
 	size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
-	if (!base || !alloc) { VKLOG("IOSurface %u: no memory (emulated IOSurfaces are per-process: is iosurfaced running?)", IOSurfaceGetID(s)); return nil; }
-	// P7-3b: reuse the zero-copy VKMTLBuffer per live IOSurfaceRef (associated object tears down on CFRelease(s)
-	// with zero retain cycle and zero ABA reuse) to eliminate per-frame BUF_NEW + SCM_RIGHTS + OBJ_DEL churn.
+	if (!base || !alloc) { VKLOG("IOSurface %u: no memory (emulated IOSurfaces are per-process: is iosurfaced running?)", sid); return nil; }
+	// Bounded LRU keyed by monotonic IOSurfaceGetID(s) (iosurfaced never recycles IDs) so transient IOSurfaceRef
+	// wrappers do not drop VKMTLBuffer/BrokerPlane between frames and trigger per-frame BUF_IMPORT + vkCreateImageView stalls.
+	VKMTLBuffer* b = nil;
 	pthread_mutex_lock(&g_iosurf_buf_lock);
-	VKMTLBuffer* b = [(VKMTLBuffer*)objc_getAssociatedObject((id)s, &kIOSurfBufKey) retain];
-	pthread_mutex_unlock(&g_iosurf_buf_lock);
-	if (b && (b->_contents != base || b->_length != alloc || b->_copied)) {
-		[b release];
-		b = nil;
+	vk_iosurf_cache_entry* hit = vk_iosurf_find_locked(sid);
+	if (hit && hit->buf->_contents == base && hit->buf->_length == alloc && !hit->buf->_copied) {
+		hit->lru = ++g_iosurf_lru_seq;
+		b = [hit->buf retain];
 	}
+	pthread_mutex_unlock(&g_iosurf_buf_lock);
 	if (!b) {
 		b = [[VKMTLBuffer alloc] initWithPointer:base length:alloc options:MTLResourceStorageModeShared owned:0];
 		if (!b) return nil;
 		if (b->_copied) {
-			VKLOG("IOSurface %u: mtlvk could not import its pages: the texture is a copy", IOSurfaceGetID(s));
+			VKLOG("IOSurface %u: mtlvk could not import its pages: the texture is a copy", sid);
 		} else {
+			VKMTLBuffer* old_buf = nil;
+			NSMutableArray* old_texs = nil;
+			VKMTLBuffer* dup_buf = nil;
 			pthread_mutex_lock(&g_iosurf_buf_lock);
-			VKMTLBuffer* existing = (VKMTLBuffer*)objc_getAssociatedObject((id)s, &kIOSurfBufKey);
-			if (existing && existing->_contents == base && existing->_length == alloc && !existing->_copied) {
-				[existing retain];
-				pthread_mutex_unlock(&g_iosurf_buf_lock);
-				[b release];
-				b = existing;
+			vk_iosurf_cache_entry* slot = vk_iosurf_find_locked(sid);
+			if (slot && slot->buf->_contents == base && slot->buf->_length == alloc && !slot->buf->_copied) {
+				slot->lru = ++g_iosurf_lru_seq;
+				dup_buf = b;
+				b = [slot->buf retain];
 			} else {
-				objc_setAssociatedObject((id)s, &kIOSurfBufKey, b, OBJC_ASSOCIATION_RETAIN);
-				pthread_mutex_unlock(&g_iosurf_buf_lock);
+				if (!slot) {
+					slot = &g_iosurf_cache[0];
+					for (int i = 0; i < VK_IOSURF_CACHE_MAX; i++) {
+						if (!g_iosurf_cache[i].buf) { slot = &g_iosurf_cache[i]; break; }
+						if (g_iosurf_cache[i].lru < slot->lru) slot = &g_iosurf_cache[i];
+					}
+				}
+				old_buf = slot->buf;
+				old_texs = slot->texs;
+				slot->sid = sid;
+				slot->lru = ++g_iosurf_lru_seq;
+				slot->buf = [b retain];
+				slot->texs = nil;
 			}
+			pthread_mutex_unlock(&g_iosurf_buf_lock);
+			[dup_buf release];
+			[old_texs release];
+			[old_buf release];
 		}
 	}
 	VKMTLTexture* t = nil;
 	if (!b->_copied) {
-		// P8: cache acyclic VKMTLTexBacking per live IOSurfaceRef (up to 4 descriptors/planes) to eliminate
-		// per-frame synchronous VKMTL_TEX_NEW_BUF round-trips + vkCreateImageView churn on swapchain surfaces.
+		// Cache acyclic VKMTLTexBacking per monotonic IOSurfaceID (up to 4 descriptors/planes) to eliminate
+		// per-frame synchronous VKMTL_TEX_NEW_BUF round-trips + vkCreateImageView stalls on swapchain surfaces.
 		vkmtl_texdesc td = vk_make_texdesc(d);
 		BOOL planar = planes > 0;
 		BOOL brokerSynced = b->_brokerPlane && vk_pending() != NULL;
 		VKMTLTexBacking* backing = nil;
 		pthread_mutex_lock(&g_iosurf_buf_lock);
-		NSMutableArray* arr = (NSMutableArray*)objc_getAssociatedObject((id)s, &kIOSurfTexKey);
-		for (VKMTLTexBacking* e in arr) {
-			if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
-				&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
-				backing = [e retain];
-				break;
+		vk_iosurf_cache_entry* slot = vk_iosurf_find_locked(sid);
+		if (slot && slot->buf == b) {
+			slot->lru = ++g_iosurf_lru_seq;
+			for (VKMTLTexBacking* e in slot->texs) {
+				if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
+					&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
+					backing = [e retain];
+					break;
+				}
 			}
 		}
 		pthread_mutex_unlock(&g_iosurf_buf_lock);
@@ -2984,27 +3019,28 @@ static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 			VKMTLTexBacking* evicted = nil;
 			VKMTLTexBacking* dup = nil;
 			pthread_mutex_lock(&g_iosurf_buf_lock);
-			NSMutableArray* cur = (NSMutableArray*)objc_getAssociatedObject((id)s, &kIOSurfTexKey);
-			for (VKMTLTexBacking* e in cur) {
-				if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
-					&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
-					backing = [e retain];
-					break;
+			vk_iosurf_cache_entry* curSlot = vk_iosurf_find_locked(sid);
+			if (curSlot && curSlot->buf == b) {
+				curSlot->lru = ++g_iosurf_lru_seq;
+				for (VKMTLTexBacking* e in curSlot->texs) {
+					if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
+						&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
+						backing = [e retain];
+						break;
+					}
 				}
-			}
-			if (backing) {
-				dup = nb;
+				if (backing) {
+					dup = nb;
+				} else {
+					if (!curSlot->texs) curSlot->texs = [[NSMutableArray alloc] initWithCapacity:VK_IOSURF_TEX_CACHE_MAX];
+					if (curSlot->texs.count >= VK_IOSURF_TEX_CACHE_MAX) {
+						evicted = [curSlot->texs[0] retain];
+						[curSlot->texs removeObjectAtIndex:0];
+					}
+					[curSlot->texs addObject:nb];
+					backing = nb;
+				}
 			} else {
-				if (!cur) {
-					cur = [[NSMutableArray alloc] initWithCapacity:VK_IOSURF_TEX_CACHE_MAX];
-					objc_setAssociatedObject((id)s, &kIOSurfTexKey, cur, OBJC_ASSOCIATION_RETAIN);
-					[cur release];
-				}
-				if (cur.count >= VK_IOSURF_TEX_CACHE_MAX) {
-					evicted = [cur[0] retain];
-					[cur removeObjectAtIndex:0];
-				}
-				[cur addObject:nb];
 				backing = nb;
 			}
 			pthread_mutex_unlock(&g_iosurf_buf_lock);
@@ -3016,7 +3052,7 @@ static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 	} else {
 		t = [[VKMTLTexture alloc] initWithDescriptor:d buffer:b offset:off bytesPerRow:bpr iosurface:s plane:plane planar:planes > 0];
 	}
-	VKTRACE("IOSurface %u '%.4s' %zux%zu plane %lu -> texture %llu", IOSurfaceGetID(s), (char*)&(OSType){ IOSurfaceGetPixelFormat(s) },
+	VKTRACE("IOSurface %u '%.4s' %zux%zu plane %lu -> texture %llu", sid, (char*)&(OSType){ IOSurfaceGetPixelFormat(s) },
 		IOSurfaceGetWidth(s), IOSurfaceGetHeight(s), (unsigned long)plane, t ? t->_vkid : 0);
 	[b release];
 	return (id<MTLTexture>)t;
