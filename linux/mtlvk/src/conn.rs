@@ -1180,6 +1180,17 @@ impl SurfaceDiag {
     }
 }
 
+const MAX_HELPER_OPS: usize = 32;
+const MAX_HELPER_BYTES: u64 = 16 * 1024 * 1024;
+
+struct PendingHelper {
+    // Drop `enc` before `cb` so an abandoned pending encoder cleanly ends before the command buffer drops.
+    enc: BlitCommandEncoder,
+    cb: CommandBuffer,
+    ops: usize,
+    bytes: u64,
+}
+
 pub struct State {
     device: Device,
     #[cfg(feature = "surface-diag")]
@@ -1197,6 +1208,9 @@ pub struct State {
     helper_epoch: u64,
     queue_helper_epoch: IdMap<u64>,
     last_helper_cb: Option<CommandBuffer>,
+    /// Coalesced pending async helper blit encoder, flushed before guest `cb_commit` waits,
+    /// `drain_helper*`, `helper_blit`, `SYNC`, `OBJ_DEL` of referenced IDs, or cap reached.
+    pending_helper: Option<PendingHelper>,
     /// Mirror-backed guest buffer IDs read by in-flight async `tex_new_buf` seeds (cleared when helper drains).
     helper_read_bufs: Vec<u64>,
     /// P5-2: texture IDs (and proxy roots) written by un-awaited async helper blits.
@@ -1482,6 +1496,7 @@ impl State {
             helper_epoch: 0,
             queue_helper_epoch: IdMap::default(),
             last_helper_cb: None,
+            pending_helper: None,
             helper_read_bufs: Vec::new(),
             helper_written_tex: Vec::new(),
             helper_written_vram: Vec::new(),
@@ -1634,7 +1649,23 @@ impl State {
                 Some(w.0)
             }
             OBJ_DEL => {
+                let mut flush_helper = false;
                 for id in obj_del_ids(&mut r) {
+                    if !flush_helper && self.pending_helper.is_some() {
+                        let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
+                        let vram_hit = self
+                            .proxy_keys
+                            .get(&proxy_id)
+                            .is_some_and(|k| self.helper_written_vram.contains(k));
+                        if self.helper_read_bufs.contains(&id)
+                            || self.helper_written_tex.contains(&id)
+                            || self.helper_written_tex.contains(&proxy_id)
+                            || self.helper_written_bufs.contains(&id)
+                            || vram_hit
+                        {
+                            flush_helper = true;
+                        }
+                    }
                     self.objs.remove(&id);
                     self.queue_helper_epoch.remove(&id);
                     self.mirrors.remove(&id);
@@ -1663,6 +1694,11 @@ impl State {
                         }
                     }
                     drop(held);
+                }
+                if flush_helper {
+                    if let Err(e) = self.flush_helper() {
+                        eprintln!("mtlvk: OBJ_DEL flush_helper: {e}");
+                    }
                 }
                 None
             }
@@ -1750,6 +1786,9 @@ impl State {
             BUF_WRITE => {
                 let (id, off, len) = (r.u64(), r.u64(), r.u64());
                 let data = r.rest();
+                if let Err(e) = self.drain_helper_if_reading(id) {
+                    eprintln!("mtlvk: BUF_WRITE drain_helper: {e}");
+                }
                 if let Ok(b) = self.buf(id) {
                     if let (Some(c), true) = (b.contents(), off < b.length()) {
                         let n = (len as usize).min(data.len()).min((b.length() - off) as usize);
@@ -1761,6 +1800,11 @@ impl State {
             }
             BUF_READ => {
                 let (id, off, len) = (r.u64(), r.u64(), r.u64());
+                if self.helper_written_bufs.contains(&id) {
+                    if let Err(e) = self.drain_helper() {
+                        eprintln!("mtlvk: BUF_READ drain_helper: {e}");
+                    }
+                }
                 match self.buf(id).ok().and_then(|b| b.contents().map(|c| (c, b.length()))) {
                     Some((c, blen)) if off.checked_add(len).is_some_and(|end| end <= blen) => {
                         w.i32(0).u32(0);
@@ -1773,7 +1817,12 @@ impl State {
                 }
                 Some(w.0)
             }
-            SYNC => Some(Vec::new()),
+            SYNC => {
+                if let Err(e) = self.flush_helper() {
+                    eprintln!("mtlvk: SYNC flush_helper: {e}");
+                }
+                Some(Vec::new())
+            }
             LIB_NEW => {
                 let (id, len) = (r.u64(), r.u64());
                 let data = r.bytes(len as usize);
@@ -2404,7 +2453,7 @@ impl State {
                             }
                         }
                         let layout = BufferLayout { offset, bytes_per_row: bpr, bytes_per_image: bpr * h as u64 };
-                        s.helper_blit_async(has_mirror.then_some(buf), |e| {
+                        s.helper_blit_async(has_mirror.then_some(buf), bpr.saturating_mul(h as u64), |e| {
                             e.copy_from_buffer(&b, layout, [w, h, 1], &v, place(0, 0, [0; 3]))
                         })?;
                         s.note_helper_tex_write(id, key, None);
@@ -2714,6 +2763,7 @@ impl State {
 
     /// Drains any pending async helper blit so direct CPU texture/mirror reads or writes see completed GPU work.
     fn drain_helper(&mut self) -> Res<()> {
+        self.flush_helper()?;
         if let Some(cb) = self.last_helper_cb.take() {
             if !matches!(cb.status(), CommandBufferStatus::Completed) {
                 cb.wait_until_completed().map_err(err("helper wait"))?;
@@ -2759,7 +2809,7 @@ impl State {
     /// P5-2: drains pending async helper blits only when texture `id` (or a proxy/view/shared-VRAM/
     /// backing-buffer alias) has an un-awaited helper write in flight.
     fn drain_helper_if_tex(&mut self, id: u64) -> Res<()> {
-        if self.last_helper_cb.is_none() {
+        if self.last_helper_cb.is_none() && self.pending_helper.is_none() {
             return Ok(());
         }
         let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
@@ -2775,35 +2825,63 @@ impl State {
         Ok(())
     }
 
-    /// Runs one write-only blit on the helper queue asynchronously, signaling `helper_event` so
-    /// subsequent guest-queue `cb_commit`s wait in GPU order without blocking the IPC thread.
-    fn helper_blit_async(
-        &mut self,
-        read_buf: Option<u64>,
-        f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>,
-    ) -> Res<()> {
+    /// Commits any coalesced async helper blit encoder without waiting on the CPU, advancing
+    /// `helper_epoch` so subsequent guest-queue `cb_commit`s wait in GPU order.
+    fn flush_helper(&mut self) -> Res<()> {
+        let Some(PendingHelper { enc, cb, .. }) = self.pending_helper.take() else {
+            return Ok(());
+        };
         let flight = begin_flight();
-        let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
-        let mut enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
-        let r = f(&mut enc).map_err(err("blit"));
         enc.end_encoding();
-        r?;
         let next_epoch = self.helper_epoch + 1;
         cb.encode_signal_event(&self.helper_event, next_epoch).map_err(err("helper signal"))?;
         cb.add_completed_handler(move |_| drop(flight));
         cb.commit().map_err(err("commit"))?;
         self.helper_epoch = next_epoch;
         self.last_helper_cb = Some(cb);
+        Ok(())
+    }
+
+    /// Appends one write-only blit into the coalesced async helper encoder, flushing when op/byte
+    /// bounds are reached or before any dependent guest commit / CPU drain.
+    fn helper_blit_async(
+        &mut self,
+        read_buf: Option<u64>,
+        est_bytes: u64,
+        f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>,
+    ) -> Res<()> {
+        if self.pending_helper.is_none() {
+            let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
+            let enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+            self.pending_helper = Some(PendingHelper { enc, cb, ops: 0, bytes: 0 });
+        }
+        let pending = self.pending_helper.as_mut().expect("pending_helper initialized");
+        let r = f(&mut pending.enc).map_err(err("blit"));
+        if r.is_err() {
+            if pending.ops == 0 {
+                self.pending_helper = None;
+            } else {
+                let _ = self.flush_helper();
+            }
+            return r;
+        }
+        pending.ops += 1;
+        pending.bytes = pending.bytes.saturating_add(est_bytes);
+        let should_flush = pending.ops >= MAX_HELPER_OPS || pending.bytes >= MAX_HELPER_BYTES;
         if let Some(b) = read_buf {
             if !self.helper_read_bufs.contains(&b) {
                 self.helper_read_bufs.push(b);
             }
+        }
+        if should_flush {
+            self.flush_helper()?;
         }
         Ok(())
     }
 
     /// Runs one blit on the helper queue and waits (CPU-side texture readback or synchronous mirror update).
     fn helper_blit(&mut self, f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>) -> Res<()> {
+        self.flush_helper()?;
         let _flight = begin_flight();
         let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
         let mut enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
@@ -2859,7 +2937,9 @@ impl State {
                 if needs_sync {
                     self.helper_blit(|enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
                 } else {
-                    let r = self.helper_blit_async(None, |enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)));
+                    let r = self.helper_blit_async(None, data.len() as u64, |enc| {
+                        enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin))
+                    });
                     if r.is_ok() {
                         self.note_helper_tex_write(id, None, backing_buf);
                     }
@@ -2970,6 +3050,7 @@ impl State {
         let t_recv = (*TIMING).then(std::time::Instant::now);
         let count = r.u32();
         r.u32();
+        self.flush_helper()?;
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
         if let Some(wait_epoch) = helper_wait_epoch(&mut self.queue_helper_epoch, queue, self.helper_epoch) {
             cb.encode_wait_for_event(&self.helper_event, wait_epoch).map_err(err("helper wait"))?;
@@ -5542,5 +5623,57 @@ mod tests {
 
         let mut empty = Rd::new(&[]);
         assert!(obj_del_ids(&mut empty).next().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan ICD"]
+    fn lavapipe_pending_helper_coalesces_private_tex_replace_and_drains_on_readback() {
+        let (device, _gpu) = crate::open_device().unwrap();
+        let mut s = State::new(device, Arc::new(|_, _, _| {})).unwrap();
+
+        // Create a 4x4 RGBA8 Private texture (id = 10) so TEX_REPLACE hits the async helper staging path.
+        let mut td = Wr::default();
+        td.u64(10)
+            .u32(2) // Type2D
+            .u32(70) // RGBA8Unorm
+            .u64(4)
+            .u64(4)
+            .u64(1)
+            .u32(1)
+            .u32(1)
+            .u64(1)
+            .u64(0x20) // StorageMode::Private
+            .u64(1) // ShaderRead
+            .u32(0x05040302)
+            .u32(1);
+        assert_eq!(&s.handle(TEX_NEW, &td.0, None).unwrap()[..4], &[0; 4]);
+
+        // Issue two disjoint Private TEX_REPLACE uploads — both coalesce into one PendingHelper.
+        let row0: Vec<u8> = (0..16).map(|i| 10 + i).collect();
+        let row1: Vec<u8> = (0..16).map(|i| 100 + i).collect();
+        for (y, bytes) in [(0u64, &row0), (1u64, &row1)] {
+            let mut rep = Wr::default();
+            rep.u64(10)
+                .u64(0).u64(y).u64(0).u64(4).u64(1).u64(1)
+                .u32(0).u32(0)
+                .u64(16).u64(16).u64(bytes.len() as u64)
+                .bytes(bytes);
+            assert!(s.handle(TEX_REPLACE, &rep.0, None).is_none());
+        }
+        assert_eq!(s.helper_epoch, 0, "two Private uploads stay coalesced before flush");
+        assert_eq!(s.pending_helper.as_ref().map(|p| p.ops), Some(2));
+
+        // TEX_GETBYTES must flush + drain pending_helper and return both uploaded rows intact.
+        let mut get = Wr::default();
+        get.u64(10)
+            .u64(0).u64(0).u64(0).u64(4).u64(2).u64(1)
+            .u32(0).u32(0)
+            .u64(16).u64(32).u64(32);
+        let reply = s.handle(TEX_GETBYTES, &get.0, None).unwrap();
+        assert_eq!(&reply[..4], &[0; 4]);
+        assert_eq!(&reply[16..32], row0.as_slice());
+        assert_eq!(&reply[32..48], row1.as_slice());
+        assert!(s.pending_helper.is_none());
+        assert_eq!(s.helper_epoch, 1, "two uploads committed in exactly one helper epoch");
     }
 }
