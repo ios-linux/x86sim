@@ -577,7 +577,9 @@ static int file_write_enabled(void) {
 	static int cached = -1;
 	if (cached < 0) {
 		const char* env = getenv("SIMFB_FILE_WRITE");
-		cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+		// P7-2: when a v3 ring is active, default legacy framebuffer.bgra periodic writes off
+		// (explicit SIMFB_FILE_WRITE=1 re-enables them; no-ring fallback still writes directly).
+		cached = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
 	}
 	return cached;
 }
@@ -670,11 +672,13 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns, bool av
 	ring_open(D, stride, h);
 	struct ring_hdr* ring = D->ring;
 	size_t ring_slot_bytes = D->ring_slot_bytes;
-	// RAM 14: a present that repeats the latest frame (visionOS composites a still scene at 60 fps) is not copied into
-	// a new slot: the ring counts as idle and ring_trim_tick gives the other slots back (Vision Pro: 3 x 32 MB). The
-	// latest slot is republished at most once a second (seq and time only) for readers waiting on a newer frame.
+	// RAM 14 + P7-2: a present that repeats the latest frame (visionOS composites a still scene at 60 fps) is not copied
+	// into a new slot: the ring counts as idle and ring_trim_tick gives the other slots back (Vision Pro: 3 x 32 MB).
+	// During sustained full-frame animation (dense_streak >= 2), skip the 12+ MiB same_frame scan on 7/8 frames and
+	// re-probe every 8th frame in lockstep with dense_probe_tick so idle dedup re-engages as soon as animation stops.
+	bool check_same = !(D->dense_streak >= 2 && ((D->dense_probe_tick + 1u) & 7u) != 0);
 	struct ring_slot* cur = ring && ring->seq ? &ring->slots[atomic_load_explicit(&ring->latest, memory_order_relaxed)] : NULL;
-	if (cur && cur->width == w && cur->height == h && cur->stride == stride && (size_t)stride * h <= ring_slot_bytes &&
+	if (check_same && cur && cur->width == w && cur->height == h && cur->stride == stride && (size_t)stride * h <= ring_slot_bytes &&
 	    same_frame(&D->probe, (char*)ring + RING_HDR + (size_t)(cur - ring->slots) * ring_slot_bytes, IOSurfaceGetBaseAddress(s), stride, h)) {
 		IOSurfaceUnlock(s, lock_opts, NULL);
 		D->dense_streak = 0;
