@@ -492,9 +492,17 @@ struct Knobs {
     skip_pso: Option<String>,
     draw_stats: bool,
     occlusion_hack: bool,
+    /// MTLVK_ELIDE_EMPTY_PASSES: elide 0-draw Load-only render passes (default true; "0" disables)
+    elide_empty_passes: bool,
+    /// MTLVK_QUAD_DIAG: 1-shot diagnostic logger for QuartzCore `VfxU10/TimgXc_Isrc` & `Vfx/Xc` draws
+    quad_diag: bool,
     /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
     /// `MTLVK_DRAW_STATS`) is enabled; lets `cb_commit`/`render_command` skip all debug TLS lookups.
     any_render_debug: bool,
+}
+
+fn elide_empty_passes_for(env_val: Option<&str>) -> bool {
+    env_val != Some("0")
 }
 
 static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
@@ -507,6 +515,8 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let skip_frag = var("MTLVK_SKIP_FRAG");
     let skip_pso = var("MTLVK_SKIP_PSO");
     let draw_stats = set("MTLVK_DRAW_STATS");
+    let elide_empty_passes = elide_empty_passes_for(var("MTLVK_ELIDE_EMPTY_PASSES").as_deref());
+    let quad_diag = set("MTLVK_QUAD_DIAG");
     let any_render_debug = log_passes
         || dump_dir.is_some()
         || dump_sampled_by.is_some()
@@ -529,6 +539,8 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         skip_pso,
         draw_stats,
         occlusion_hack: set("MTLVK_OCCLUSION_HACK"),
+        elide_empty_passes,
+        quad_diag,
         any_render_debug,
     }
 });
@@ -994,8 +1006,222 @@ fn clamped_proxy_copy(
     ))
 }
 
+/// Render pipeline blend classification for `color_attachments[0]` (used by `opaque_alpha`
+/// invariant tracking and QuartzCore quad fast-paths).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpsBlendKind {
+    /// `blending_enabled == false`, OR `(Add, One, Zero, Add, One, Zero)` with full RGBA write mask.
+    OpaqueOverwrite,
+    /// Premultiplied SrcOver: `(Add, One, OneMinusSrcAlpha, Add, One, OneMinusSrcAlpha)` with full RGBA write mask.
+    PremulSrcOver,
+    /// Any other blend mode, partial write mask, or absent color attachment 0.
+    Other,
+}
+
+/// Exact QuartzCore fullscreen/compositor shader family classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadFastKind {
+    None,
+    /// `VfxU10/TimgXc_Isrc`: pure texture sample, no color matrix, no constant tint.
+    TimgXcIsrc,
+    /// `Vfx/Xc`: solid constant-color quad, no texture.
+    VfxXc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+struct RpsMeta {
+    quad_kind: QuadFastKind,
+    blend: RpsBlendKind,
+    /// True iff EVERY draw with this RPS mathematically preserves `dst_alpha == 1.0` on a UNORM8
+    /// attachment that started at `alpha == 1.0`:
+    /// - `write_mask` excludes `ALPHA`, OR
+    /// - `blending_enabled && alpha_op == Add && src_alpha == One && (dst_alpha == OneMinusSourceAlpha || dst_alpha == One)`.
+    preserves_opaque_alpha: bool,
+    color0_format: Option<PixelFormat>,
+    single_color_only: bool,
+}
+
+fn classify_rps_meta_parts(
+    color_attachments: &[Option<ColorAttachmentDescriptor>],
+    has_depth_or_stencil: bool,
+    raster_sample_count: u32,
+    alpha_to_coverage: bool,
+    alpha_to_one: bool,
+    rasterization_enabled: bool,
+    names: &str,
+) -> RpsMeta {
+    let color0 = color_attachments.first().and_then(Option::as_ref);
+    let single_color_only = color0.is_some()
+        && color_attachments.get(1..).is_none_or(|rest| rest.iter().all(Option::is_none))
+        && !has_depth_or_stencil
+        && raster_sample_count == 1
+        && !alpha_to_coverage
+        && !alpha_to_one
+        && rasterization_enabled;
+
+    let (blend, preserves_opaque_alpha, color0_format) = match color0 {
+        Some(a) => {
+            let full_mask = a.write_mask == ColorWriteMask::ALL;
+            let alpha_masked_out = !a.write_mask.contains(ColorWriteMask::ALPHA);
+            let is_opaque = full_mask
+                && (!a.blending_enabled
+                    || (a.rgb_blend_operation == BlendOperation::Add
+                        && a.source_rgb_blend_factor == BlendFactor::One
+                        && a.destination_rgb_blend_factor == BlendFactor::Zero
+                        && a.alpha_blend_operation == BlendOperation::Add
+                        && a.source_alpha_blend_factor == BlendFactor::One
+                        && a.destination_alpha_blend_factor == BlendFactor::Zero));
+            let is_premul_src_over = full_mask
+                && a.blending_enabled
+                && a.rgb_blend_operation == BlendOperation::Add
+                && a.source_rgb_blend_factor == BlendFactor::One
+                && a.destination_rgb_blend_factor == BlendFactor::OneMinusSourceAlpha
+                && a.alpha_blend_operation == BlendOperation::Add
+                && a.source_alpha_blend_factor == BlendFactor::One
+                && a.destination_alpha_blend_factor == BlendFactor::OneMinusSourceAlpha;
+            let preserves = alpha_masked_out
+                || (a.blending_enabled
+                    && a.alpha_blend_operation == BlendOperation::Add
+                    && a.source_alpha_blend_factor == BlendFactor::One
+                    && matches!(
+                        a.destination_alpha_blend_factor,
+                        BlendFactor::OneMinusSourceAlpha | BlendFactor::One
+                    ));
+            let bk = if is_opaque {
+                RpsBlendKind::OpaqueOverwrite
+            } else if is_premul_src_over {
+                RpsBlendKind::PremulSrcOver
+            } else {
+                RpsBlendKind::Other
+            };
+            (bk, preserves, Some(a.pixel_format))
+        }
+        None => (RpsBlendKind::Other, false, None),
+    };
+
+    let quad_kind = if single_color_only {
+        match names {
+            "VfxU10/TimgXc_Isrc" => QuadFastKind::TimgXcIsrc,
+            "Vfx/Xc" => QuadFastKind::VfxXc,
+            _ => QuadFastKind::None,
+        }
+    } else {
+        QuadFastKind::None
+    };
+
+    RpsMeta {
+        quad_kind,
+        blend,
+        preserves_opaque_alpha,
+        color0_format,
+        single_color_only,
+    }
+}
+
+fn classify_rps_meta(desc: &RenderPipelineDescriptor, names: &str) -> RpsMeta {
+    classify_rps_meta_parts(
+        &desc.color_attachments,
+        desc.depth_format.is_some() || desc.stencil_format.is_some(),
+        desc.raster_sample_count,
+        desc.alpha_to_coverage,
+        desc.alpha_to_one,
+        desc.rasterization_enabled,
+        names,
+    )
+}
+
+#[inline]
+fn is_unorm8_rgba_or_bgra(pf: PixelFormat) -> bool {
+    matches!(
+        pf,
+        PixelFormat::BGRA8Unorm
+            | PixelFormat::BGRA8UnormSRGB
+            | PixelFormat::RGBA8Unorm
+            | PixelFormat::RGBA8UnormSRGB
+    )
+}
+
+#[inline]
+fn is_draw_cmd(kind: u32) -> bool {
+    matches!(
+        kind,
+        C_RE_DRAW | C_RE_DRAW_INDEXED | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT
+    )
+}
+
+/// Scans forward from `cmds[pass_idx]` (`C_RENDER_PASS`) and returns `Some(end_idx)` iff a matching
+/// `C_RE_END` closes the pass with zero draw commands in between and only render-encoder commands.
+fn find_empty_render_pass_end(cmds: &[(u32, &[u8])], pass_idx: usize) -> Option<usize> {
+    let mut j = pass_idx + 1;
+    while j < cmds.len() {
+        let kind = cmds[j].0;
+        if kind == C_RE_END {
+            return Some(j);
+        }
+        if is_draw_cmd(kind) || !(C_RE_PIPELINE..=C_RE_LAST).contains(&kind) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+#[inline]
+fn att_is_elidable_empty_load(has_tex: bool, load: LoadAction, store: StoreAction, has_resolve: bool) -> bool {
+    if !has_tex {
+        return true;
+    }
+    load == LoadAction::Load
+        && !has_resolve
+        && !matches!(
+            store,
+            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+        )
+}
+
+/// Returns true iff executing `pass` with zero draws is a guaranteed no-op: every present
+/// attachment uses `LoadAction::Load`, has no resolve target, and does not perform a resolve store.
+fn is_elidable_empty_load_pass(pass: &RenderPassDescriptor) -> bool {
+    let colors_ok = pass.color_attachments.iter().all(|a| {
+        att_is_elidable_empty_load(
+            a.texture.is_some(),
+            a.load_action,
+            a.store_action,
+            a.resolve_texture.is_some(),
+        )
+    });
+    let depth_ok = att_is_elidable_empty_load(
+        pass.depth_attachment.texture.is_some(),
+        pass.depth_attachment.load_action,
+        pass.depth_attachment.store_action,
+        pass.depth_attachment.resolve_texture.is_some(),
+    );
+    let stencil_ok = att_is_elidable_empty_load(
+        pass.stencil_attachment.texture.is_some(),
+        pass.stencil_attachment.load_action,
+        pass.stencil_attachment.store_action,
+        pass.stencil_attachment.resolve_texture.is_some(),
+    );
+    colors_ok && depth_ok && stencil_ok
+}
+
+/// Optional per-pass diagnostic state allocated ONLY when `MTLVK_QUAD_DIAG` is set.
+#[derive(Default)]
+struct QuadDiagState {
+    viewport: Option<Viewport>,
+    cull: u32,
+    dss: u64,
+    s1_tex3: u64,
+    /// Bound buffers for `(stage in 0..2, index in 0..5)` -> `(buf_id, offset)`.
+    bufs: [(u64, u64); 10],
+    pass_load0: u32,
+    pass_clear0_a: f64,
+    color0_is_broker: bool,
+}
+
 /// Active render pass metadata for P5-1a scissor-bounded dirty-rect tracking on `LoadAction::Load`
-/// VRAM proxy attachments.
+/// VRAM proxy attachments and cross-queue `opaque_alpha` tracking on `color_attachments[0]`.
 #[derive(Default)]
 struct ActivePass {
     load_proxies: Vec<u64>,
@@ -1003,6 +1229,15 @@ struct ActivePass {
     pass_h: u32,
     scissor: Option<(u32, u32, u32, u32)>,
     multi_scissor: bool,
+    cur_rps: u64,
+    color0_id: u64,
+    color0_writes: bool,
+    color0_resolve_id: u64,
+    color0_resolve_writes: bool,
+    color0_resolve_unorm8: bool,
+    secondary_written_colors: Vec<u64>,
+    pass_opaque_alpha: bool,
+    diag: Option<Box<QuadDiagState>>,
 }
 
 impl ActivePass {
@@ -1257,6 +1492,9 @@ pub struct State {
     commits: u64,
     queue_stats: HashMap<u64, Arc<QueueStat>>,
     pso_names: IdMap<Arc<str>>,
+    rps_meta: IdMap<RpsMeta>,
+    opaque_tex: RefCell<IdMap<bool>>,
+    empty_passes_elided: Cell<u64>,
 }
 
 #[derive(Default)]
@@ -1369,7 +1607,12 @@ impl State {
         // the runtime's cumulative counts (pipelines made and the waits for them, translations, GPU time, ...): two
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
-        eprintln!("mtlvk stats: conn{} broker_views_created={}", self.conn, self.broker_views_created);
+        eprintln!(
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={}",
+            self.conn,
+            self.broker_views_created,
+            self.empty_passes_elided.get()
+        );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
             .iter()
@@ -1561,7 +1804,231 @@ impl State {
             commits: 0,
             queue_stats: HashMap::new(),
             pso_names: IdMap::default(),
+            rps_meta: IdMap::default(),
+            opaque_tex: RefCell::new(IdMap::default()),
+            empty_passes_elided: Cell::new(0),
         })
+    }
+
+    /// Returns true iff texture `id` is mathematically proven to have `alpha == 1.0` across all
+    /// mip-0 / slice-0 pixels (tracking cross-connection `BrokerPlane` state and per-connection
+    /// `opaque_tex` state; conservatively `false` for non-default swizzle or unknown writes).
+    fn is_tex_opaque_alpha(&self, id: u64) -> bool {
+        if let Ok(t) = self.tex(id) {
+            if t.descriptor().swizzle != TextureSwizzleChannels::DEFAULT {
+                return false;
+            }
+        }
+        let root = *self.proxy_views.get(&id).unwrap_or(&id);
+        if let Some(plane) = self.broker_planes.get(&id).or_else(|| self.broker_planes.get(&root)) {
+            return plane.opaque_alpha.load(std::sync::atomic::Ordering::Acquire);
+        }
+        self.opaque_tex.borrow().get(&root).copied().unwrap_or(false)
+    }
+
+    /// Updates the `opaque_alpha` invariant for texture `id` (and its shared `BrokerPlane`, if any).
+    fn set_tex_opaque_alpha(&self, id: u64, val: bool) {
+        if id == 0 {
+            return;
+        }
+        let root = *self.proxy_views.get(&id).unwrap_or(&id);
+        if let Some(plane) = self.broker_planes.get(&id).or_else(|| self.broker_planes.get(&root)) {
+            plane.opaque_alpha.store(val, std::sync::atomic::Ordering::Release);
+        }
+        let mut map = self.opaque_tex.borrow_mut();
+        if val {
+            map.insert(root, true);
+            if id != root {
+                map.insert(id, true);
+            }
+        } else {
+            map.remove(&root);
+            if id != root {
+                map.remove(&id);
+            }
+        }
+    }
+
+    /// Conservatively invalidates `opaque_alpha` if `buf_id` backs a shared `BrokerPlane`.
+    fn invalidate_buf_opaque_alpha(&self, buf_id: u64) {
+        if let Some(plane) = self.broker_planes.get(&buf_id) {
+            plane.opaque_alpha.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Commits `active_pass`'s `opaque_alpha` outcome to its written color attachment(s) and clears
+    /// per-pass tracking fields.
+    fn finalize_active_pass(&self, active_pass: &mut ActivePass) {
+        if active_pass.color0_writes && active_pass.color0_id != 0 {
+            self.set_tex_opaque_alpha(active_pass.color0_id, active_pass.pass_opaque_alpha);
+        }
+        if active_pass.color0_resolve_writes && active_pass.color0_resolve_id != 0 {
+            let resolve_opaque = active_pass.pass_opaque_alpha && active_pass.color0_resolve_unorm8;
+            self.set_tex_opaque_alpha(active_pass.color0_resolve_id, resolve_opaque);
+        }
+        for &cid in &active_pass.secondary_written_colors {
+            self.set_tex_opaque_alpha(cid, false);
+        }
+        active_pass.load_proxies.clear();
+        active_pass.color0_id = 0;
+        active_pass.color0_writes = false;
+        active_pass.color0_resolve_id = 0;
+        active_pass.color0_resolve_writes = false;
+        active_pass.color0_resolve_unorm8 = false;
+        active_pass.secondary_written_colors.clear();
+        active_pass.pass_opaque_alpha = false;
+        active_pass.cur_rps = 0;
+        active_pass.diag = None;
+    }
+
+    /// One-shot diagnostic for `MTLVK_QUAD_DIAG=1`: logs when a draw in a large BrokerPlane pass
+    /// flips `pass_opaque_alpha` from `true` to `false` (capped at 6 total lines).
+    fn quad_diag_log_alpha_flip(&self, active_pass: &ActivePass, pso_id: u64) {
+        static FLIPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let Some(diag) = active_pass.diag.as_deref() else { return };
+        if !diag.color0_is_broker || active_pass.pass_w < 400 {
+            return;
+        }
+        if FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 6 {
+            return;
+        }
+        let name = self.pso_names.get(&pso_id).map_or("?", |s| s.as_ref());
+        let meta = self.rps_meta.get(&pso_id);
+        eprintln!(
+            "mtlvk quad_diag alpha_flip: conn{} color0={:#x} {}x{} load0={} clear0_a={:.3} pso={:#x} ({name}) meta={meta:?}",
+            self.conn, active_pass.color0_id, active_pass.pass_w, active_pass.pass_h, diag.pass_load0, diag.pass_clear0_a, pso_id
+        );
+    }
+
+    /// One-shot diagnostic for `MTLVK_QUAD_DIAG=1`: dumps exact geometry/viewport/scissor/index
+    /// and first 64 bytes of bound stage 0/1 buffers for `VfxU10/TimgXc_Isrc` and `Vfx/Xc` draws.
+    fn quad_diag_log_draw(
+        &self,
+        active_pass: &ActivePass,
+        meta: RpsMeta,
+        draw_desc: &str,
+        idx_info: Option<(u64, u64, IndexType, u32)>,
+    ) {
+        let Some(diag) = active_pass.diag.as_deref() else { return };
+        match meta.quad_kind {
+            QuadFastKind::TimgXcIsrc => {
+                static SEEN: std::sync::Mutex<Option<(u32, HashMap<(u8, bool, u32, u32), u32>)>> = std::sync::Mutex::new(None);
+                let src_tex = if diag.s1_tex3 != 0 { self.tex(diag.s1_tex3).ok() } else { None };
+                let (sw, sh, spf) = src_tex
+                    .map(|t| (t.descriptor().width, t.descriptor().height, t.descriptor().pixel_format.as_raw()))
+                    .unwrap_or((0, 0, 0));
+                let src_opaque = diag.s1_tex3 != 0 && self.is_tex_opaque_alpha(diag.s1_tex3);
+                let src_broker = diag.s1_tex3 != 0 && self.broker_planes.contains_key(&diag.s1_tex3);
+                let btag = match meta.blend {
+                    RpsBlendKind::OpaqueOverwrite => 0u8,
+                    RpsBlendKind::PremulSrcOver => 1u8,
+                    RpsBlendKind::Other => 2u8,
+                };
+                let allow = {
+                    let mut g = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (total, map) = g.get_or_insert_with(Default::default);
+                    let entry = map.entry((btag, src_opaque, sw, sh)).or_insert(0);
+                    if *total < 16 && *entry < 2 {
+                        *total += 1;
+                        *entry += 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !allow {
+                    return;
+                }
+                eprintln!(
+                    "mtlvk quad_diag TimgXcIsrc: conn{} pso={:#x} blend={:?} dst={:#x} ({}x{}) src={:#x} ({}x{} f{} broker={} opaque_alpha={}) vp={:?} sc={:?} cull={} dss={:#x} {draw_desc}",
+                    self.conn,
+                    active_pass.cur_rps,
+                    meta.blend,
+                    active_pass.color0_id,
+                    active_pass.pass_w,
+                    active_pass.pass_h,
+                    diag.s1_tex3,
+                    sw,
+                    sh,
+                    spf,
+                    src_broker,
+                    src_opaque,
+                    diag.viewport,
+                    active_pass.scissor,
+                    diag.cull,
+                    diag.dss
+                );
+            }
+            QuadFastKind::VfxXc => {
+                static VFX_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if active_pass.pass_w < 400 {
+                    return;
+                }
+                if VFX_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 6 {
+                    return;
+                }
+                eprintln!(
+                    "mtlvk quad_diag VfxXc: conn{} pso={:#x} blend={:?} dst={:#x} ({}x{}) load0={} vp={:?} sc={:?} cull={} dss={:#x} {draw_desc}",
+                    self.conn,
+                    active_pass.cur_rps,
+                    meta.blend,
+                    active_pass.color0_id,
+                    active_pass.pass_w,
+                    active_pass.pass_h,
+                    diag.pass_load0,
+                    diag.viewport,
+                    active_pass.scissor,
+                    diag.cull,
+                    diag.dss
+                );
+            }
+            QuadFastKind::None => return,
+        }
+        if let Some((ib, off, it, count)) = idx_info {
+            if let Ok(b) = self.buf(ib) {
+                if let Some(p) = b.contents() {
+                    let elem = match it {
+                        IndexType::UInt16 => 2usize,
+                        _ => 4usize,
+                    };
+                    let n = ((count as usize).saturating_mul(elem)).min(32).min(b.length().saturating_sub(off) as usize);
+                    // SAFETY: `n` is clamped within `b.length() - off`.
+                    let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize), n) };
+                    if elem == 2 {
+                        let idxs: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                        eprintln!("mtlvk quad_diag   indices(u16) ib={:#x}+{off}: {idxs:?}", ib);
+                    } else {
+                        let idxs: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        eprintln!("mtlvk quad_diag   indices(u32) ib={:#x}+{off}: {idxs:?}", ib);
+                    }
+                }
+            }
+        }
+        for stage in 0..2usize {
+            for index in 0..5usize {
+                let (bid, off) = diag.bufs[stage * 5 + index];
+                if bid == 0 {
+                    continue;
+                }
+                if let Ok(b) = self.buf(bid) {
+                    if let Some(p) = b.contents() {
+                        let n = 64usize.min(b.length().saturating_sub(off) as usize);
+                        // SAFETY: `n` is clamped within `b.length() - off`.
+                        let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize), n) };
+                        let u32s: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        let f32s: Vec<String> = u32s.iter().map(|&w| format!("{:.4}", f32::from_bits(w))).collect();
+                        let hexs: Vec<String> = u32s.iter().map(|&w| format!("{w:08x}")).collect();
+                        eprintln!(
+                            "mtlvk quad_diag   s{stage}[{index}] buf={bid:#x}+{off}: u32=[{}] f32=[{}]",
+                            hexs.join(" "),
+                            f32s.join(", ")
+                        );
+                    } else {
+                        eprintln!("mtlvk quad_diag   s{stage}[{index}] buf={bid:#x}+{off}: not host-visible");
+                    }
+                }
+            }
+        }
     }
 
     /// x86Sim: note that a command writes texture `id` (full extent; copied back at CB end).
@@ -1718,6 +2185,8 @@ impl State {
                     self.func_src.remove(&id);
                     self.kinds.remove(&id);
                     self.pso_names.remove(&id);
+                    self.rps_meta.remove(&id);
+                    self.opaque_tex.borrow_mut().remove(&id);
                     self.sync.on_obj_del(id);
                     let mut held = self.idx.remove(&id);
                     if let Some(k) = self.proxy_keys.remove(&id) {
@@ -1826,6 +2295,7 @@ impl State {
             BUF_WRITE => {
                 let (id, off, len) = (r.u64(), r.u64(), r.u64());
                 let data = r.rest();
+                self.invalidate_buf_opaque_alpha(id);
                 if let Err(e) = self.drain_helper_if_reading(id) {
                     eprintln!("mtlvk: BUF_WRITE drain_helper: {e}");
                 }
@@ -2688,7 +3158,7 @@ impl State {
         let (vf, ff) = (r.u64(), r.u64());
         let fname = |f: u64| self.func_src.get(&f).map_or("?", |(_, n)| n.as_str());
         let names: Arc<str> = if ff == 0 { Arc::from(fname(vf)) } else { Arc::from(format!("{}/{}", fname(vf), fname(ff))) };
-        self.pso_names.insert(id, names);
+        self.pso_names.insert(id, names.clone());
         let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.func(vf)?.clone()));
         if ff != 0 {
             desc.fragment = Some(StageSource::Function(self.func(ff)?.clone()));
@@ -2749,6 +3219,25 @@ impl State {
         if r.short {
             return Err("truncated RPS_NEW".into());
         }
+        let meta = classify_rps_meta(&desc, &names);
+        if KNOBS.quad_diag && meta.quad_kind != QuadFastKind::None {
+            if let Some(a) = &desc.color_attachments[0] {
+                eprintln!(
+                    "mtlvk quad_diag rps_new: conn{} pso={:#x} ({names}) fmt={:?} blend_en={} rgb=({:?},{:?},{:?}) a=({:?},{:?},{:?}) mask={:?} meta={meta:?}",
+                    self.conn,
+                    id,
+                    a.pixel_format,
+                    a.blending_enabled,
+                    a.rgb_blend_operation,
+                    a.source_rgb_blend_factor,
+                    a.destination_rgb_blend_factor,
+                    a.alpha_blend_operation,
+                    a.source_alpha_blend_factor,
+                    a.destination_alpha_blend_factor,
+                    a.write_mask
+                );
+            }
+        }
         let t0 = std::time::Instant::now();
         let p = match self.device.new_render_pipeline_state(&desc, sampler_ids) {
             Ok(p) => p,
@@ -2768,6 +3257,7 @@ impl State {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
+        self.rps_meta.insert(id, meta);
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
     }
@@ -2945,6 +3435,7 @@ impl State {
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let data = r.bytes(len as usize);
+        self.set_tex_opaque_alpha(id, false);
         let backing_buf = self.sync.backing_buf(id);
         let backed_mirror = backing_buf.and_then(|b| self.mirrors.get(&b)).cloned();
         if let (Some(b), Some(m)) = (backing_buf, &backed_mirror) {
@@ -3112,11 +3603,71 @@ impl State {
         if track_mirrors {
             self.cb_access.clear();
         }
+        // Pre-index command slices (zero-copy borrow of payload) so render passes can look ahead
+        // for drawless Load-only pass elision and upcoming quad fast-paths.
+        let mut cmds: Vec<(u32, &[u8])> = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let (kind, size) = (r.u32(), r.u32());
             let body = r.bytes(size as usize);
             if r.short {
                 return Err("truncated command".into());
+            }
+            cmds.push((kind, body));
+        }
+        let mut cmd_idx = 0usize;
+        while cmd_idx < cmds.len() {
+            let (kind, body) = cmds[cmd_idx];
+            if kind == C_RENDER_PASS {
+                let empty_end = if KNOBS.elide_empty_passes && !render_debug {
+                    find_empty_render_pass_end(&cmds, cmd_idx)
+                } else {
+                    None
+                };
+                let mut c = Rd::new(body);
+                if self.log {
+                    eprintln!("mtlvk: cb {id:#x}: command {kind} ({} bytes)", body.len());
+                }
+                let (pass, ap) = self.pass(&mut c, render_debug)?;
+                if let Some(end_idx) = empty_end {
+                    if is_elidable_empty_load_pass(&pass) {
+                        enc.end()?;
+                        self.finalize_active_pass(&mut active_pass);
+                        self.empty_passes_elided.set(self.empty_passes_elided.get() + 1);
+                        cmd_idx = end_idx + 1;
+                        continue;
+                    }
+                }
+                if let Some(s) = &mut sum {
+                    self.summarize(s, kind, body);
+                }
+                if track_mirrors {
+                    self.sync.record_command(&mut self.cb_access, kind, body);
+                }
+                enc.end()?;
+                self.finalize_active_pass(&mut active_pass);
+                rp_count += 1;
+                active_pass = ap;
+                if render_debug {
+                    let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
+                    let wanted =
+                        KNOBS.dump_ids.as_ref().is_none_or(|ids| LAST_PASS_IDS.with(|v| v.borrow().iter().any(|t| ids.contains(t)))) && (!KNOBS.dump_resolves || resolves) && KNOBS.dump_started();
+                    if dump_dir.is_some() && wanted {
+                        dump_targets = pass
+                            .color_attachments
+                            .iter()
+                            .filter_map(|a| match &a.resolve_texture {
+                                Some(r) => Some((r.clone(), a.resolve_level as u64)),
+                                None => a.texture.clone().map(|t| (t, a.level as u64)),
+                            })
+                            .collect();
+                    }
+                    SKIP_PASS_RESOLVES.with(|c| c.set(resolves));
+                    SKIP_PASS.with(|c| c.set(KNOBS.skip_resolve_draws && resolves));
+                }
+                self.skip_draws.set(false);
+                enc = Enc::Render(Box::new(cb.render_command_encoder(&pass).map_err(err("render encoder"))?));
+                cmd_idx += 1;
+                continue;
             }
             if let Some(s) = &mut sum {
                 self.summarize(s, kind, body);
@@ -3126,12 +3677,13 @@ impl State {
             }
             let mut c = Rd::new(body);
             if self.log {
-                eprintln!("mtlvk: cb {id:#x}: command {kind} ({size} bytes)");
+                eprintln!("mtlvk: cb {id:#x}: command {kind} ({} bytes)", body.len());
             }
             match kind {
                 C_COPY_BB | C_COPY_BT | C_COPY_TB | C_COPY_TT | C_FILL | C_MIPMAPS => {
                     if !matches!(enc, Enc::Blit(_)) {
                         enc.end()?;
+                        self.finalize_active_pass(&mut active_pass);
                         enc = Enc::Blit(Box::new(cb.blit_command_encoder().map_err(err("blit encoder"))?));
                     }
                     let Enc::Blit(enc) = &mut enc else { unreachable!() };
@@ -3139,6 +3691,7 @@ impl State {
                 }
                 C_CS_BEGIN => {
                     enc.end()?;
+                    self.finalize_active_pass(&mut active_pass);
                     let dt = if c.u32() == 1 { DispatchType::Concurrent } else { DispatchType::Serial };
                     self.skip_draws.set(false);
                     let mut ce = cb.compute_command_encoder(dt).map_err(err("compute encoder"))?;
@@ -3174,34 +3727,9 @@ impl State {
                     };
                     self.compute_command(ce, kind, &mut c).map_err(|e| format!("compute command {kind}: {e}"))?;
                 }
-                C_RENDER_PASS => {
-                    enc.end()?;
-                    rp_count += 1;
-                    let (pass, ap) = self.pass(&mut c, render_debug)?;
-                    active_pass = ap;
-                    if render_debug {
-                        let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
-                        let wanted =
-                            KNOBS.dump_ids.as_ref().is_none_or(|ids| LAST_PASS_IDS.with(|v| v.borrow().iter().any(|t| ids.contains(t)))) && (!KNOBS.dump_resolves || resolves) && KNOBS.dump_started();
-                        if dump_dir.is_some() && wanted {
-                            dump_targets = pass
-                                .color_attachments
-                                .iter()
-                                .filter_map(|a| match &a.resolve_texture {
-                                    Some(r) => Some((r.clone(), a.resolve_level as u64)),
-                                    None => a.texture.clone().map(|t| (t, a.level as u64)),
-                                })
-                                .collect();
-                        }
-                        SKIP_PASS_RESOLVES.with(|c| c.set(resolves));
-                        SKIP_PASS.with(|c| c.set(KNOBS.skip_resolve_draws && resolves));
-                    }
-                    self.skip_draws.set(false);
-                    enc = Enc::Render(Box::new(cb.render_command_encoder(&pass).map_err(err("render encoder"))?));
-                }
                 C_RE_END => {
                     enc.end()?;
-                    active_pass.load_proxies.clear();
+                    self.finalize_active_pass(&mut active_pass);
                     if render_debug {
                         SAMPLED_MATCH.with(|c| c.set(false));
                         let sampled: Vec<(Texture, u64)> = SAMPLED.with(|v| v.borrow_mut().drain(..).collect());
@@ -3226,6 +3754,7 @@ impl State {
                 }
                 C_SIGNAL | C_WAIT => {
                     enc.end()?;
+                    self.finalize_active_pass(&mut active_pass);
                     let (e, v) = (c.u64(), c.u64());
                     let ev = self.event(e)?;
                     if kind == C_SIGNAL {
@@ -3236,8 +3765,10 @@ impl State {
                 }
                 k => return Err(format!("unknown command {k}")),
             }
+            cmd_idx += 1;
         }
         enc.end()?;
+        self.finalize_active_pass(&mut active_pass);
         let written = std::mem::take(&mut *self.written.borrow_mut());
         #[cfg(feature = "surface-diag")]
         let mut writebacks = self.surface_diag.as_ref().map(|_| ProxyBlits::default());
@@ -3492,6 +4023,7 @@ impl State {
         match kind {
             C_COPY_BB => {
                 let (s, so, d, dof, n) = (c.u64(), c.u64(), c.u64(), c.u64(), c.u64());
+                self.invalidate_buf_opaque_alpha(d);
                 enc.copy_from_buffer_to_buffer(self.buf(s)?, so, self.buf(d)?, dof, n).map_err(err("copy buffer"))?;
             }
             C_COPY_BT => {
@@ -3505,6 +4037,7 @@ impl State {
                 let origin = origin3(c.u64(), c.u64(), c.u64());
                 if level == 0 && slice == 0 {
                     self.mark_rect(d, origin[0], origin[1], origin[0].saturating_add(size[0]), origin[1].saturating_add(size[1]));
+                    self.set_tex_opaque_alpha(d, false);
                 } else {
                     self.mark(d);
                 }
@@ -3533,6 +4066,7 @@ impl State {
                 let dor = origin3(c.u64(), c.u64(), c.u64());
                 if dl == 0 && ds == 0 {
                     self.mark_rect(d, dor[0], dor[1], dor[0].saturating_add(size[0]), dor[1].saturating_add(size[1]));
+                    self.set_tex_opaque_alpha(d, false);
                 } else {
                     self.mark(d);
                 }
@@ -3540,6 +4074,7 @@ impl State {
             }
             C_FILL => {
                 let (b, start, len, v) = (c.u64(), c.u64(), c.u64(), c.u32());
+                self.invalidate_buf_opaque_alpha(b);
                 enc.fill_buffer(self.buf(b)?, start..start + len, v as u8).map_err(err("fill"))?;
             }
             _ => {
@@ -3590,6 +4125,7 @@ impl State {
                 let tex = if t == 0 { None } else { Some(self.tex(t)?) };
                 if tex.is_some_and(|tex| compute_texture_is_writable(tex.descriptor().usage)) {
                     self.mark(t);
+                    self.set_tex_opaque_alpha(t, false);
                 }
                 enc.set_texture(tex, index).map_err(e)?;
             }
@@ -3683,6 +4219,7 @@ impl State {
         match kind {
             C_RE_PIPELINE => {
                 let id = c.u64();
+                active_pass.cur_rps = id;
                 let failed = matches!(self.objs.get(&id), Some(Obj::RpsFailed));
                 if render_debug {
                     if KNOBS.log_passes {
@@ -3715,6 +4252,11 @@ impl State {
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage < 2 && index < 5 {
+                        diag.bufs[(stage as usize) * 5 + (index as usize)] = (b, off);
+                    }
+                }
                 if render_debug {
                     bound_set(KNOBS.dump_sampled_by.is_some(), stage, index, b, off);
                     if KNOBS.log_passes {
@@ -3735,6 +4277,11 @@ impl State {
             }
             C_RE_BUFFER_OFFSET => {
                 let (off, stage, index) = (c.u64(), c.u32(), c.u32());
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage < 2 && index < 5 {
+                        diag.bufs[(stage as usize) * 5 + (index as usize)].1 = off;
+                    }
+                }
                 if render_debug {
                     bound_offset(KNOBS.dump_sampled_by.is_some(), stage, index, off);
                     if KNOBS.log_passes {
@@ -3753,6 +4300,11 @@ impl State {
             }
             C_RE_TEXTURE => {
                 let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage == 1 && index == 3 {
+                        diag.s1_tex3 = tid;
+                    }
+                }
                 if render_debug && KNOBS.log_passes {
                     let dims = if tid == 0 {
                         String::new()
@@ -3765,6 +4317,7 @@ impl State {
                 if let Some(t) = t {
                     if compute_texture_is_writable(t.descriptor().usage) {
                         self.mark(tid);
+                        self.set_tex_opaque_alpha(tid, false);
                     }
                     if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                         SAMPLED.with(|v| v.borrow_mut().push((t.clone(), 0)));
@@ -3785,6 +4338,9 @@ impl State {
             }
             C_RE_VIEWPORT => {
                 let v = viewport(c);
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    diag.viewport = Some(v);
+                }
                 enc.set_viewport(v).map_err(|x| format!("{x} ({v:?})"))?;
             }
             C_RE_SCISSOR => {
@@ -3801,6 +4357,9 @@ impl State {
                 let n = c.u32() as usize;
                 c.u32();
                 let vs: Vec<Viewport> = (0..n.min(16)).map(|_| viewport(c)).collect();
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    diag.viewport = vs.first().copied();
+                }
                 enc.set_viewports(&vs).map_err(e)?;
             }
             C_RE_SCISSORS => {
@@ -3821,7 +4380,13 @@ impl State {
                 }
                 enc.set_scissor_rects(&rs).map_err(e)?;
             }
-            C_RE_CULL => enc.set_cull_mode(CullMode::try_from(c.u32()).map_err(err("cull mode"))?),
+            C_RE_CULL => {
+                let raw = c.u32();
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    diag.cull = raw;
+                }
+                enc.set_cull_mode(CullMode::try_from(raw).map_err(err("cull mode"))?)
+            }
             C_RE_WINDING => enc.set_front_facing_winding(Winding::try_from(c.u32()).map_err(err("winding"))?),
             C_RE_FILL => enc.set_triangle_fill_mode(TriangleFillMode::try_from(c.u32()).map_err(err("fill mode"))?).map_err(e)?,
             C_RE_DEPTH_CLIP => enc.set_depth_clip_mode(DepthClipMode::try_from(c.u32()).map_err(err("clip mode"))?).map_err(e)?,
@@ -3839,6 +4404,9 @@ impl State {
             }
             C_RE_DSS => {
                 let id = c.u64();
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    diag.dss = id;
+                }
                 let s = if id == 0 { None } else { Some(self.dss(id)?) };
                 enc.set_depth_stencil_state(s).map_err(e)?;
             }
@@ -3863,6 +4431,26 @@ impl State {
                 }
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
+                    if active_pass.pass_opaque_alpha
+                        && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
+                    {
+                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.diag.is_some() {
+                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                        }
+                    }
+                    if active_pass.diag.is_some() {
+                        if let Some(&meta) = self.rps_meta.get(&active_pass.cur_rps) {
+                            if meta.quad_kind != QuadFastKind::None {
+                                self.quad_diag_log_draw(
+                                    active_pass,
+                                    meta,
+                                    &format!("draw prim={p:?} start={start} count={count} inst={inst} base={base}"),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     if !active_pass.load_proxies.is_empty() {
                         let (x0, y0, x1, y1) = active_pass.effective_rect();
                         for &root in &active_pass.load_proxies {
@@ -3881,6 +4469,28 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
+                    if active_pass.pass_opaque_alpha
+                        && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
+                    {
+                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.diag.is_some() {
+                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                        }
+                    }
+                    if active_pass.diag.is_some() {
+                        if let Some(&meta) = self.rps_meta.get(&active_pass.cur_rps) {
+                            if meta.quad_kind != QuadFastKind::None {
+                                self.quad_diag_log_draw(
+                                    active_pass,
+                                    meta,
+                                    &format!(
+                                        "draw_indexed prim={p:?} count={count} it={it:?} inst={inst} bv={base_vertex} bi={base_inst}"
+                                    ),
+                                    Some((ib, off, it, count)),
+                                );
+                            }
+                        }
+                    }
                     if !active_pass.load_proxies.is_empty() {
                         let (x0, y0, x1, y1) = active_pass.effective_rect();
                         for &root in &active_pass.load_proxies {
@@ -3895,6 +4505,14 @@ impl State {
                 let (p, _pad, ib, off) = (c.u32(), c.u32(), c.u64(), c.u64());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
+                    if active_pass.pass_opaque_alpha
+                        && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
+                    {
+                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.diag.is_some() {
+                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                        }
+                    }
                     if !active_pass.load_proxies.is_empty() {
                         let (x0, y0, x1, y1) = active_pass.effective_rect();
                         for &root in &active_pass.load_proxies {
@@ -3909,6 +4527,14 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
+                    if active_pass.pass_opaque_alpha
+                        && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
+                    {
+                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.diag.is_some() {
+                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                        }
+                    }
                     if !active_pass.load_proxies.is_empty() {
                         let (x0, y0, x1, y1) = active_pass.effective_rect();
                         for &root in &active_pass.load_proxies {
@@ -3994,14 +4620,73 @@ impl State {
                 raw.resolve_level,
                 raw.resolve_slice,
             );
-            Ok(Att { tex, level: raw.level, slice: raw.slice, plane: raw.plane, load: raw.load, store: raw.store, clear: raw.clear, resolve })
+            Ok(Att {
+                tex_id: raw.tex,
+                tex,
+                level: raw.level,
+                slice: raw.slice,
+                plane: raw.plane,
+                load: raw.load,
+                store: raw.store,
+                clear: raw.clear,
+                resolve_id: raw.resolve_tex,
+                resolve,
+            })
         };
         let colors = decode_color_atts(c, &att)?;
         let (depth, stencil) = (att(c)?, att(c)?);
+        let mut color0_id = 0u64;
+        let mut color0_writes = false;
+        let mut color0_resolve_id = 0u64;
+        let mut color0_resolve_writes = false;
+        let mut color0_resolve_unorm8 = false;
+        let mut pass_opaque_alpha = false;
+        let mut pass_load0 = 0u32;
+        let mut pass_clear0_a = 0.0f64;
+        let mut secondary_written_colors = Vec::new();
         for (i, at) in colors.into_iter().enumerate() {
             let Some(at) = at else { continue };
             if at.tex.is_none() || i >= pass.color_attachments.len() {
                 continue;
+            }
+            if i == 0 {
+                color0_id = at.tex_id;
+                color0_writes = store_action_writes_attachment(at.store);
+                color0_resolve_id = at.resolve_id;
+                color0_resolve_writes = at.resolve_id != 0 && store_action_writes_resolve(at.store);
+                pass_load0 = at.load;
+                pass_clear0_a = at.clear[3];
+                if let Some(t) = at.tex.as_ref() {
+                    let td = t.descriptor();
+                    let unorm8_base = at.level == 0
+                        && at.slice == 0
+                        && at.plane == 0
+                        && is_unorm8_rgba_or_bgra(td.pixel_format)
+                        && td.swizzle == TextureSwizzleChannels::DEFAULT;
+                    pass_opaque_alpha = if !unorm8_base {
+                        false
+                    } else {
+                        match at.load {
+                            2 => at.clear[3].is_finite() && at.clear[3] >= 1.0,
+                            1 => self.is_tex_opaque_alpha(at.tex_id),
+                            _ => false,
+                        }
+                    };
+                }
+                if let Some(rt) = at.resolve.0.as_ref() {
+                    let rtd = rt.descriptor();
+                    color0_resolve_unorm8 = at.resolve.1 == 0
+                        && at.resolve.2 == 0
+                        && is_unorm8_rgba_or_bgra(rtd.pixel_format)
+                        && rtd.swizzle == TextureSwizzleChannels::DEFAULT;
+                }
+            } else {
+                if store_action_writes_attachment(at.store) && at.tex_id != 0 {
+                    secondary_written_colors.push(at.tex_id);
+                }
+                if store_action_writes_resolve(at.store) && at.resolve_id != 0 {
+                    secondary_written_colors.push(at.resolve_id);
+                }
             }
             let a = &mut pass.color_attachments[i];
             a.texture = at.tex;
@@ -4047,12 +4732,31 @@ impl State {
         for root in immediate_marks.into_inner() {
             self.mark_rect(root, 0, 0, reach_w, reach_h);
         }
+        let diag = if KNOBS.quad_diag {
+            Some(Box::new(QuadDiagState {
+                pass_load0,
+                pass_clear0_a,
+                color0_is_broker: color0_id != 0 && self.broker_planes.contains_key(&color0_id),
+                ..QuadDiagState::default()
+            }))
+        } else {
+            None
+        };
         let active_pass = ActivePass {
             load_proxies: load_proxies.into_inner(),
             pass_w,
             pass_h,
             scissor: None,
             multi_scissor: false,
+            cur_rps: 0,
+            color0_id,
+            color0_writes,
+            color0_resolve_id,
+            color0_resolve_writes,
+            color0_resolve_unorm8,
+            secondary_written_colors,
+            pass_opaque_alpha,
+            diag,
         };
         Ok((pass, active_pass))
     }
@@ -4096,6 +4800,7 @@ where
 
 /// One attachment record of C_RENDER_PASS, its actions still raw (only an attachment with a texture reads them).
 struct Att {
+    tex_id: u64,
     tex: Option<Texture>,
     level: u32,
     slice: u32,
@@ -4103,6 +4808,7 @@ struct Att {
     load: u32,
     store: u32,
     clear: [f64; 4],
+    resolve_id: u64,
     resolve: (Option<Texture>, u32, u32),
 }
 
@@ -5742,12 +6448,113 @@ mod tests {
         assert!(clamped_proxy_copy(DirtyRegion::Rect { x0: 50, y0: 10, x1: 50, y1: 20 }, 64, 64, 4, 0, 256, 64 * 256).is_none());
 
         // ActivePass effective_rect clamps single scissor and widens multi-scissor to full pass.
-        let mut ap = ActivePass { load_proxies: vec![1], pass_w: 390, pass_h: 844, scissor: None, multi_scissor: false };
+        let mut ap = ActivePass {
+            load_proxies: vec![1],
+            pass_w: 390,
+            pass_h: 844,
+            scissor: None,
+            multi_scissor: false,
+            ..ActivePass::default()
+        };
         assert_eq!(ap.effective_rect(), (0, 0, 390, 844));
         ap.scissor = Some((12, 24, 500, 120));
         assert_eq!(ap.effective_rect(), (12, 24, 390, 120));
         ap.multi_scissor = true;
         assert_eq!(ap.effective_rect(), (0, 0, 390, 844));
+    }
+
+    #[test]
+    fn elide_empty_load_pass_and_lookahead_guards() {
+        assert!(elide_empty_passes_for(None));
+        assert!(elide_empty_passes_for(Some("1")));
+        assert!(!elide_empty_passes_for(Some("0")));
+
+        // Drawless pass lookahead finds C_RE_END when only state-setting commands appear.
+        let no_draw: Vec<(u32, &[u8])> = vec![
+            (C_RENDER_PASS, &[]),
+            (C_RE_PIPELINE, &[]),
+            (C_RE_VIEWPORT, &[]),
+            (C_RE_SCISSOR, &[]),
+            (C_RE_END, &[]),
+            (C_SIGNAL, &[]),
+        ];
+        assert_eq!(find_empty_render_pass_end(&no_draw, 0), Some(4));
+
+        // Any draw command disqualifies elision.
+        for draw_kind in [C_RE_DRAW, C_RE_DRAW_INDEXED, C_RE_DRAW_INDIRECT, C_RE_DRAW_INDEXED_INDIRECT] {
+            let with_draw: Vec<(u32, &[u8])> = vec![
+                (C_RENDER_PASS, &[]),
+                (C_RE_PIPELINE, &[]),
+                (draw_kind, &[]),
+                (C_RE_END, &[]),
+            ];
+            assert_eq!(find_empty_render_pass_end(&with_draw, 0), None);
+        }
+
+        // Unclosed render pass (no C_RE_END before next encoder) is never elided.
+        let unclosed: Vec<(u32, &[u8])> = vec![(C_RENDER_PASS, &[]), (C_RE_PIPELINE, &[]), (C_SIGNAL, &[])];
+        assert_eq!(find_empty_render_pass_end(&unclosed, 0), None);
+
+        // RenderPassDescriptor with no textures is trivially a no-op; test attachment matrix too.
+        let pass = RenderPassDescriptor::default();
+        assert!(is_elidable_empty_load_pass(&pass));
+        assert!(att_is_elidable_empty_load(false, LoadAction::Clear, StoreAction::MultisampleResolve, true));
+        assert!(att_is_elidable_empty_load(true, LoadAction::Load, StoreAction::Store, false));
+        assert!(att_is_elidable_empty_load(true, LoadAction::Load, StoreAction::DontCare, false));
+        assert!(!att_is_elidable_empty_load(true, LoadAction::Clear, StoreAction::Store, false));
+        assert!(!att_is_elidable_empty_load(true, LoadAction::DontCare, StoreAction::Store, false));
+        assert!(!att_is_elidable_empty_load(true, LoadAction::Load, StoreAction::MultisampleResolve, false));
+        assert!(!att_is_elidable_empty_load(true, LoadAction::Load, StoreAction::StoreAndMultisampleResolve, false));
+        assert!(!att_is_elidable_empty_load(true, LoadAction::Load, StoreAction::Store, true));
+    }
+
+    #[test]
+    fn classify_rps_meta_checks_blend_opaque_alpha_and_quad_kinds() {
+        // 1. Opaque non-blended VfxU10/TimgXc_Isrc (0x161): OpaqueOverwrite, preserves_opaque_alpha == false.
+        let opaque = ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm);
+        let m1 = classify_rps_meta_parts(&[Some(opaque)], false, 1, false, false, true, "VfxU10/TimgXc_Isrc");
+        assert_eq!(m1.quad_kind, QuadFastKind::TimgXcIsrc);
+        assert_eq!(m1.blend, RpsBlendKind::OpaqueOverwrite);
+        assert!(!m1.preserves_opaque_alpha);
+        assert!(m1.single_color_only);
+
+        // 2. PremulSrcOver VfxU10/TimgXc_Isrc (0x1e): PremulSrcOver, preserves_opaque_alpha == true.
+        let mut premul = ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm);
+        premul.blending_enabled = true;
+        premul.rgb_blend_operation = BlendOperation::Add;
+        premul.source_rgb_blend_factor = BlendFactor::One;
+        premul.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
+        premul.alpha_blend_operation = BlendOperation::Add;
+        premul.source_alpha_blend_factor = BlendFactor::One;
+        premul.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
+        let m2 = classify_rps_meta_parts(&[Some(premul)], false, 1, false, false, true, "VfxU10/TimgXc_Isrc");
+        assert_eq!(m2.quad_kind, QuadFastKind::TimgXcIsrc);
+        assert_eq!(m2.blend, RpsBlendKind::PremulSrcOver);
+        assert!(m2.preserves_opaque_alpha);
+
+        // 3. Non-premultiplied SrcAlpha/OneMinusSrcAlpha: Other, preserves_opaque_alpha == false.
+        let mut straight = premul;
+        straight.source_alpha_blend_factor = BlendFactor::SourceAlpha;
+        let m3 = classify_rps_meta_parts(&[Some(straight)], false, 1, false, false, true, "Skia/Frag");
+        assert_eq!(m3.quad_kind, QuadFastKind::None);
+        assert_eq!(m3.blend, RpsBlendKind::Other);
+        assert!(!m3.preserves_opaque_alpha);
+
+        // 4. Write mask excluding ALPHA preserves opaque alpha even without blending.
+        let mut rgb_only = ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm);
+        rgb_only.write_mask = ColorWriteMask::RED | ColorWriteMask::GREEN | ColorWriteMask::BLUE;
+        let m4 = classify_rps_meta_parts(&[Some(rgb_only)], false, 1, false, false, true, "Vfx/Xc");
+        assert_eq!(m4.quad_kind, QuadFastKind::VfxXc);
+        assert_eq!(m4.blend, RpsBlendKind::Other);
+        assert!(m4.preserves_opaque_alpha);
+
+        // 5. Depth/stencil or MSAA disqualifies single_color_only and quad_kind.
+        let m5 = classify_rps_meta_parts(&[Some(opaque)], true, 1, false, false, true, "Vfx/Xc");
+        assert!(!m5.single_color_only);
+        assert_eq!(m5.quad_kind, QuadFastKind::None);
+        let m6 = classify_rps_meta_parts(&[Some(opaque)], false, 4, false, false, true, "VfxU10/TimgXc_Isrc");
+        assert!(!m6.single_color_only);
+        assert_eq!(m6.quad_kind, QuadFastKind::None);
     }
 
     #[test]
