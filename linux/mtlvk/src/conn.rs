@@ -4472,7 +4472,8 @@ mod tests {
 
     fn make_pass_body(color0: (u64, u64), color2: (u64, u64), depth: (u64, u64), stencil: (u64, u64)) -> Vec<u8> {
         let write_att = |w: &mut Wr, tex: u64, resolve_tex: u64| {
-            w.u64(tex).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0);
+            let store = if resolve_tex != 0 { 3u32 } else { 1u32 };
+            w.u64(tex).u32(0).u32(0).u32(0).u32(2).u32(store).u32(0);
             w.f64(0.0).f64(0.0).f64(0.0).f64(1.0);
             w.u64(resolve_tex).u32(0).u32(0);
         };
