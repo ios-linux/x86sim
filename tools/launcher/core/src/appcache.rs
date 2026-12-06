@@ -56,21 +56,31 @@ fn image_for(cfg: &Config, placement: &Path) -> Result<String> {
     Ok(key::image_name(&uuid, key::build_id(placement)))
 }
 
+/// Build the `BuildOpts::only` chunk-name filters for `app_install`: includes every exact placement key
+/// (`app/<macho_uuid_hex>/<rel>` or legacy `Containers/...`) for loadable Mach-Os in `apps`, plus the legacy
+/// container UUID / filename fallback so `aot::build_locked` always compiles the installed app's chunks.
+fn app_install_only_filters(apps: &[PathBuf]) -> Vec<String> {
+    let mut only = crate::placement::app_install_keys(apps);
+    let mut seen: HashSet<String> = only.iter().cloned().collect();
+    for a in apps {
+        let rp = std::fs::canonicalize(a).unwrap_or_else(|_| a.clone());
+        let fallback = if rp.to_string_lossy().contains("/Containers/") && rp.is_dir() {
+            rp.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            rp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        if !fallback.is_empty() && seen.insert(fallback.clone()) {
+            only.push(fallback);
+        }
+    }
+    only
+}
+
 /// Install: place `apps` (an installed .app dir each, or a single Mach-O) and build their chunks, committed together.
 pub fn app_install(p: &Paths, cfg: &Config, apps: &[PathBuf], workers: usize) -> Result<String> {
-    // the app's chunks only (its container UUID); library feedback stays with the boot-time / explicit update
-    let only: Vec<String> = apps
-        .iter()
-        .map(|a| {
-            let rp = std::fs::canonicalize(a).unwrap_or_else(|_| a.clone());
-            if rp.to_string_lossy().contains("/Containers/") && rp.is_dir() {
-                rp.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            } else {
-                rp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            }
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
+    // the app's chunks only (its Mach-O UUID placement keys + legacy container UUID fallback);
+    // library feedback stays with the boot-time / explicit update
+    let only = app_install_only_filters(apps);
     transact(p, cfg, Job::Install(apps), only, workers)
 }
 
@@ -504,6 +514,53 @@ mod tests {
         let f = d.join("c54ad6fa9ff23edb9c8a53a82682d342-archive.sdkcov.live");
         write_archive(&f, "c54ad6fa9ff23edb9c8a53a82682d342", &[1, 5, 9], None).unwrap();
         assert_eq!(crate::hot::read_descs(&f), Some(vec![1, 5, 9]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn app_install_only_filters_matches_macho_uuid_keys() {
+        let mut b = vec![0u8; 4096];
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        // Minimal arm64 MH_EXECUTE with LC_SEGMENT_64 (__TEXT + __text) and LC_UUID.
+        w32(&mut b, 0, 0xfeedfacf); // MH_MAGIC_64
+        w32(&mut b, 4, 0x0100_000c); // CPU_TYPE_ARM64
+        w32(&mut b, 12, crate::macho::MH_EXECUTE);
+        w32(&mut b, 16, 2); // ncmds = 2
+        w32(&mut b, 20, 72 + 80 + 24); // sizeofcmds
+        w32(&mut b, 32, 0x19); // LC_SEGMENT_64
+        w32(&mut b, 36, 72 + 80);
+        b[40..46].copy_from_slice(b"__TEXT");
+        w64(&mut b, 56, 0x4000); // vmsize
+        w64(&mut b, 72, 0x1000); // filesize
+        w32(&mut b, 96, 1); // nsects
+        let s = 32 + 72;
+        b[s..s + 6].copy_from_slice(b"__text");
+        w64(&mut b, s + 32, 0x800); // addr
+        w64(&mut b, s + 40, 0x100); // size
+        w32(&mut b, s + 48, 0x800); // offset
+        w32(&mut b, s + 64, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+        let uuid: [u8; 16] = [0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let uoff = 32 + 72 + 80;
+        w32(&mut b, uoff, 0x1b); // LC_UUID
+        w32(&mut b, uoff + 4, 24);
+        b[uoff + 8..uoff + 24].copy_from_slice(&uuid);
+
+        let d = std::env::temp_dir().join(format!("x86sim-appcache-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let app_dir = d.join("data/Containers/Bundle/Application/DEV-CONTAINER-UUID/Qualification.app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("Qualification"), &b).unwrap();
+
+        let only = app_install_only_filters(std::slice::from_ref(&app_dir));
+        let expected_key = "app/aabbccdd010203041020304050607080/Qualification.app/Qualification";
+        assert!(only.iter().any(|n| expected_key.contains(n.as_str())), "only={only:?} did not match {expected_key}");
+        assert!(only.iter().any(|n| n == expected_key), "expected exact key in only={only:?}");
+        assert!(only.iter().any(|n| n == "DEV-CONTAINER-UUID"), "expected legacy container fallback in only={only:?}");
+        // Must not accidentally match unrelated system or other-app chunks.
+        let other_chunk = "System/Library/Frameworks/UIKit.framework/UIKit";
+        assert!(!only.iter().any(|n| other_chunk.contains(n.as_str())));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
