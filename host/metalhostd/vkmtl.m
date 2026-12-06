@@ -748,6 +748,7 @@ static NSMapTable* g_event_ports;   // port name -> weak VKMTLSharedEvent
 static NSMapTable* g_shared_tex;   // IOSurface ID of a shared texture's handle token -> weak VKMTLTexture
 static pthread_mutex_t g_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 struct vk_event_handle_priv { uint32_t port; id label; uint64_t trace; };   // MTLSharedEventHandle's _priv
+static _Atomic uint32_t g_active_listeners;
 
 @implementation VKMTLSharedEvent
 - (instancetype)initShared:(BOOL)shared {
@@ -767,6 +768,7 @@ struct vk_event_handle_priv { uint32_t port; id label; uint64_t trace; };   // M
 		pthread_mutex_unlock(&g_shared_lock);
 		mach_port_mod_refs(mach_task_self(), _port, MACH_PORT_RIGHT_RECEIVE, -1);
 	}
+	if (_listeners.count) atomic_fetch_sub_explicit(&g_active_listeners, (uint32_t)_listeners.count, memory_order_release);
 	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
 	[_listeners release];
 	[super dealloc];
@@ -819,6 +821,7 @@ struct vk_event_handle_priv { uint32_t port; id label; uint64_t trace; };   // M
 	@synchronized (self) {
 		if (!_listeners) _listeners = [[NSMutableArray alloc] init];
 		[_listeners addObject:@[ @(value), [[block copy] autorelease], listener ?: (id)[NSNull null] ]];
+		atomic_fetch_add_explicit(&g_active_listeners, 1, memory_order_release);
 	}
 	pthread_mutex_lock(&g_events_lock);
 	if (!g_events) g_events = [[NSHashTable weakObjectsHashTable] retain];
@@ -833,8 +836,11 @@ struct vk_event_handle_priv { uint32_t port; id label; uint64_t trace; };   // M
 		uint64_t v = self.signaledValue;
 		NSIndexSet* idx = [_listeners indexesOfObjectsPassingTest:^BOOL(NSArray* l, NSUInteger i, BOOL* stop) {
 			(void)i; (void)stop; return [l[0] unsignedLongLongValue] <= v; }];
-		fire = [[_listeners objectsAtIndexes:idx] retain];
-		[_listeners removeObjectsAtIndexes:idx];
+		if (idx.count) {
+			fire = [[_listeners objectsAtIndexes:idx] retain];
+			[_listeners removeObjectsAtIndexes:idx];
+			atomic_fetch_sub_explicit(&g_active_listeners, (uint32_t)idx.count, memory_order_release);
+		}
 	}
 	for (NSArray* l in fire) {
 		MTLSharedEventNotificationBlock b = l[1];
@@ -849,6 +855,7 @@ struct vk_event_handle_priv { uint32_t port; id label; uint64_t trace; };   // M
 @end
 
 static void vk_check_all_listeners(void) {
+	if (atomic_load_explicit(&g_active_listeners, memory_order_acquire) == 0) return;
 	pthread_mutex_lock(&g_events_lock);
 	NSArray* all = [g_events allObjects];
 	pthread_mutex_unlock(&g_events_lock);
