@@ -1029,6 +1029,18 @@ fn encode_cb_done(id: u64, status: u32, err: u32, start: f64, end: f64) -> [u8; 
     buf
 }
 
+/// P6-3b: iterate all packed u64 object IDs in an `OBJ_DEL` frame (1 ID for legacy single-delete
+/// frames, or up to `VK_DEL_BATCH_MAX` IDs for batched frames).
+fn obj_del_ids<'a>(r: &'a mut Rd<'_>) -> impl Iterator<Item = u64> + 'a {
+    std::iter::from_fn(move || {
+        if r.b.len().saturating_sub(r.at) >= 8 {
+            Some(r.u64())
+        } else {
+            None
+        }
+    })
+}
+
 pub type Sink = Arc<dyn Fn(u32, u64, &[u8]) + Send + Sync>;
 
 #[cfg(feature = "surface-diag")]
@@ -1615,35 +1627,36 @@ impl State {
                 Some(w.0)
             }
             OBJ_DEL => {
-                let id = r.u64();
-                self.objs.remove(&id);
-                self.queue_helper_epoch.remove(&id);
-                self.mirrors.remove(&id);
-                self.proxies.remove(&id);
-                self.proxy_views.remove(&id);
-                self.buf_keys.remove(&id);
-                self.broker_planes.remove(&id);
-                // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
-                self.lib_bytes.remove(&id);
-                self.func_src.remove(&id);
-                self.kinds.remove(&id);
-                self.pso_names.remove(&id);
-                self.sync.on_obj_del(id);
-                let mut held = self.idx.remove(&id);
-                if let Some(k) = self.proxy_keys.remove(&id) {
-                    match self.proxy_keys.iter().find(|(_, o)| **o == k).map(|(o, _)| *o) {
-                        // the shared VRAM texture lives on in another proxy: its index goes with it
-                        Some(other) => {
-                            if let Some(h) = held.take() {
-                                self.idx.entry(other).or_insert(h);
+                for id in obj_del_ids(&mut r) {
+                    self.objs.remove(&id);
+                    self.queue_helper_epoch.remove(&id);
+                    self.mirrors.remove(&id);
+                    self.proxies.remove(&id);
+                    self.proxy_views.remove(&id);
+                    self.buf_keys.remove(&id);
+                    self.broker_planes.remove(&id);
+                    // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
+                    self.lib_bytes.remove(&id);
+                    self.func_src.remove(&id);
+                    self.kinds.remove(&id);
+                    self.pso_names.remove(&id);
+                    self.sync.on_obj_del(id);
+                    let mut held = self.idx.remove(&id);
+                    if let Some(k) = self.proxy_keys.remove(&id) {
+                        match self.proxy_keys.iter().find(|(_, o)| **o == k).map(|(o, _)| *o) {
+                            // the shared VRAM texture lives on in another proxy: its index goes with it
+                            Some(other) => {
+                                if let Some(h) = held.take() {
+                                    self.idx.entry(other).or_insert(h);
+                                }
+                            }
+                            None => {
+                                self.shared_vram.remove(&k);
                             }
                         }
-                        None => {
-                            self.shared_vram.remove(&k);
-                        }
                     }
+                    drop(held);
                 }
-                drop(held);
                 None
             }
             TEX_NEW => {
@@ -5506,5 +5519,21 @@ mod tests {
         let mut w = Wr::default();
         w.u64(0x1122_3344_5566_7788).u32(4).u32(0).f64(1.25).f64(2.5);
         assert_eq!(stack.as_slice(), w.0.as_slice());
+    }
+
+    #[test]
+    fn obj_del_ids_reads_single_and_batched_payloads() {
+        let mut single = Wr::default();
+        single.u64(42);
+        let mut r1 = Rd::new(&single.0);
+        assert_eq!(obj_del_ids(&mut r1).collect::<Vec<_>>(), vec![42]);
+
+        let mut batch = Wr::default();
+        batch.u64(10).u64(20).u64(30);
+        let mut r3 = Rd::new(&batch.0);
+        assert_eq!(obj_del_ids(&mut r3).collect::<Vec<_>>(), vec![10, 20, 30]);
+
+        let mut empty = Rd::new(&[]);
+        assert!(obj_del_ids(&mut empty).next().is_none());
     }
 }

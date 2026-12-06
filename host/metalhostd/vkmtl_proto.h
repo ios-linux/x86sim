@@ -36,7 +36,7 @@ enum {
 	// hasFd=0: mtlvk allocates. shared=0: the fd is a snapshot (contents copied from the fd once).
 	// copied=1 in the reply: mtlvk could not import the pages and keeps its own copy (see BUF_WRITE/READ).
 	VKMTL_BUF_NEW = 2,
-	// {u64 id}  (any object)
+	// {u64 id, ...}  (one or more object IDs; batched deletes share the same opcode)
 	VKMTL_OBJ_DEL = 3,
 	// {u64 id, vkmtl_texdesc} -> {i32 status, u32 pad, u64 gpuResourceID (the runtime's)}
 	VKMTL_TEX_NEW = 4,
