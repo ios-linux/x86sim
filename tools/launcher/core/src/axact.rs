@@ -75,6 +75,34 @@ pub fn audio_interrupt(inst: &Instance, phase: &str, should_resume: bool, bundle
     audio_interrupt_pid(inst, pid, phase, should_resume)
 }
 
+fn normalize_remote_command(cmd: &str) -> Result<&'static str> {
+    match cmd {
+        "play" => Ok("play"),
+        "pause" => Ok("pause"),
+        "toggle-play-pause" | "toggle_play_pause" => Ok("toggle_play_pause"),
+        "next" => Ok("next"),
+        "previous" | "prev" => Ok("previous"),
+        _ => bail!("remote-command must be play|pause|toggle-play-pause|next|previous, not {cmd:?}"),
+    }
+}
+
+/// Deliver a MediaRemote command ("play" | "pause" | "toggle_play_pause" | "next" | "previous") via libsimax.
+pub fn remote_command_pid(inst: &Instance, pid: u32, command: &str) -> Result<Value> {
+    let norm = normalize_remote_command(command)?;
+    let req = json!({"op": "remote_command", "command": norm});
+    let v = ax::ask_pid(inst, pid, &req, Duration::from_secs(3))?;
+    if v["ok"].as_bool() != Some(true) {
+        bail!("{}", v["error"].as_str().unwrap_or("remote_command failed"));
+    }
+    Ok(with_pid(v, pid))
+}
+
+pub fn remote_command(inst: &Instance, command: &str, bundle: Option<&str>) -> Result<Value> {
+    let norm = normalize_remote_command(command)?;
+    let pid = resolve_audio_pid(inst, bundle)?;
+    remote_command_pid(inst, pid, norm)
+}
+
 fn focus_for(inst: &Instance, e: &El) -> Option<Value> {
     if engine_field(e) && e.focused && e.role == "textfield" {
         return Some(json!({"kind":"engine", "expected_oid":e.oid, "pid":e.pid}));
@@ -1579,7 +1607,7 @@ mod tests {
         let sock = dir.join("x86sim-ax-TEST-AUDIO-UDID-777.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&s).read_line(&mut line).unwrap();
@@ -1589,13 +1617,20 @@ mod tests {
                         "ok": true,
                         "pid": 777,
                         "audio_session": {"category": "AVAudioSessionCategoryPlayback", "sample_rate": 48000.0},
-                        "now_playing": {"title": "Fixture Track", "playback_rate": 1.0}
+                        "now_playing": {"title": "Fixture Track", "playback_rate": 1.0},
+                        "remote_commands": {"play": true, "pause": true, "toggle_play_pause": true}
                     }),
                     "audio_interrupt" => json!({
                         "ok": true,
                         "pid": 777,
                         "phase": req["phase"],
                         "should_resume": req["should_resume"]
+                    }),
+                    "remote_command" => json!({
+                        "ok": true,
+                        "pid": 777,
+                        "command": req["command"],
+                        "via": "MediaRemote"
                     }),
                     _ => json!({"ok": false, "error": "unknown_op"}),
                 };
@@ -1607,6 +1642,7 @@ mod tests {
         assert_eq!(st["pid"], 777);
         assert_eq!(st["audio_session"]["category"], "AVAudioSessionCategoryPlayback");
         assert_eq!(st["now_playing"]["title"], "Fixture Track");
+        assert_eq!(st["remote_commands"]["play"], true);
 
         let b = audio_interrupt_pid(&inst, 777, "began", true).unwrap();
         assert_eq!(b["phase"], "began");
@@ -1616,7 +1652,15 @@ mod tests {
         assert_eq!(e["phase"], "ended");
         assert_eq!(e["should_resume"], true);
 
+        let rc1 = remote_command_pid(&inst, 777, "toggle-play-pause").unwrap();
+        assert_eq!(rc1["command"], "toggle_play_pause");
+        assert_eq!(rc1["via"], "MediaRemote");
+
+        let rc2 = remote_command_pid(&inst, 777, "pause").unwrap();
+        assert_eq!(rc2["command"], "pause");
+
         assert!(audio_interrupt_pid(&inst, 777, "bogus", false).is_err());
+        assert!(remote_command_pid(&inst, 777, "bogus").is_err());
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
