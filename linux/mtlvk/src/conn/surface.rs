@@ -7,17 +7,33 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::{LazyLock, Weak};
 
 type FileKey = (u64, u64);
+type BrokerViewKey = (u32, u32, TextureSwizzleChannels);
+const MAX_BROKER_DERIVED_VIEWS: usize = 8;
+
 static SURFACES: LazyLock<Mutex<HashMap<FileKey, Weak<BrokerPlane>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-// A shared Buffer/Texture pair, including its numbered descriptor. An IOSurface ID or a
-// guest-supplied tag cannot authenticate a mapping. Only a shared fd for these pages can.
+struct CachedBrokerView {
+    // Drop the Texture before releasing its descriptor index.
+    texture: Texture,
+    _index: Option<Arc<HeldIndex>>,
+}
+
+fn broker_view_key(desc: &TextureDescriptor) -> BrokerViewKey {
+    (desc.pixel_format.as_raw(), desc.texture_type.as_raw(), desc.swizzle)
+}
+
+// A shared Buffer/Texture pair, including its numbered descriptor and bounded cache of derived
+// views (e.g. BGRA8Unorm_sRGB over BGRA8Unorm). An IOSurface ID or a guest-supplied tag cannot
+// authenticate a mapping. Only a shared fd for these pages can.
 pub(super) struct BrokerPlane {
     key: FileKey,
     pub(super) buffer: Buffer,
+    // Drop derived views before the root texture, and both before `_index`.
+    derived_views: Mutex<HashMap<BrokerViewKey, CachedBrokerView>>,
     texture: Texture,
     pitch: u64,
-    _index: SurfaceIndex,
+    _index: Option<Arc<HeldIndex>>,
 }
 
 impl Drop for BrokerPlane {
@@ -27,17 +43,6 @@ impl Drop for BrokerPlane {
             if entry.get().strong_count() == 0 {
                 entry.remove();
             }
-        }
-    }
-}
-
-// Drop after the texture handle. GPU work already submitted is covered by release_index.
-struct SurfaceIndex(Option<(IndexClass, u32)>);
-
-impl Drop for SurfaceIndex {
-    fn drop(&mut self) {
-        if let Some((class, index)) = self.0 {
-            release_index(class, index);
         }
     }
 }
@@ -79,8 +84,57 @@ impl BrokerPlane {
         SURFACES.lock().unwrap().get(&key).and_then(Weak::upgrade)
     }
 
+    pub(super) fn root_descriptor(&self) -> &TextureDescriptor {
+        self.texture.descriptor()
+    }
+
     pub(super) fn view_source(&self, desc: TextureDescriptor, pitch: u64) -> Option<&Texture> {
         view_compatible(self.texture.descriptor(), self.pitch, desc, pitch).then_some(&self.texture)
+    }
+
+    /// Returns a cached non-identity 1-mip, 1-slice derived view of this broker plane (such as
+    /// `BGRA8UnormSRGB` over `BGRA8Unorm`), creating and caching it on first use up to
+    /// `MAX_BROKER_DERIVED_VIEWS`. Returns `Ok(None)` if the cache is full so the caller falls
+    /// back to an uncached connection-owned view.
+    pub(super) fn cached_derived_view(&self, desc: TextureDescriptor) -> Res<Option<Texture>> {
+        let key = broker_view_key(&desc);
+        let mut cache = self.derived_views.lock().unwrap();
+        if let Some(entry) = cache.get(&key) {
+            return Ok(Some(entry.texture.clone()));
+        }
+        if cache.len() >= MAX_BROKER_DERIVED_VIEWS {
+            return Ok(None);
+        }
+        let usage = self.texture.descriptor().usage;
+        let index = if texture_reached(desc.pixel_format, usage) {
+            Some(take_index(IndexClass::Texture)?)
+        } else {
+            None
+        };
+        let texture = match self.texture.new_texture_view_with_swizzle(
+            desc.pixel_format,
+            desc.texture_type,
+            0..1,
+            0..1,
+            desc.swizzle,
+            index,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(i) = index {
+                    release_unused_index(IndexClass::Texture, i);
+                }
+                return Err(err("broker surface view")(e));
+            }
+        };
+        cache.insert(
+            key,
+            CachedBrokerView {
+                texture: texture.clone(),
+                _index: index.map(|i| Arc::new(HeldIndex(IndexClass::Texture, i))),
+            },
+        );
+        Ok(Some(texture))
     }
 }
 
@@ -477,9 +531,10 @@ impl State {
         let plane = Arc::new(BrokerPlane {
             key,
             buffer: logical_buffer,
+            derived_views: Mutex::new(HashMap::new()),
             texture: t.clone(),
             pitch,
-            _index: SurfaceIndex(self.idx.remove(&id)),
+            _index: self.idx.remove(&id),
         });
         {
             let mut surfaces = SURFACES.lock().unwrap();
@@ -590,9 +645,10 @@ impl State {
             let plane = Arc::new(BrokerPlane {
                 key,
                 buffer: logical_buffer,
+                derived_views: Mutex::new(HashMap::new()),
                 texture: t.clone(),
                 pitch,
-                _index: SurfaceIndex(self.idx.remove(&id)),
+                _index: self.idx.remove(&id),
             });
             SURFACES.lock().unwrap().insert(key, Arc::downgrade(&plane));
             self.broker_planes.insert(id, plane);
@@ -1467,5 +1523,80 @@ mod multi_usage {
         assert_eq!(after.over_copies, before.over_copies);
         assert_eq!(after.over_copy_bytes, before.over_copy_bytes);
         device.release_block(block).unwrap();
+    }
+
+    #[test]
+    fn broker_view_key_distinguishes_format_type_and_swizzle() {
+        let mut a = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 100, 100);
+        let mut b = a;
+        b.pixel_format = PixelFormat::BGRA8UnormSRGB;
+        assert_ne!(broker_view_key(&a), broker_view_key(&b));
+
+        let mut c = a;
+        c.texture_type = TextureType::Type2DArray;
+        assert_ne!(broker_view_key(&a), broker_view_key(&c));
+
+        a.swizzle = TextureSwizzleChannels::new(
+            TextureSwizzle::Blue,
+            TextureSwizzle::Green,
+            TextureSwizzle::Red,
+            TextureSwizzle::Alpha,
+        );
+        let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 100, 100);
+        assert_ne!(broker_view_key(&a), broker_view_key(&d));
+    }
+
+    #[test]
+    #[ignore = "requires the qualification lavapipe ICD with mutable coherent storage images"]
+    fn lavapipe_broker_plane_caches_derived_views_and_reuses_identity_tex_view() {
+        let (device, gpu) = crate::open_device().unwrap();
+        assert!(gpu.name.to_lowercase().contains("llvmpipe"), "{}", gpu.name);
+        let mut broker = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let mut client = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+
+        let mut req = Wr::default();
+        req.u64(1).u32(256).u32(256).u32(80).u32(5).u64(0).u64(0).u64(0);
+        let (_, fd, pitch) = broker.alloc_surface(&req.0).unwrap();
+        let root = &broker.broker_planes[&1];
+
+        let mut buf = Wr::default();
+        buf.u64(2).u64(u64::from(pitch) * 256).u64(0).u64(0).u32(1).u32(1);
+        assert_eq!(client.handle(BUF_NEW, &buf.0, Some(fd.try_clone().unwrap().into())).unwrap().len(), 20);
+
+        // First BGRA8UnormSRGB (81) broker view creates and caches 1 derived view; second & third reuse it (0 new vkCreateImageView).
+        let make_srgb_tex_new_buf = |id: u64| {
+            let mut tex = Wr::default();
+            tex.u64(id).u64(2).u32(2).u32(81).u64(256).u64(256).u64(1)
+                .u32(1).u32(1).u64(1).u64(0).u64(5).u32(0x05040302).u32(1)
+                .u64(0).u64(pitch.into()).u32(1).u32(0).u32(1);
+            tex.0
+        };
+        assert_eq!(client.handle(TEX_NEW_BUF, &make_srgb_tex_new_buf(10), None).unwrap()[..4], [0; 4]);
+        let after_first = device.counters().metrics().image_view_creates.count;
+
+        for id in [11u64, 12, 13] {
+            assert_eq!(client.handle(TEX_NEW_BUF, &make_srgb_tex_new_buf(id), None).unwrap()[..4], [0; 4]);
+            assert!(Arc::ptr_eq(&client.broker_planes[&id], root));
+        }
+        assert_eq!(
+            device.counters().metrics().image_view_creates.count,
+            after_first,
+            "repeated BGRA8UnormSRGB broker views must hit BrokerPlane derived_views cache"
+        );
+
+        // Identity TEX_VIEW over cached view (id 10) must reuse parent Texture without vkCreateImageView.
+        let mut id_view = Wr::default();
+        id_view.u64(20).u64(10).u32(81).u32(2).u64(0).u64(1).u64(0).u64(1).u32(0).u32(0);
+        assert_eq!(client.handle(TEX_VIEW, &id_view.0, None).unwrap()[..4], [0; 4]);
+        assert_eq!(
+            device.counters().metrics().image_view_creates.count,
+            after_first,
+            "identity TEX_VIEW must not call vkCreateImageView"
+        );
+        // Deleting parent (id 10) keeps identity view (id 20) alive and valid via BrokerPlane.
+        let mut del = Wr::default();
+        del.u64(10);
+        client.handle(OBJ_DEL, &del.0, None);
+        assert!(client.tex(20).is_ok());
     }
 }
