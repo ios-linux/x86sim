@@ -562,8 +562,17 @@ static void file_write(const void* px, uint32_t w, uint32_t h, uint32_t stride, 
 	}
 	file_last_ns = now_ns();
 }
+static int file_write_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		const char* env = getenv("SIMFB_FILE_WRITE");
+		cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+	}
+	return cached;
+}
 static uint64_t file_seq;   // ring frame last written to the file
 static void file_from_ring(void) {   // on dump_q: the ring's latest slot (only dump_q writes slots); display 1 only
+	if (!file_write_enabled()) return;
 	struct ring_hdr* ring = disps[0].ring;
 	size_t ring_slot_bytes = disps[0].ring_slot_bytes;
 	if (!ring) return;
@@ -683,12 +692,14 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		ring_woke(ring_wake((void*)&ring->seq));
 		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 		// the file (display 1 only): at most every 2 s, from the ring; the timer writes a newer last frame later
-		if (D == &disps[0] && now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
-		if (D == &disps[0] && !file_timer) {
-			file_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
-			dispatch_source_set_timer(file_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
-			dispatch_source_set_event_handler(file_timer, ^{ if (now_ns() - file_last_ns >= 1900000000ull) file_from_ring(); });
-			dispatch_resume(file_timer);
+		if (D == &disps[0] && file_write_enabled()) {
+			if (now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
+			if (!file_timer) {
+				file_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
+				dispatch_source_set_timer(file_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+				dispatch_source_set_event_handler(file_timer, ^{ if (now_ns() - file_last_ns >= 1900000000ull) file_from_ring(); });
+				dispatch_resume(file_timer);
+			}
 		}
 	} else {   // no ring: every frame to the file, as before (display 1)
 		if (D == &disps[0]) file_write(IOSurfaceGetBaseAddress(s), w, h, stride, seq);

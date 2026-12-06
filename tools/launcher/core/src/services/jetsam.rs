@@ -57,6 +57,7 @@ const BACKGROUND_CPU: &[&str] = &[
     "assetsubscriptiond", "assetsubscripti", "localspeechrecognition", "assistant_cdmd", "siriknowledged",
     "siriactionsd", "siriinferenced", "sirittsd", "corespeechd", "biomed", "passd", "financed", "assetsd",
     "medialibraryd", "itunescloudd",
+    "diagnosticd", "kbd", "mediaremoted", "iconservicesagent", "cloudd",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
 /// MachServices): paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once idle, because SCHED_IDLE
@@ -135,9 +136,10 @@ pub trait World {
 
 /// X86SIM_JETSAM_<knob> and its default
 #[rustfmt::skip]
-const KNOBS: [(&str, f64); 12] = [
+const KNOBS: [(&str, f64); 13] = [
     ("EXT", 10.0), ("APP", 30.0), ("LAST", 90.0), ("KEEP", 1.0), ("IDLE", 30.0), ("IDLE_HOT", 600.0), ("MAX", 1800.0),
     ("DIRTY_IDLE", 300.0), ("INPUT", 60.0), ("WARN_EVERY", 10.0), ("UISVC", 60.0), ("INSTANT", 5.0),
+    ("SCENE_SETTLE", SCENE_SETTLE),
 ];
 
 fn env(k: &str) -> Option<String> {
@@ -590,7 +592,7 @@ impl Jetsam {
             // FrontBoard's per-scene visibility tells an app left at the home screen from one on screen
             match (scenes, vis) {
                 (s, _) if s > 0 => fore.push("scene visible".into()),
-                (0, 1) if now - start > SCENE_SETTLE => back.push("no visible scene".into()),
+                (0, 1) if now - start > self.cfg.k("SCENE_SETTLE") => back.push("no visible scene".into()),
                 (0, 1) => fore.push("launching".into()),
                 (_, 1) => fore.push("visible".into()),
                 (_, 0) => back.push("not visible".into()),
@@ -1210,5 +1212,40 @@ mod tests {
         w.now = 106.0;
         j.sweep(&mut w, false, true);
         assert!(w.paused.is_empty() && w.resumed.is_empty());
+    }
+
+    #[test]
+    fn scene_settle_knob_and_housekeeping_daemons_protect_dense_launches() {
+        let mut knobs: HashMap<&'static str, f64> = KNOBS.into_iter().collect();
+        knobs.insert("SCENE_SETTLE", 60.0);
+        let cfg = Config { knobs, bg_cpu: true, bg_pause: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg, 100.0);
+
+        // Launching app with (scenes=0, vis=1) at 35s age stays foreground when SCENE_SETTLE=60s,
+        // then becomes "no visible scene" once age exceeds 60s.
+        let mut front = Front::default();
+        front.pids.insert(42, (1, 0, 0));
+        let row = Row {
+            dpid: 42,
+            lpid: 4200,
+            exe: "/var/containers/Bundle/Application/X/Qualification.app/Qualification".into(),
+            start: 100.0,
+            key: (42, 1000),
+            sm: None,
+            jm: None,
+            idle: false,
+        };
+        let (back_35, fore_35) = j.app_view(&row, false, None, Some(&front), 100.0, 135.0);
+        assert!(back_35.is_empty(), "expected launching protection at 35s, got {back_35:?}");
+        assert!(fore_35.iter().any(|s| s == "launching"));
+
+        let (back_65, _) = j.app_view(&row, false, None, Some(&front), 100.0, 165.0);
+        assert!(back_65.iter().any(|s| s == "no visible scene"));
+
+        // diagnosticd and kbd are demoted to SCHED_IDLE (bg_cpu) but never SIGSTOP-paused.
+        assert!(is_background_cpu("/usr/libexec/diagnosticd"));
+        assert!(is_background_cpu("/System/Library/TextInput/kbd"));
+        assert!(!is_extraction_helper("/usr/libexec/diagnosticd"));
+        assert!(!is_extraction_helper("/System/Library/TextInput/kbd"));
     }
 }

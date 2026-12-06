@@ -51,6 +51,14 @@ pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
 /// - The in-memory memo (MTLVK_MEMO_MB): the new runtime keeps the last 1,024 compiled contents by its own rule, and
 ///   its lowerings on disk in `pipeline_cache_dir` (MTLVK_PIPELINE_CACHE, default $XDG_CACHE_HOME/metal2vulkan-rt;
 ///   MTLVK_PIPELINE_CACHE_MB caps the lowerings, default the runtime's 128).
+fn disable_timestamps_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
+    match env_val {
+        Some("0") => true,
+        Some("1") => false,
+        _ => gpu_kind == "cpu",
+    }
+}
+
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
@@ -84,6 +92,13 @@ fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Resu
         o.pipeline_cache_dir = dir;
     }
     o.pipeline_cache_cap = std::env::var("MTLVK_PIPELINE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20);
+    o.disable_timestamps = disable_timestamps_for(
+        gpu.kind,
+        std::env::var("MTLVK_TIMESTAMPS").ok().as_deref(),
+    );
+    if o.disable_timestamps {
+        eprintln!("mtlvk: GPU timestamps disabled (MTLVK_TIMESTAMPS=0 or CPU device)");
+    }
     let device = Device::new(&physical, o).map_err(|e| format!("device: {e}"))?;
     conn::grant_indices(&device)?;
     Ok((device, gpu))
@@ -316,6 +331,7 @@ fn main() {
         #[cfg(feature = "surface-diag")]
         surface_diag.then(|| device.clone()),
     );
+    let is_cpu = gpu.kind == "cpu";
     for (n, stream) in listener.incoming().enumerate() {
         match stream {
             Ok(s) => {
@@ -329,6 +345,7 @@ fn main() {
                         conn::serve(
                             n,
                             device,
+                            is_cpu,
                             s,
                             #[cfg(feature = "surface-diag")]
                             surface_diag,
@@ -338,5 +355,19 @@ fn main() {
             }
             Err(e) => eprintln!("mtlvk: accept: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::disable_timestamps_for;
+
+    #[test]
+    fn disable_timestamps_defaults_on_for_cpu_and_honors_env_override() {
+        assert!(disable_timestamps_for("cpu", None));
+        assert!(!disable_timestamps_for("discrete", None));
+        assert!(!disable_timestamps_for("integrated", None));
+        assert!(!disable_timestamps_for("cpu", Some("1")));
+        assert!(disable_timestamps_for("discrete", Some("0")));
     }
 }
