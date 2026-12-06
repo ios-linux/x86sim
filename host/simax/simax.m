@@ -1467,6 +1467,7 @@ static CGRect focus_frame_of(id item) {
 }
 
 static id input_target(UIResponder* responder, NSString* oid);
+static UIResponder* native_writer(UIResponder* responder, id target);
 static void tree(NSDictionary* req, void (^reply)(NSDictionary*));
 
 // The walk once the accessibility bundles load_ax() asked for are in (they load on the main queue, after this
