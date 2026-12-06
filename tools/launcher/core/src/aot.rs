@@ -506,10 +506,17 @@ pub fn plan(p: &Paths, cfg: &Config) -> Result<Plan> {
     let datas = app_data_dirs(cfg.device.as_deref());
     let mut foreign: HashSet<String> = HashSet::new();
     for pl in &placements {
-        let resolved = if pl.key.starts_with("Containers/") {
+        let resolved = if discover::is_app_key(&pl.key) {
             let mut hit = None;
+            let uuid_key = discover::parse_app_uuid_key(&pl.key);
             for (i, d) in datas.iter().enumerate() {
-                let path = d.join(&pl.key);
+                let path = match uuid_key {
+                    Some((uuid_hex, rel)) => {
+                        let Some(found) = discover::find_app_file(d, uuid_hex, rel, pl.fsize) else { continue };
+                        found
+                    }
+                    None => d.join(&pl.key),
+                };
                 if let Some(pf) = discover::placed_source(pl, &path)? {
                     if i > 0 || cfg.device.is_none() {
                         foreign.insert(pl.key.clone());

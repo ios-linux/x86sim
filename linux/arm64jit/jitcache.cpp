@@ -217,18 +217,88 @@ bool aot_eligible(const std::string &exe) {
 
 }  // namespace
 
-const Placement *placement_find(const char *path) {
+static bool is_uuid_app_key(const std::string &key) {
+    return key.size() > 37 && key.rfind("app/", 0) == 0 && key[36] == '/';
+}
+
+static bool macho_uuid_hex(int fd, char out[33]) {
+    uint8_t hdr[0x10000];
+    ssize_t got = pread(fd, hdr, sizeof hdr, 0);
+    if (got >= 8 && !memcmp(hdr, "\xca\xfe\xba\xbe", 4)) {
+        u32 nf_be = 0;
+        memcpy(&nf_be, hdr + 4, 4);
+        const u32 nf = __builtin_bswap32(nf_be);
+        u64 slice = 0;
+        for (u32 i = 0; i < nf && 8 + 20 * (i + 1) <= (u32)got; i++) {
+            u32 ct_be = 0, off_be = 0;
+            memcpy(&ct_be, hdr + 8 + 20 * i, 4);
+            memcpy(&off_be, hdr + 16 + 20 * i, 4);
+            if (__builtin_bswap32(ct_be) == 0x0100000Cu) {
+                slice = __builtin_bswap32(off_be);
+                break;
+            }
+        }
+        got = slice ? pread(fd, hdr, sizeof hdr, slice) : -1;
+    }
+    u32 magic = 0;
+    if (got < 32) return false;
+    memcpy(&magic, hdr, 4);
+    if (magic != 0xfeedfacfu) return false;
+    u32 ncmds = 0;
+    memcpy(&ncmds, hdr + 16, 4);
+    u32 off = 32;
+    static const char kHex[] = "0123456789abcdef";
+    for (u32 i = 0; i < ncmds && off + 8 <= (u32)got; i++) {
+        u32 cmd = 0, cs = 0;
+        memcpy(&cmd, hdr + off, 4);
+        memcpy(&cs, hdr + off + 4, 4);
+        if (cmd == 0x1bu && cs >= 24 && off + 24 <= (u32)got) {
+            for (int j = 0; j < 16; j++) {
+                const uint8_t b = hdr[off + 8 + j];
+                out[j * 2] = kHex[b >> 4];
+                out[j * 2 + 1] = kHex[b & 0xf];
+            }
+            out[32] = '\0';
+            return true;
+        }
+        if (cs < 8) break;
+        off += cs;
+    }
+    return false;
+}
+
+const Placement *placement_find(const char *path, int fd) {
     const size_t n = strlen(path);
     for (const auto &p : g_place)
         if (n >= p.key.size() && !memcmp(path + n - p.key.size(), p.key.data(), p.key.size()) &&
             (n == p.key.size() || path[n - p.key.size() - 1] == '/'))
             return &p;
+    if (fd >= 0) {
+        static constexpr const char kMarker[] = "/Containers/Bundle/Application/";
+        if (const char *m = strstr(path, kMarker)) {
+            const char *after = m + (sizeof(kMarker) - 1);
+            if (const char *slash = strchr(after, '/'); slash && slash[1]) {
+                char uuid[33];
+                if (macho_uuid_hex(fd, uuid)) {
+                    std::string want = std::string("app/") + uuid + "/" + (slash + 1);
+                    for (const auto &p : g_place)
+                        if (p.key == want) return &p;
+                }
+            }
+        }
+    }
     return nullptr;
 }
 
 bool placement_claim(const Placement *p, int fd) {
     struct stat st;
-    if (fstat(fd, &st) || (u64)st.st_size != p->fsize || (u64)st.st_mtime != p->mtime) return false;
+    if (fstat(fd, &st) || (u64)st.st_size != p->fsize) return false;
+    if (is_uuid_app_key(p->key)) {
+        char uuid[33];
+        if (!macho_uuid_hex(fd, uuid) || memcmp(uuid, p->key.data() + 4, 32) != 0) return false;
+    } else if ((u64)st.st_mtime != p->mtime) {
+        return false;
+    }
     std::lock_guard<std::mutex> l(g_place_mu);
     const size_t i = p - g_place.data();
     if (g_place_used[i]) return false;
@@ -560,11 +630,36 @@ int placement_map_all() {
         // Speed 31: app keys ("Containers/...") resolve under the device's data dir (tools/launcher passes it as
         // X86SIM_A64_AOT_DEVICE_DATA); before, the app tier's files were never mapped and their chunks faulted.
         static const char *dev_data = getenv("X86SIM_A64_AOT_DEVICE_DATA");
-        const bool app = p.key.rfind("Containers/", 0) == 0;
+        const bool uuid_app = is_uuid_app_key(p.key);
+        const bool app = uuid_app || p.key.rfind("Containers/", 0) == 0;
         if (app ? !dev_data : g_runtime_root.empty()) continue;
-        const std::string path = app ? std::string(dev_data) + "/" + p.key : g_runtime_root + p.key;
         const bool is_dyld = p.key == "usr/lib/dyld_sim";
-        int fd = open(path.c_str(), O_RDONLY);
+        int fd = -1;
+        if (uuid_app) {
+            const std::string apps_dir = std::string(dev_data) + "/Containers/Bundle/Application";
+            const char *rel = p.key.c_str() + 37;
+            if (DIR *d = opendir(apps_dir.c_str())) {
+                while (struct dirent *e = readdir(d)) {
+                    if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0')))
+                        continue;
+                    const std::string cand = apps_dir + "/" + e->d_name + "/" + rel;
+                    int cfd = open(cand.c_str(), O_RDONLY);
+                    if (cfd < 0) continue;
+                    struct stat cst;
+                    char uuid[33];
+                    if (fstat(cfd, &cst) == 0 && (u64)cst.st_size == p.fsize &&
+                        macho_uuid_hex(cfd, uuid) && memcmp(uuid, p.key.data() + 4, 32) == 0) {
+                        fd = cfd;
+                        break;
+                    }
+                    close(cfd);
+                }
+                closedir(d);
+            }
+        } else {
+            const std::string path = app ? std::string(dev_data) + "/" + p.key : g_runtime_root + p.key;
+            fd = open(path.c_str(), O_RDONLY);
+        }
         if (fd < 0) continue;
         struct stat st;
         uint8_t hdr[0x10000];
