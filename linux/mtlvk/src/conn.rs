@@ -1171,10 +1171,26 @@ fn timing_add(enc: f64, done: f64, gpu: f64) {
     t.clear();
 }
 
+fn vram_targets_for(is_cpu: bool, env_val: Option<&str>) -> bool {
+    env_val.map(|v| v != "0").unwrap_or(!is_cpu)
+}
+
+fn should_reuse_broker_root(root: &TextureDescriptor, desc: &TextureDescriptor) -> bool {
+    desc.pixel_format == root.pixel_format
+        && desc.texture_type == root.texture_type
+        && desc.swizzle == root.swizzle
+        && root.mipmap_level_count == 1
+        && root.array_length == 1
+}
+
 impl State {
     pub fn new(device: Device, out: Sink) -> Res<State> {
+        Self::new_for_gpu(device, out, false)
+    }
+
+    pub fn new_for_gpu(device: Device, out: Sink, is_cpu: bool) -> Res<State> {
         let helper = device.new_command_queue(64).map_err(err("helper queue"))?;
-        let vram_targets = std::env::var("MTLVK_VRAM_TARGETS").map(|v| v != "0").unwrap_or(true);
+        let vram_targets = vram_targets_for(is_cpu, std::env::var("MTLVK_VRAM_TARGETS").ok().as_deref());
         if vram_targets {
             eprintln!("mtlvk: render targets over IOSurfaces are drawn in VRAM (MTLVK_VRAM_TARGETS)");
         }
@@ -1984,10 +2000,14 @@ impl State {
             if let Some(plane) = self.broker_planes.get(&buf).cloned() {
                 if offset == 0 && r.rest() == 1u32.to_le_bytes() {
                     if let Some(root) = plane.view_source(desc, bpr) {
-                        let view = self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
-                            root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
-                                .map_err(err("broker surface view"))
-                        });
+                        let view = if should_reuse_broker_root(root.descriptor(), &desc) {
+                            Ok(root.clone())
+                        } else {
+                            self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
+                                root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
+                                    .map_err(err("broker surface view"))
+                            })
+                        };
                         if let Ok(t) = view {
                             let rid = t.gpu_resource_id().to_bits();
                             self.objs.insert(id, Obj::Tex(t));
@@ -3381,6 +3401,7 @@ fn write_frame(writer: &mut impl Write, op: u32, seq: u64, payload: &[u8]) -> io
 pub fn serve(
     n: usize,
     device: Device,
+    is_cpu: bool,
     stream: UnixStream,
     #[cfg(feature = "surface-diag")] surface_diag: bool,
 ) {
@@ -3389,7 +3410,7 @@ pub fn serve(
     let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
         let _ = write_frame(&mut *event_writer.lock().unwrap(), op, seq, &payload);
     });
-    let mut state = match State::new(device, out.clone()) {
+    let mut state = match State::new_for_gpu(device, out.clone(), is_cpu) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("mtlvk: conn{n}: {e}");
@@ -4607,5 +4628,37 @@ mod tests {
         assert!(is_storage_mode_private(0x20 | 0x01));  // Private | CPUCacheModeWriteCombined
         assert!(!is_storage_mode_private(0x30));       // Memoryless
         assert_eq!(BUF_ADDR_EXPOSED, 24);
+    }
+
+    #[test]
+    fn vram_targets_defaults_off_for_cpu_and_honors_env_override() {
+        assert!(!vram_targets_for(true, None));
+        assert!(vram_targets_for(false, None));
+        assert!(vram_targets_for(true, Some("1")));
+        assert!(!vram_targets_for(false, Some("0")));
+    }
+
+    #[test]
+    fn broker_root_reuse_requires_exact_format_type_swizzle_and_single_slice() {
+        let root = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 1206, 2622);
+        let exact = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 1206, 2622);
+        assert!(should_reuse_broker_root(&root, &exact));
+
+        let mut srgb = exact;
+        srgb.pixel_format = PixelFormat::BGRA8UnormSRGB;
+        assert!(!should_reuse_broker_root(&root, &srgb));
+
+        let mut swizzled = exact;
+        swizzled.swizzle = TextureSwizzleChannels::new(
+            TextureSwizzle::Blue,
+            TextureSwizzle::Green,
+            TextureSwizzle::Red,
+            TextureSwizzle::Alpha,
+        );
+        assert!(!should_reuse_broker_root(&root, &swizzled));
+
+        let mut mipped = root;
+        mipped.mipmap_level_count = 2;
+        assert!(!should_reuse_broker_root(&mipped, &exact));
     }
 }
