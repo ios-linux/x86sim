@@ -60,7 +60,7 @@ fn disable_timestamps_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
 }
 
 fn texture_pool_bytes_for(env_val: Option<&str>) -> u64 {
-    env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_shl(20)
+    env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1 << 20)
 }
 
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
