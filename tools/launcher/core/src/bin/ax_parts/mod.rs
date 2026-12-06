@@ -348,6 +348,11 @@ fn run(mut args: Vec<String>) -> Result<()> {
             let v = x86sim_core::axact::audio_interrupt(&inst, phase, resume, bundle.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
+        "remote-command" => {
+            let cmd = args.first().map(|s| s.as_str()).ok_or_else(|| anyhow!("remote-command play|pause|toggle-play-pause|next|previous [--bundle BID]"))?;
+            let v = x86sim_core::axact::remote_command(&inst, cmd, bundle.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
         "screenshot" | "shot" => {
             let div = scale.and_then(|s| s.parse().ok()).unwrap_or(inst.scale.round().max(1.0) as u32);
             let mut listing = String::new();

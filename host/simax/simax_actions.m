@@ -14,6 +14,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -183,7 +184,57 @@ static NSDictionary* audio_state_info(void) {
 		}
 		d[@"now_playing"] = np;
 	}
+
+	Class rcCls = NSClassFromString(@"MPRemoteCommandCenter");
+	id rcCenter = rcCls ? ((id (*)(id, SEL))objc_msgSend)((id)rcCls, @selector(sharedCommandCenter)) : nil;
+	if (rcCenter) {
+		NSMutableDictionary* rc = [NSMutableDictionary dictionary];
+		NSDictionary* cmds = @{
+			@"playCommand": @"play",
+			@"pauseCommand": @"pause",
+			@"togglePlayPauseCommand": @"toggle_play_pause",
+			@"nextTrackCommand": @"next",
+			@"previousTrackCommand": @"previous",
+			@"changePlaybackPositionCommand": @"seek",
+		};
+		for (NSString* prop in cmds) {
+			id cmdObj = kv(rcCenter, prop);
+			if (cmdObj && [cmdObj respondsToSelector:@selector(isEnabled)]) {
+				BOOL en = ((BOOL (*)(id, SEL))objc_msgSend)(cmdObj, @selector(isEnabled));
+				rc[cmds[prop]] = @(en);
+			}
+		}
+		d[@"remote_commands"] = rc;
+	}
 	return d;
+}
+
+static NSDictionary* remote_command_deliver(NSDictionary* req) {
+	NSString* cmd = [req[@"command"] isKindOfClass:[NSString class]] ? req[@"command"] : nil;
+	uint32_t mrCmd = 0;
+	if ([cmd isEqualToString:@"play"]) mrCmd = 0;
+	else if ([cmd isEqualToString:@"pause"]) mrCmd = 1;
+	else if ([cmd isEqualToString:@"toggle_play_pause"]) mrCmd = 2;
+	else if ([cmd isEqualToString:@"next"]) mrCmd = 4;
+	else if ([cmd isEqualToString:@"previous"]) mrCmd = 5;
+	else return @{ @"ok": @NO, @"error": @"invalid_command" };
+
+	typedef Boolean (*MRSendFn)(uint32_t, CFDictionaryRef);
+	static MRSendFn sendFn = NULL;
+	static BOOL triedLoad = NO;
+	if (!triedLoad) {
+		triedLoad = YES;
+		void* h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+		if (h) sendFn = (MRSendFn)dlsym(h, "MRMediaRemoteSendCommand");
+	}
+	if (!sendFn) {
+		return @{ @"ok": @NO, @"error": @"media_remote_unavailable" };
+	}
+	Boolean sent = sendFn(mrCmd, NULL);
+	if (!sent) {
+		return @{ @"ok": @NO, @"error": @"media_remote_send_failed", @"command": cmd };
+	}
+	return @{ @"ok": @YES, @"pid": @(getpid()), @"command": cmd, @"via": @"MediaRemote" };
 }
 
 static NSDictionary* audio_interrupt_deliver(NSDictionary* req) {
@@ -214,5 +265,6 @@ BOOL simax_actions_handle(NSString* op, NSDictionary* req, void (^reply)(NSDicti
 	if ([op isEqualToString:@"focus"]) { reply(focus_info(req[@"expected_oid"])); return YES; }
 	if ([op isEqualToString:@"audio_state"]) { reply(audio_state_info()); return YES; }
 	if ([op isEqualToString:@"audio_interrupt"]) { reply(audio_interrupt_deliver(req)); return YES; }
+	if ([op isEqualToString:@"remote_command"]) { reply(remote_command_deliver(req)); return YES; }
 	return simax_controls_handle(op, req, reply);   // control, setvalue (simax_controls.m)
 }
