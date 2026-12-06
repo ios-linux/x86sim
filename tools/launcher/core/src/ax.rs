@@ -3550,7 +3550,7 @@ mod tests {
                     "partial": false,
                     "screen": [390.0, 844.0, 3.0],
                     "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
-                    "elements": [{"oid": "0x2", "role": "button", "label": "Ready", "enabled": true, "frame": [10.0, 20.0, 120.0, 40.0]}]
+                    "elements": [{"oid": "0x2", "role": "button", "label": "Ready", "focused": false, "enabled": true, "frame": [10.0, 20.0, 120.0, 40.0]}]
                 });
                 let _ = stream.write_all(format!("{reply}\n").as_bytes());
             }
@@ -3565,7 +3565,7 @@ mod tests {
 
         // Snapshot #2 must NOT be trapped at 80 ms; the 160 ms healthy reply must succeed.
         let s2 = snapshot_once_with_guest_states(&inst, opts, Some(states)).unwrap();
-        assert!(!s2.foreground_incomplete);
+        assert!(!s2.foreground_incomplete, "unexpected incomplete_reason={:?}", s2.incomplete_reason);
         assert!(s2.front.contains(&"com.example.slow".to_string()));
         assert_eq!(s2.elements.len(), 1);
 
