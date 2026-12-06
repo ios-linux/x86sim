@@ -14,6 +14,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <math.h>
 #include <unistd.h>
 
 // from simax.m
@@ -105,9 +106,113 @@ static NSDictionary* focus_info(NSString* expected) {
 	return d;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// audio_state & audio_interrupt (public AVAudioSession + MPNowPlayingInfoCenter, zero extra framework link deps)
+static NSDictionary* audio_state_info(void) {
+	NSMutableDictionary* d = [NSMutableDictionary dictionary];
+	d[@"ok"] = @YES;
+	d[@"pid"] = @(getpid());
+
+	Class avCls = NSClassFromString(@"AVAudioSession");
+	id session = avCls ? ((id (*)(id, SEL))objc_msgSend)((id)avCls, @selector(sharedInstance)) : nil;
+	if (session) {
+		NSMutableDictionary* av = [NSMutableDictionary dictionary];
+		NSString* cat = s_(kv(session, @"category"));
+		if (cat) av[@"category"] = cat;
+		NSString* mode = s_(kv(session, @"mode"));
+		if (mode) av[@"mode"] = mode;
+		if ([session respondsToSelector:@selector(sampleRate)]) {
+			double rate = ((double (*)(id, SEL))objc_msgSend)(session, @selector(sampleRate));
+			if (isfinite(rate) && rate >= 0.0) av[@"sample_rate"] = @(rate);
+		}
+		if ([session respondsToSelector:@selector(outputNumberOfChannels)]) {
+			NSInteger ch = ((NSInteger (*)(id, SEL))objc_msgSend)(session, @selector(outputNumberOfChannels));
+			if (ch >= 0) av[@"output_channels"] = @(ch);
+		}
+		id route = [session respondsToSelector:@selector(currentRoute)]
+			? ((id (*)(id, SEL))objc_msgSend)(session, @selector(currentRoute))
+			: nil;
+		id outs = route ? kv(route, @"outputs") : nil;
+		if ([outs isKindOfClass:[NSArray class]]) {
+			NSMutableArray* ports = [NSMutableArray array];
+			for (id port in (NSArray*)outs) {
+				NSMutableDictionary* pd = [NSMutableDictionary dictionary];
+				NSString* pt = s_(kv(port, @"portType"));
+				NSString* pn = s_(kv(port, @"portName"));
+				if (pt) pd[@"port_type"] = pt;
+				if (pn) pd[@"port_name"] = pn;
+				if (pd.count) [ports addObject:pd];
+			}
+			av[@"outputs"] = ports;
+		}
+		d[@"audio_session"] = av;
+	}
+
+	Class npCls = NSClassFromString(@"MPNowPlayingInfoCenter");
+	id center = npCls ? ((id (*)(id, SEL))objc_msgSend)((id)npCls, @selector(defaultCenter)) : nil;
+	if (center) {
+		NSMutableDictionary* np = [NSMutableDictionary dictionary];
+		if ([center respondsToSelector:@selector(playbackState)]) {
+			NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(center, @selector(playbackState));
+			np[@"playback_state"] = @(st);
+		}
+		id info = kv(center, @"nowPlayingInfo");
+		if ([info isKindOfClass:[NSDictionary class]]) {
+			NSDictionary* map = (NSDictionary*)info;
+			NSDictionary* strKeys = @{
+				@"title": @"title",
+				@"artist": @"artist",
+				@"albumTitle": @"album",
+			};
+			for (NSString* k in strKeys) {
+				id v = map[k];
+				if ([v isKindOfClass:[NSString class]]) np[strKeys[k]] = v;
+			}
+			NSDictionary* numKeys = @{
+				@"playbackDuration": @"duration_s",
+				@"MPNowPlayingInfoPropertyElapsedPlaybackTime": @"elapsed_s",
+				@"MPNowPlayingInfoPropertyPlaybackRate": @"playback_rate",
+			};
+			for (NSString* k in numKeys) {
+				id v = map[k];
+				if ([v isKindOfClass:[NSNumber class]]) {
+					double x = [(NSNumber*)v doubleValue];
+					if (isfinite(x)) np[numKeys[k]] = @(x);
+				}
+			}
+		}
+		d[@"now_playing"] = np;
+	}
+	return d;
+}
+
+static NSDictionary* audio_interrupt_deliver(NSDictionary* req) {
+	NSString* phase = [req[@"phase"] isKindOfClass:[NSString class]] ? req[@"phase"] : nil;
+	BOOL began = [phase isEqualToString:@"began"];
+	BOOL ended = [phase isEqualToString:@"ended"];
+	if (!began && !ended) {
+		return @{ @"ok": @NO, @"error": @"invalid_phase" };
+	}
+	Class avCls = NSClassFromString(@"AVAudioSession");
+	id session = avCls ? ((id (*)(id, SEL))objc_msgSend)((id)avCls, @selector(sharedInstance)) : nil;
+	if (!session) {
+		return @{ @"ok": @NO, @"error": @"av_audio_session_unavailable" };
+	}
+	BOOL shouldResume = ended && [req[@"should_resume"] isKindOfClass:[NSNumber class]] && [req[@"should_resume"] boolValue];
+	NSDictionary* userInfo = began
+		? @{ @"AVAudioSessionInterruptionTypeKey": @(1), @"AVAudioSessionInterruptionReasonKey": @(0) }
+		: @{ @"AVAudioSessionInterruptionTypeKey": @(0), @"AVAudioSessionInterruptionOptionKey": @(shouldResume ? 1 : 0) };
+	[[NSNotificationCenter defaultCenter] postNotificationName:@"AVAudioSessionInterruptionNotification"
+	                                                    object:session
+	                                                  userInfo:userInfo];
+	return @{ @"ok": @YES, @"pid": @(getpid()), @"phase": phase, @"should_resume": @(shouldResume) };
+}
+
 BOOL simax_controls_handle(NSString* op, NSDictionary* req, void (^reply)(NSDictionary*));
 
 BOOL simax_actions_handle(NSString* op, NSDictionary* req, void (^reply)(NSDictionary*)) {
 	if ([op isEqualToString:@"focus"]) { reply(focus_info(req[@"expected_oid"])); return YES; }
+	if ([op isEqualToString:@"audio_state"]) { reply(audio_state_info()); return YES; }
+	if ([op isEqualToString:@"audio_interrupt"]) { reply(audio_interrupt_deliver(req)); return YES; }
 	return simax_controls_handle(op, req, reply);   // control, setvalue (simax_controls.m)
 }
