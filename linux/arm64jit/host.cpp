@@ -1485,13 +1485,22 @@ static void start_file_trim() {
         long base = 0, prev = 0;
         const char *se = getenv("X86SIM_A64_FILETRIM_SETTLE");
         const long settle_kb = (se && *se ? atol(se) : 64) << 10;
-        double c0 = cpu(), w0 = now(), fc0 = c0, fw0 = w0, last_trim = 0;
+        // Post-activity cooldown before quiet-tick filetrim/fastdispatch-trim: prevents bursty interactive
+        // responders (InputUI, kbd, SpringBoard, runningboardd) from evicting PTEs/page tables/FastDispatch
+        // between ~10 s typing/focus cycles while still reclaiming genuinely idle daemons.
+        const char *ce = getenv("X86SIM_A64_FILETRIM_COOLDOWN");
+        const double cooldown_ms = (ce && *ce ? atoi(ce) : 30) * 1e3;
+        const char *fe = getenv("X86SIM_A64_FDTRIM");
+        const int fd_secs = fe && *fe ? atoi(fe) : (secs < 45 ? 45 : secs);
+        double c0 = cpu(), w0 = now(), fc0 = c0, fw0 = w0, last_trim = 0, last_active = 0;
         for (;;) {
             sleep(tick);
             const double c1 = cpu(), w1 = now(), busy = pct(c1 - c0, w1 - w0);
             c0 = c1; w0 = w1;
-            if (w1 - fw0 >= secs * 1e3 - 100) {
-                if (pct(c1 - fc0, w1 - fw0) < 3.0) fastdispatch_trim();
+            if (busy >= 5.0) last_active = w1;
+            if (fd_secs > 0 && w1 - fw0 >= fd_secs * 1e3 - 100) {
+                if (pct(c1 - fc0, w1 - fw0) < 3.0 && (last_active == 0 || w1 - last_active >= cooldown_ms))
+                    fastdispatch_trim();
                 fc0 = c1; fw0 = w1;
             }
             // RAM 11: a foreground app that keeps a few % of CPU (Health ~5%: an animation, a timer) never went quiet,
@@ -1508,7 +1517,8 @@ static void start_file_trim() {
             // still runs fault back in from the page cache: minor faults).
             const bool busy_settled = settle_kb > 0 && busy >= 25.0 && grew < 1024 && r - base >= 2 * settle_kb &&
                                       w1 - last_trim >= 60e3;
-            if (busy >= 3.0 && !settled && !busy_settled) continue;
+            const bool quiet_ready = busy < 3.0 && (last_active == 0 || cooldown_ms <= 0 || w1 - last_active >= cooldown_ms);
+            if (!quiet_ready && !settled && !busy_settled) continue;
             if (r < 0 || r - base < 2048) continue;
             timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);

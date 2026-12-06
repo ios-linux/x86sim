@@ -705,8 +705,12 @@ fn trim_runtime_plist(job: &str, p: &mut Dictionary, env: &Env) {
         }
         if !env.is("X86SIM_LAUNCH_EVENTS", "1") && QUIET_LAUNCH_EVENTS.contains(&job) {
             p.remove("LaunchEvents");
-            p.insert("Nice".into(), Value::from(19i64));
-            p.insert("LowPriorityBackgroundIO".into(), true.into());
+            // kbd is a synchronous foreground typing responder (matches jetsam.rs): strip periodic
+            // LaunchEvents, but never starve it at Nice=19 / LowPriorityBackgroundIO.
+            if job != "com.apple.TextInput.kbd" {
+                p.insert("Nice".into(), Value::from(19i64));
+                p.insert("LowPriorityBackgroundIO".into(), true.into());
+            }
         }
     }
     // X86SIM_DELAY_SB=1: SpringBoard not at load (the caller kickstarts it after backboardd)
@@ -1373,8 +1377,13 @@ mod tests {
             assert!(!p.contains_key("RunAtLoad"), "{job}: RunAtLoad should be removed");
             assert!(!p.contains_key("KeepAlive"), "{job}: KeepAlive should be removed");
             assert!(!p.contains_key("LaunchEvents"), "{job}: LaunchEvents should be removed");
-            assert_eq!(p.get("Nice").and_then(Value::as_signed_integer), Some(19), "{job}: Nice should be 19");
-            assert_eq!(p.get("LowPriorityBackgroundIO").and_then(Value::as_boolean), Some(true), "{job}: LowPriorityBackgroundIO should be true");
+            if job == "com.apple.TextInput.kbd" {
+                assert!(!p.contains_key("Nice"), "{job}: foreground typing responder must not be starved at Nice=19");
+                assert!(!p.contains_key("LowPriorityBackgroundIO"), "{job}: foreground typing responder must not get LowPriorityBackgroundIO");
+            } else {
+                assert_eq!(p.get("Nice").and_then(Value::as_signed_integer), Some(19), "{job}: Nice should be 19");
+                assert_eq!(p.get("LowPriorityBackgroundIO").and_then(Value::as_boolean), Some(true), "{job}: LowPriorityBackgroundIO should be true");
+            }
         }
     }
 
