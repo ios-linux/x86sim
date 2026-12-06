@@ -78,6 +78,33 @@ fn prefer_general_layout_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
     }
 }
 
+/// Nice value applied to `llvmpipe-*` software-rasterizer worker threads on CPU devices so
+/// unprivileged `darlingserver` and foreground app UI/XPC threads keep scheduling priority over
+/// background tile shading (MTLVK_LLVMPIPE_NICE, default 5 on CPU devices; 0 disables).
+fn llvmpipe_nice_for(gpu_kind: &str, env_val: Option<&str>) -> Option<i32> {
+    match env_val {
+        Some("0") => None,
+        Some(v) => v.parse::<i32>().ok().filter(|&n| (1..=19).contains(&n)),
+        None => (gpu_kind == "cpu").then_some(5),
+    }
+}
+
+fn renice_llvmpipe_workers(nice: i32) -> usize {
+    let mut updated = 0usize;
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return 0 };
+    for entry in rd.flatten() {
+        let Ok(tid) = entry.file_name().to_string_lossy().parse::<libc::id_t>() else { continue };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else { continue };
+        if comm.trim_end().starts_with("llvmpipe") {
+            // SAFETY: raising a thread's own nice value (1..=19) requires no privileges.
+            if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) } == 0 {
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
@@ -154,7 +181,7 @@ fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Resu
 /// spare descriptor pools released). The new runtime records into at most 64 idle pools and keeps one descriptor set
 /// for every pipeline; after a boot and nine apps NVIDIA's command memory (memstat nvctl-small) stayed at 21 MB, where
 /// the old runtime's spares grew it to 126 MB.
-fn start_trim(device: Device) {
+fn start_trim(device: Device, llvmpipe_nice: Option<i32>) {
     let every = std::env::var("MTLVK_TRIM_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
     if every <= 0.0 {
         return;
@@ -168,6 +195,9 @@ fn start_trim(device: Device) {
         let mut ft = memstat::FileTrim::new(file_trim_mb << 10);
         loop {
             std::thread::sleep(std::time::Duration::from_secs_f64(every));
+            if let Some(nice) = llvmpipe_nice {
+                let _ = renice_llvmpipe_workers(nice);
+            }
             let mut quiet = false;
             if let Some(idle) = pipeline_idle {
                 let forgotten = device.forget_idle_contents(idle);
@@ -348,9 +378,14 @@ fn main() {
     if arg.as_deref() == Some("selftest") {
         exit_with("mtlvk selftest", conn::selftest(&device));
     }
+    let llvmpipe_nice = llvmpipe_nice_for(gpu.kind, std::env::var("MTLVK_LLVMPIPE_NICE").ok().as_deref());
+    if let Some(nice) = llvmpipe_nice {
+        let n = renice_llvmpipe_workers(nice);
+        eprintln!("mtlvk: llvmpipe worker nice +{nice} enabled ({n} threads reniced at init, MTLVK_LLVMPIPE_NICE)");
+    }
     hang::start(device.clone());
     memstat::start(device.clone());
-    start_trim(device.clone());
+    start_trim(device.clone(), llvmpipe_nice);
     let path = arg.unwrap_or_else(|| DEFAULT_SOCKET.to_string());
     let _ = std::fs::remove_file(&path);
     if let Some(dir) = std::path::Path::new(&path).parent() {
@@ -397,7 +432,10 @@ fn main() {
 
 #[cfg(test)]
 mod main_tests {
-    use super::{disable_timestamps_for, group_run_nanos_for, prefer_general_layout_for, texture_pool_bytes_for};
+    use super::{
+        disable_timestamps_for, group_run_nanos_for, llvmpipe_nice_for, prefer_general_layout_for,
+        texture_pool_bytes_for,
+    };
 
     #[test]
     fn disable_timestamps_defaults_on_for_cpu_and_honors_env_override() {
@@ -434,5 +472,15 @@ mod main_tests {
         assert!(!prefer_general_layout_for("integrated", None));
         assert!(!prefer_general_layout_for("cpu", Some("0")));
         assert!(prefer_general_layout_for("discrete", Some("1")));
+    }
+
+    #[test]
+    fn llvmpipe_nice_defaults_to_5_on_cpu_and_honors_env_override() {
+        assert_eq!(llvmpipe_nice_for("cpu", None), Some(5));
+        assert_eq!(llvmpipe_nice_for("discrete", None), None);
+        assert_eq!(llvmpipe_nice_for("cpu", Some("0")), None);
+        assert_eq!(llvmpipe_nice_for("cpu", Some("10")), Some(10));
+        assert_eq!(llvmpipe_nice_for("cpu", Some("-5")), None);
+        assert_eq!(llvmpipe_nice_for("cpu", Some("bad")), None);
     }
 }
