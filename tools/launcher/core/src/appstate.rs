@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -268,7 +268,12 @@ fn info_query() -> Value {
     json!({"op": "info", "timeout": INFO_SIMAX_TIMEOUT_SECS})
 }
 
-fn classify_info_reply(reply: Result<Value>) -> String {
+fn classify_info_reply_with_suspended(
+    reply: Result<Value>,
+    pid: u32,
+    host_state: Option<char>,
+    sb_suspended: Option<&HashSet<u32>>,
+) -> String {
     match reply {
         Ok(v) if v["error"].as_str().is_some_and(|e| e.starts_with("busy")) => "busy (main thread not answering)".into(),
         Ok(v) => match v["state"].as_str().unwrap_or("") {
@@ -277,26 +282,65 @@ fn classify_info_reply(reply: Result<Value>) -> String {
             "background" => "background".into(),
             s => s.to_string(),
         },
-        // a reader that does not even accept: its process is held (RunningBoard's suspension)
-        Err(_) => "suspended".into(),
+        // When simax's single-threaded listen_thread is already blocked in an in-flight snapshot
+        // waiting on a hung main thread, info times out on the socket even though FrontBoard has NOT
+        // suspended the app. Cross-check SpringBoard's FBProcessManager suspended set when available.
+        Err(_) => {
+            if matches!(host_state, Some('R' | 'S' | 'D'))
+                && sb_suspended.is_some_and(|set| !set.contains(&pid))
+            {
+                "busy (main thread not answering)".into()
+            } else {
+                "suspended".into()
+            }
+        }
     }
 }
 
-/// The app's state from its own simax reader (foreground / background), or what its process says (suspended)
+fn springboard_suspended(inst: &Instance, eps: &[crate::ax::Endpoint]) -> Option<HashSet<u32>> {
+    let sb = eps
+        .iter()
+        .find(|e| crate::ax::fg_bundle(&e.sock) == "com.apple.springboard")?;
+    let sb_pid = crate::ax::pid_of_sock(&sb.sock);
+    let reply = crate::ax::ask_pid(
+        inst,
+        sb_pid,
+        &info_query(),
+        Duration::from_millis(INFO_QUERY_TIMEOUT_MS),
+    )
+    .ok()?;
+    let list = reply["suspended"].as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|v| v.as_u64())
+            .map(|p| p as u32)
+            .collect(),
+    )
+}
+
+/// The app's state from its own simax reader (foreground / background), or what its process says (suspended / busy)
 fn ui_state(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>) -> String {
-    if procs.get(&host_pid).is_some_and(|r| r.state == 'T' || r.state == 't') {
+    let host_state = procs.get(&host_pid).map(|r| r.state);
+    if matches!(host_state, Some('T' | 't')) {
         return "suspended".into();
     }
-    let has_reader = crate::ax::endpoints(inst).iter().any(|e| crate::ax::pid_of_sock(&e.sock) == pid);
+    let eps = crate::ax::endpoints(inst);
+    let has_reader = eps.iter().any(|e| crate::ax::pid_of_sock(&e.sock) == pid);
     if !has_reader {
         return "running".into();
     }
-    classify_info_reply(crate::ax::ask_pid(
+    let reply = crate::ax::ask_pid(
         inst,
         pid,
         &info_query(),
         Duration::from_millis(INFO_QUERY_TIMEOUT_MS),
-    ))
+    );
+    let sb_suspended = if reply.is_err() {
+        springboard_suspended(inst, &eps)
+    } else {
+        None
+    };
+    classify_info_reply_with_suspended(reply, pid, host_state, sb_suspended.as_ref())
 }
 
 /// The state dir and Darling prefix this boot of the phone uses
@@ -630,13 +674,32 @@ mod tests {
             "simax timeout {simax_timeout}s must be strictly below socket timeout {INFO_QUERY_TIMEOUT_MS}ms"
         );
         assert_eq!(
-            classify_info_reply(Ok(json!({"error": "busy: the main thread did not answer in time"}))),
+            classify_info_reply_with_suspended(
+                Ok(json!({"error": "busy: the main thread did not answer in time"})),
+                100,
+                Some('S'),
+                None,
+            ),
             "busy (main thread not answering)"
         );
-        assert_eq!(classify_info_reply(Ok(json!({"state": "active"}))), "foreground");
-        assert_eq!(classify_info_reply(Ok(json!({"state": "inactive"}))), "foreground (inactive)");
-        assert_eq!(classify_info_reply(Ok(json!({"state": "background"}))), "background");
-        assert_eq!(classify_info_reply(Err(anyhow::anyhow!("timeout"))), "suspended");
+        assert_eq!(classify_info_reply_with_suspended(Ok(json!({"state": "active"})), 100, Some('S'), None), "foreground");
+        assert_eq!(classify_info_reply_with_suspended(Ok(json!({"state": "inactive"})), 100, Some('S'), None), "foreground (inactive)");
+        assert_eq!(classify_info_reply_with_suspended(Ok(json!({"state": "background"})), 100, Some('S'), None), "background");
+        assert_eq!(classify_info_reply_with_suspended(Err(anyhow::anyhow!("timeout")), 100, Some('S'), None), "suspended");
+        let sb_with_pid: HashSet<u32> = [100].into_iter().collect();
+        assert_eq!(
+            classify_info_reply_with_suspended(Err(anyhow::anyhow!("timeout")), 100, Some('S'), Some(&sb_with_pid)),
+            "suspended"
+        );
+        let sb_without_pid: HashSet<u32> = [200].into_iter().collect();
+        assert_eq!(
+            classify_info_reply_with_suspended(Err(anyhow::anyhow!("timeout")), 100, Some('S'), Some(&sb_without_pid)),
+            "busy (main thread not answering)"
+        );
+        assert_eq!(
+            classify_info_reply_with_suspended(Err(anyhow::anyhow!("timeout")), 100, Some('T'), Some(&sb_without_pid)),
+            "suspended"
+        );
     }
 
     #[test]

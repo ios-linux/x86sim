@@ -266,11 +266,10 @@ static BOOL bridgeRunning(NSString* bid) {
 }
 
 // simctl terminate: terminate_app. The answer waits until RunningBoard no longer has the process (up to 15 s), so a
-// launch right after it starts a new one
-// OPEN (visionOS): FrontBoard's terminate completion never reaches the Bridge here, and the Bridge stays blocked in its
-// terminate handler: every request after it went unanswered. Until that is fixed, a visionOS terminate goes to
-// RunningBoard directly (what the Bridge's FrontBoard call ends in), as x86Sim did before, and the Bridge is not asked.
-#if TARGET_OS_VISION
+// launch right after it starts a new one.
+// FrontBoard's terminate completion can wedge CoreSimulatorBridge's terminate handler (always on visionOS, and on iOS
+// when a foreground launch timed out into a FrontBoard-suspended state), leaving every subsequent Bridge call
+// unanswered. Terminate through RunningBoardServices directly (what CoreSimulatorBridge's FrontBoard call ends in).
 static NSDictionary* rbsTerminateApp(NSString* bid) {
 	if (!bridgeRunning(bid)) return @{ @"ok": @NO, @"error": @"found nothing to terminate",
 		@"nserror": @{ @"error_domain": NSPOSIXErrorDomain, @"error_code": @3,
@@ -287,18 +286,24 @@ static NSDictionary* rbsTerminateApp(NSString* bid) {
 	BOOL ok = req && MSG(BOOL, id, SEL, NSError* __autoreleasing*)(req, sel_getUid("execute:"), &err);
 	return ok ? @{ @"ok": @YES } : @{ @"ok": @NO, @"error": err.description ?: @"RBSTerminateRequest failed" };
 }
-#endif
 static NSDictionary* bridgeTerminate(NSString* bid) {
 #if TARGET_OS_VISION
 	NSDictionary* v = rbsTerminateApp(bid);
 	if (![v[@"ok"] boolValue]) return v;
 	for (int i = 0; i < 750 && bridgeRunning(bid); i++) usleep(20000);
 	return v;
-#endif
-	NSDictionary* r = bridgeCall(@{ @"routine": @"terminate_app", @"strings": @[ bid ?: @"" ] });
-	if (bridgeError(r)) return bridgeFail(r);
+#else
+	NSDictionary* r = bridgeCall(@{ @"routine": @"terminate_app", @"strings": @[ bid ?: @"" ], @"timeout": @15 });
+	if (bridgeError(r)) {
+		if (!bridgeRunning(bid)) return bridgeFail(r);
+		NSDictionary* v = rbsTerminateApp(bid);
+		if (![v[@"ok"] boolValue]) return bridgeFail(r);
+		for (int i = 0; i < 750 && bridgeRunning(bid); i++) usleep(20000);
+		return v;
+	}
 	for (int i = 0; i < 750 && bridgeRunning(bid); i++) usleep(20000);
 	return @{ @"ok": @YES };
+#endif
 }
 
 // simctl launch: launch_app with SimDevice's options (arguments, environment, stdout / stderr paths in the device,
@@ -324,18 +329,15 @@ static NSDictionary* bridgeLaunch(NSDictionary* q) {
 		if (!u) return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"not a URL: %@", q[@"url"]] };
 		o[@"payload_url"] = u;
 	}
-#if TARGET_OS_VISION
-	// (visionOS: the Bridge's own terminate of the running copy blocks it as its terminate_app does, above: every
-	// request after it went unanswered, first of all the launch, x86sim test's hosted test apps among them; the
-	// running copy is ended through RunningBoard first, then the Bridge launches)
+	// Terminate any running copy through RunningBoard directly before calling launch_app (rather than passing
+	// terminate_running_process to CoreSimulatorBridge, which can wedge inside FrontBoard's terminate completion
+	// handler on both visionOS and suspended iOS apps and block every subsequent openurl request).
 	if ([q[@"terminate"] boolValue] && bridgeRunning(bid)) {
 		rbsTerminateApp(bid);
 		for (int i = 0; i < 750 && bridgeRunning(bid); i++) usleep(20000);
 	}
-#else
-	if ([q[@"terminate"] boolValue]) o[@"terminate_running_process"] = @YES;
-#endif
-	NSDictionary* r = bridgeCall(@{ @"routine": @"launch_app", @"strings": @[ bid ?: @"" ], @"object": o, @"timeout": @(waits ? 5 : 60) });
+	// Cap launch_app below simctl.rs's 50 s client timeout so openurl always returns a structured error on stall.
+	NSDictionary* r = bridgeCall(@{ @"routine": @"launch_app", @"strings": @[ bid ?: @"" ], @"object": o, @"timeout": @(waits ? 5 : 40) });
 	if (waits && ![r[@"ok"] boolValue]) return @{ @"ok": @YES, @"pid": @(-1), @"waiting": @YES };
 	if (bridgeError(r)) return bridgeFail(r);
 	return @{ @"ok": @YES, @"pid": [r[@"ints"] firstObject] ?: @(-1) };
