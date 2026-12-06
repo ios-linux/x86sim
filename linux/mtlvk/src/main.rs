@@ -63,6 +63,14 @@ fn texture_pool_bytes_for(env_val: Option<&str>) -> u64 {
     env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1 << 20)
 }
 
+fn group_run_nanos_for(gpu_kind: &str, env_val: Option<&str>) -> u64 {
+    let default_ms = if gpu_kind == "cpu" { 64 } else { 0 };
+    env_val
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default_ms)
+        .saturating_mul(1_000_000)
+}
+
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
@@ -106,6 +114,13 @@ fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Resu
     o.texture_pool_bytes = texture_pool_bytes_for(std::env::var("MTLVK_TEXTURE_POOL_MB").ok().as_deref());
     if o.texture_pool_bytes > 0 {
         eprintln!("mtlvk: Private 2D texture pool {} MiB (MTLVK_TEXTURE_POOL_MB)", o.texture_pool_bytes >> 20);
+    }
+    o.group_run_nanos = group_run_nanos_for(
+        gpu.kind,
+        std::env::var("MTLVK_GROUP_RUN_MS").ok().as_deref(),
+    );
+    if o.group_run_nanos > 0 {
+        eprintln!("mtlvk: queue group-run budget {} ms (MTLVK_GROUP_RUN_MS)", o.group_run_nanos / 1_000_000);
     }
     let device = Device::new(&physical, o).map_err(|e| format!("device: {e}"))?;
     conn::grant_indices(&device)?;
@@ -368,7 +383,7 @@ fn main() {
 
 #[cfg(test)]
 mod main_tests {
-    use super::{disable_timestamps_for, texture_pool_bytes_for};
+    use super::{disable_timestamps_for, group_run_nanos_for, texture_pool_bytes_for};
 
     #[test]
     fn disable_timestamps_defaults_on_for_cpu_and_honors_env_override() {
@@ -385,5 +400,16 @@ mod main_tests {
         assert_eq!(texture_pool_bytes_for(Some("0")), 0);
         assert_eq!(texture_pool_bytes_for(Some("128")), 128 << 20);
         assert_eq!(texture_pool_bytes_for(Some("bad")), 64 << 20);
+    }
+
+    #[test]
+    fn group_run_nanos_defaults_to_64ms_on_cpu_and_honors_env_override() {
+        assert_eq!(group_run_nanos_for("cpu", None), 64_000_000);
+        assert_eq!(group_run_nanos_for("discrete", None), 0);
+        assert_eq!(group_run_nanos_for("integrated", None), 0);
+        assert_eq!(group_run_nanos_for("cpu", Some("0")), 0);
+        assert_eq!(group_run_nanos_for("cpu", Some("48")), 48_000_000);
+        assert_eq!(group_run_nanos_for("discrete", Some("32")), 32_000_000);
+        assert_eq!(group_run_nanos_for("cpu", Some("bad")), 64_000_000);
     }
 }
