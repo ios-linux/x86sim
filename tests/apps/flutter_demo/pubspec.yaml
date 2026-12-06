@@ -7,7 +7,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  # (one plugin: the dev toolchain's Flutter build expects a plugin list, which an app without plugins does not get)
+  # (one plugin, a Swift package: the build links plugins into the Runner)
   shared_preferences: ^2.3.0
 flutter:
   uses-material-design: true
