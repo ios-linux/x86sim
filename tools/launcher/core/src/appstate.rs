@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Default, JsonSchema)]
@@ -76,6 +76,91 @@ pub fn installed(inst: &Instance) -> Result<HashMap<String, Value>> {
     }
     let apps = crate::simctl::listapps(&dev).map_err(|e| anyhow::anyhow!("listapps: {e}"))?;
     Ok(apps.into_iter().collect())
+}
+
+/// Resolves installed user and system apps directly from `Info.plist` on disk (zero `host/openurl` IPC),
+/// returning the exact fields `app_state`, `why`, and `kill_app` consume (`Path`, `CFBundleExecutable`,
+/// `CFBundleDisplayName`, `CFBundleName`). Short-circuits immediately when `target` is matched.
+fn installed_on_disk_in(dev: &Path, runtime_root: &Path, target: Option<&str>) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    let ls = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+    let user_apps = ls(dev.join("data/Containers/Bundle/Application")).flat_map(ls);
+    let sys_apps = ls(runtime_root.join("Applications"))
+        .chain(ls(runtime_root.join("System/Library/CoreServices")));
+    for (is_system, app) in user_apps
+        .map(|p| (false, p))
+        .chain(sys_apps.map(|p| (true, p)))
+    {
+        if !app.extension().is_some_and(|x| x == "app")
+            || app.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        {
+            continue;
+        }
+        let Some(info) = crate::simctl::plist_dict(&app.join("Info.plist")) else {
+            continue;
+        };
+        let Some(bid) = info.get("CFBundleIdentifier").and_then(|v| v.as_string()) else {
+            continue;
+        };
+        if target.is_some_and(|want| want != bid) {
+            continue;
+        }
+        let exe = info
+            .get("CFBundleExecutable")
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| app.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let path = if is_system {
+            app.strip_prefix(runtime_root)
+                .map(|rel| format!("/{}", rel.to_string_lossy()))
+                .unwrap_or_else(|_| app.to_string_lossy().into_owned())
+        } else {
+            app.to_string_lossy().into_owned()
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert("Path".into(), json!(path));
+        entry.insert("CFBundleExecutable".into(), json!(exe));
+        if let Some(name) = info.get("CFBundleDisplayName").and_then(|v| v.as_string()) {
+            entry.insert("CFBundleDisplayName".into(), json!(name));
+        }
+        if let Some(name) = info.get("CFBundleName").and_then(|v| v.as_string()) {
+            entry.insert("CFBundleName".into(), json!(name));
+        }
+        out.insert(bid.to_string(), Value::Object(entry));
+        if target.is_some() {
+            break;
+        }
+    }
+    out
+}
+
+/// Fast-path installed-app lookup for `app_state`/`why`/`kill_app`: reads `Info.plist` directly on disk
+/// so steady-state status polls never contend on single-threaded `host/openurl` (`listapps`), falling back
+/// to `simctl::listapps` only on a cache miss for a non-running system/non-standard bundle.
+fn installed_fast(inst: &Instance, bundle: Option<&str>) -> Result<HashMap<String, Value>> {
+    let dev = crate::simctl::Dev::of(inst);
+    if !dev.running() {
+        bail!("{} is off (start it: sim_start)", inst.name);
+    }
+    let disk = installed_on_disk_in(&inst.dir, &inst.runtime_root, bundle);
+    match bundle {
+        Some(b) => {
+            if disk.contains_key(b) {
+                return Ok(disk);
+            }
+            if system_state(inst, b).running {
+                return Ok(disk);
+            }
+            installed(inst)
+        }
+        None => {
+            if !disk.is_empty() {
+                return Ok(disk);
+            }
+            installed(inst)
+        }
+    }
 }
 
 pub(crate) fn read(p: &str) -> String {
@@ -314,7 +399,7 @@ fn sample(procs: &HashMap<u32, Row>, pids: &[u32]) -> HashMap<u32, u64> {
 
 /// The state of one app, or (bundle None) of every app running on the phone
 pub fn app_state(inst: &Instance, bundle: Option<&str>) -> Result<Vec<AppState>> {
-    let apps = installed(inst)?;
+    let apps = installed_fast(inst, bundle)?;
     if let Some(b) = bundle.filter(|b| !apps.contains_key(*b)) {
         return Ok(vec![system_state(inst, b)]);
     }
@@ -417,7 +502,7 @@ pub fn alive(inst: &Instance, pid: u32) -> bool {
 
 /// Why a launch failed, from what launchd logged since (`n0` exit lines before it): "; exit(3) at ..."
 fn why(inst: &Instance, bundle: &str, n0: usize) -> String {
-    let exe = installed(inst).ok().and_then(|a| a.get(bundle).and_then(|x| x["CFBundleExecutable"].as_str().map(String::from))).unwrap_or_default();
+    let exe = installed_fast(inst, Some(bundle)).ok().and_then(|a| a.get(bundle).and_then(|x| x["CFBundleExecutable"].as_str().map(String::from))).unwrap_or_default();
     // launchd writes the line a moment after the process ends
     for _ in 0..8 {
         let log = launchd_log(inst);
@@ -463,7 +548,7 @@ pub fn launch_checked(inst: &Instance, bundle: &str, args: &[String], env: &[(St
 /// its own processes only, found below the phone's launchd_sim by the app's executable path, signalled by pid. Waits
 /// until they are gone (3 s). Answers the pids (inside the phone) it killed.
 pub fn kill_app(inst: &Instance, bundle: &str) -> Result<Vec<u32>> {
-    let apps = installed(inst)?;
+    let apps = installed_fast(inst, Some(bundle))?;
     let app = apps.get(bundle).ok_or_else(|| anyhow::anyhow!("{bundle} is not installed on {}", inst.name))?;
     let procs = scan();
     let hp = app_pids(app, &phone_pids(inst, &procs));
@@ -552,5 +637,56 @@ mod tests {
         assert_eq!(classify_info_reply(Ok(json!({"state": "inactive"}))), "foreground (inactive)");
         assert_eq!(classify_info_reply(Ok(json!({"state": "background"}))), "background");
         assert_eq!(classify_info_reply(Err(anyhow::anyhow!("timeout"))), "suspended");
+    }
+
+    #[test]
+    fn installed_on_disk_resolves_user_and_system_bundles_without_openurl() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("x86sim-appstate-disk-{}-{nanos}", std::process::id()));
+        let dev = root.join("dev");
+        let rr = root.join("rr");
+        let user_app = dev.join("data/Containers/Bundle/Application/UUID-1/Demo.app");
+        let sys_app = rr.join("Applications/SysApp.app");
+        std::fs::create_dir_all(&user_app).unwrap();
+        std::fs::create_dir_all(&sys_app).unwrap();
+        std::fs::write(
+            user_app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.demo.app</string>
+<key>CFBundleExecutable</key><string>DemoBin</string>
+<key>CFBundleDisplayName</key><string>Demo App</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sys_app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.apple.SysApp</string>
+<key>CFBundleExecutable</key><string>SysApp</string>
+<key>CFBundleName</key><string>SysApp</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let one = installed_on_disk_in(&dev, &rr, Some("dev.demo.app"));
+        assert_eq!(one.len(), 1);
+        let entry = &one["dev.demo.app"];
+        assert_eq!(entry["Path"].as_str(), Some(user_app.to_string_lossy().as_ref()));
+        assert_eq!(entry["CFBundleExecutable"].as_str(), Some("DemoBin"));
+        assert_eq!(entry["CFBundleDisplayName"].as_str(), Some("Demo App"));
+
+        let all = installed_on_disk_in(&dev, &rr, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["com.apple.SysApp"]["Path"].as_str(), Some("/Applications/SysApp.app"));
+        assert_eq!(all["com.apple.SysApp"]["CFBundleExecutable"].as_str(), Some("SysApp"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
