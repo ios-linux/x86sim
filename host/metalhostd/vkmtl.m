@@ -2750,6 +2750,9 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	free(r);
 	return (id<MTLSamplerState>)s;
 }
+static char kIOSurfBufKey;
+static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
+
 // x86Sim: stage 5
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane {
 	if (!s) return nil;
@@ -2767,9 +2770,34 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	size_t off = planes ? (size_t)((char*)IOSurfaceGetBaseAddressOfPlane(s, plane) - (char*)base) : 0;
 	size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
 	if (!base || !alloc) { VKLOG("IOSurface %u: no memory (emulated IOSurfaces are per-process: is iosurfaced running?)", IOSurfaceGetID(s)); return nil; }
-	VKMTLBuffer* b = [[VKMTLBuffer alloc] initWithPointer:base length:alloc options:MTLResourceStorageModeShared owned:0];
-	if (!b) return nil;
-	if (b->_copied) VKLOG("IOSurface %u: mtlvk could not import its pages: the texture is a copy", IOSurfaceGetID(s));
+	// P7-3b: reuse the zero-copy VKMTLBuffer per live IOSurfaceRef (associated object tears down on CFRelease(s)
+	// with zero retain cycle and zero ABA reuse) to eliminate per-frame BUF_NEW + SCM_RIGHTS + OBJ_DEL churn.
+	pthread_mutex_lock(&g_iosurf_buf_lock);
+	VKMTLBuffer* b = [(VKMTLBuffer*)objc_getAssociatedObject((id)s, &kIOSurfBufKey) retain];
+	pthread_mutex_unlock(&g_iosurf_buf_lock);
+	if (b && (b->_contents != base || b->_length != alloc || b->_copied)) {
+		[b release];
+		b = nil;
+	}
+	if (!b) {
+		b = [[VKMTLBuffer alloc] initWithPointer:base length:alloc options:MTLResourceStorageModeShared owned:0];
+		if (!b) return nil;
+		if (b->_copied) {
+			VKLOG("IOSurface %u: mtlvk could not import its pages: the texture is a copy", IOSurfaceGetID(s));
+		} else {
+			pthread_mutex_lock(&g_iosurf_buf_lock);
+			VKMTLBuffer* existing = (VKMTLBuffer*)objc_getAssociatedObject((id)s, &kIOSurfBufKey);
+			if (existing && existing->_contents == base && existing->_length == alloc && !existing->_copied) {
+				[existing retain];
+				pthread_mutex_unlock(&g_iosurf_buf_lock);
+				[b release];
+				b = existing;
+			} else {
+				objc_setAssociatedObject((id)s, &kIOSurfBufKey, b, OBJC_ASSOCIATION_RETAIN);
+				pthread_mutex_unlock(&g_iosurf_buf_lock);
+			}
+		}
+	}
 	VKMTLTexture* t = [[VKMTLTexture alloc] initWithDescriptor:d buffer:b offset:off bytesPerRow:bpr iosurface:s plane:plane planar:planes > 0];
 	VKTRACE("IOSurface %u '%.4s' %zux%zu plane %lu -> texture %llu", IOSurfaceGetID(s), (char*)&(OSType){ IOSurfaceGetPixelFormat(s) },
 		IOSurfaceGetWidth(s), IOSurfaceGetHeight(s), (unsigned long)plane, t ? t->_vkid : 0);
