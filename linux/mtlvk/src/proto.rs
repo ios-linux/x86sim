@@ -2,6 +2,11 @@
 
 pub const REPLY: u32 = 0x8000_0000;
 
+pub const CAP_ALLOC_SURFACE: u32 = 1;
+pub const CAP_BROKER_SURFACE: u32 = 2;
+pub const CAP_SURFACE_PITCH: u32 = 4;
+pub const CAP_BROKER_SURFACE_FD: u32 = 8;
+
 pub const HELLO: u32 = 1;
 pub const BUF_NEW: u32 = 2;
 pub const OBJ_DEL: u32 = 3;
@@ -24,6 +29,10 @@ pub const RPS_NEW: u32 = 19;
 pub const DSS_NEW: u32 = 20;
 pub const TEX_NEW_BUF: u32 = 21;
 pub const TEX_VIEW: u32 = 22;
+pub const TEX_ALLOC_SURFACE: u32 = 23;
+pub const BUF_ADDR_EXPOSED: u32 = 24;
+pub const TEX_SURFACE_LAYOUT: u32 = 25;
+pub const TEX_BIND_SURFACE: u32 = 26;
 
 pub const EV_CB_DONE: u32 = 100;
 

@@ -43,6 +43,7 @@ extern CFTypeRef IOCFUnserializeBinary(const char* buffer, size_t bufferSize, CF
 #define kIOReturnNotFound    0xE00002F0u
 #define kIOReturnBadArgument 0xE00002C2u
 #define kIOReturnNoMemory    0xE00002BDu
+#define kIOReturnTimeout     0xE00002D6u
 #define kIOReturnNoSpace     0xE00002C3u
 
 #pragma pack(push, 1)
@@ -76,6 +77,8 @@ typedef struct Surf {
 	uint32_t id;
 	void* mem;          // page-aligned mapping
 	size_t mapsize;     // round_page(alloc)
+	uint64_t gpuObject;
+	xpc_object_t memory;
 	bool clientMem;     // ClientProvidedShmem: unmap only
 	SurfaceState st;
 	PlaneState planes[MAXPLANES];
@@ -125,6 +128,10 @@ static uint32_t align64(uint64_t x) { return (uint32_t)((x + 63) & ~63ull); }
 // iPad). Clients read IOSurfaceGetBytesPerRow, which was already padded (64); at most 252 bytes more a row.
 static uint32_t align_row(uint64_t x) { return (uint32_t)((x + 255) & ~255ull); }
 
+static _Atomic uint32_t* gPending;
+#include "broker_plane.h"
+#include "surface_memory.h"
+
 static void surfFree(Surf* s) {
 	LOG("free surface %u\n", s->id);
 	[gByID removeObjectForKey:@(s->id)];
@@ -133,19 +140,40 @@ static void surfFree(Surf* s) {
 		[gByPort removeObjectForKey:@(s->port)];
 		mach_port_mod_refs(mach_task_self(), s->port, MACH_PORT_RIGHT_RECEIVE, -1);
 	}
+	releaseGPU(s->gpuObject);
+	if (s->memory) xpc_release(s->memory);
 	if (s->mem) munmap(s->mem, s->mapsize);
 	if (s->values) CFRelease(s->values);
 	if (s->bulk) xpc_release(s->bulk);
 	free(s);
 }
 
+// Infer element byte size from well-known packed pixel formats when IOSurfaceBytesPerElement is omitted,
+// matching Apple's IOSurfaceRemoteServer defaults so broker plane checks see the true element width.
+static uint32_t defaultBpeForPixelFormat(uint32_t pf) {
+	switch (pf) {
+	case 0x42475241u: /* 'BGRA' */
+	case 0x52474241u: /* 'RGBA' */
+	case 0x6c313072u: /* 'l10r' kCVPixelFormatType_ARGB2101010LEPacked */
+		return 4;
+	case 0x52476841u: /* 'RGhA' kCVPixelFormatType_64RGBAHalf */
+		return 8;
+	default:
+		return 1;
+	}
+}
+
 // properties -> layout (docs/protocols/IOSURFACE.md section 5, after IOSurfaceClientCreate_Emulated)
 static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf** out) {
 	Surf* s = calloc(1, sizeof(Surf));
 	uint32_t W = (uint32_t)num(props, "IOSurfaceWidth", 0), H = (uint32_t)num(props, "IOSurfaceHeight", 0);
-	uint32_t bpe = (uint32_t)num(props, "IOSurfaceBytesPerElement", 1);
+	uint32_t pf = (uint32_t)num(props, "IOSurfacePixelFormat", 0);
+	uint32_t defaultBpe = defaultBpeForPixelFormat(pf);
+	uint32_t bpe = has(props, "IOSurfaceBytesPerElement")
+		? (uint32_t)num(props, "IOSurfaceBytesPerElement", defaultBpe)
+		: defaultBpe;
 	uint32_t ew = (uint32_t)num(props, "IOSurfaceElementWidth", 1), eh = (uint32_t)num(props, "IOSurfaceElementHeight", 1);
-	if (!bpe) bpe = 1;
+	if (!bpe) bpe = defaultBpe;
 	if (!ew) ew = 1;
 	if (!eh) eh = 1;
 	uint32_t offset = (uint32_t)num(props, "IOSurfaceOffset", 0);
@@ -153,7 +181,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	                                                  : align_row((uint64_t)((W + ew - 1) / ew) * bpe);
 	s->st.width = W; s->st.height = H; s->st.bytesPerElement = bpe; s->st.elementWidth = ew; s->st.elementHeight = eh;
 	s->st.offset = offset; s->st.bytesPerRow = bpr;
-	s->st.pixelFormat = (uint32_t)num(props, "IOSurfacePixelFormat", 0);
+	s->st.pixelFormat = pf;
 	s->st.cacheMode = (uint32_t)num(props, "IOSurfaceCacheMode", 0);
 	s->st.subsampling = (uint32_t)num(props, "IOSurfaceSubsampling", 0);
 	if (num(props, "IOSurfacePixelSizeCastingAllowed", 1)) s->st.flags |= 1;
@@ -162,6 +190,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	// planes: per-plane properties, defaults laid out one after another
 	CFArrayRef pi = CFDictionaryGetValue(props, CFSTR("IOSurfacePlaneInfo"));
 	uint32_t np = 0, next = offset;
+	bool plane0ExplicitBpr = false;
 	if (pi && CFGetTypeID(pi) == CFArrayGetTypeID()) {
 		np = (uint32_t)CFArrayGetCount(pi);
 		if (np > MAXPLANES) np = MAXPLANES;
@@ -172,13 +201,18 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 			ps->index = (uint16_t)i;
 			ps->width = (uint32_t)num(p, "IOSurfacePlaneWidth", W);
 			ps->height = (uint32_t)num(p, "IOSurfacePlaneHeight", H);
-			ps->bytesPerElement = (uint16_t)num(p, "IOSurfacePlaneBytesPerElement", 1);
+			uint32_t planeDefaultBpe = (np == 1) ? bpe : 1;
+			ps->bytesPerElement = has(p, "IOSurfacePlaneBytesPerElement")
+				? (uint16_t)num(p, "IOSurfacePlaneBytesPerElement", planeDefaultBpe)
+				: (uint16_t)planeDefaultBpe;
 			ps->elementWidth = (uint8_t)num(p, "IOSurfacePlaneElementWidth", 1);
 			ps->elementHeight = (uint8_t)num(p, "IOSurfacePlaneElementHeight", 1);
-			if (!ps->bytesPerElement) ps->bytesPerElement = 1;
+			if (!ps->bytesPerElement) ps->bytesPerElement = (uint16_t)planeDefaultBpe;
 			if (!ps->elementWidth) ps->elementWidth = 1;
 			if (!ps->elementHeight) ps->elementHeight = 1;
-			ps->bytesPerRow = has(p, "IOSurfacePlaneBytesPerRow") ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0)
+			bool hasPlaneBpr = has(p, "IOSurfacePlaneBytesPerRow");
+			if (i == 0) plane0ExplicitBpr = hasPlaneBpr;
+			ps->bytesPerRow = hasPlaneBpr ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0)
 				: align_row((uint64_t)((ps->width + ps->elementWidth - 1) / ps->elementWidth) * ps->bytesPerElement);
 			ps->offset = has(p, "IOSurfacePlaneOffset") ? (uint32_t)num(p, "IOSurfacePlaneOffset", 0) : align64(next);
 			ps->size = has(p, "IOSurfacePlaneSize") ? (uint32_t)num(p, "IOSurfacePlaneSize", 0)
@@ -189,20 +223,21 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	s->st.planeCount = np;
 	uint64_t alloc = has(props, "IOSurfaceAllocSize") ? num(props, "IOSurfaceAllocSize", 0)
 		: np ? align64(next) : align64((uint64_t)((H + eh - 1) / eh) * bpr + offset);
-	if (!np && H && alloc < offset + (uint64_t)((H + eh - 1) / eh - 1) * bpr + ((W + ew - 1) / ew) * bpe) {
-		free(s);
-		return kIOReturnBadArgument;
-	}
+	bool invalidSize = !np && H && alloc < offset + (uint64_t)((H + eh - 1) / eh - 1) * bpr + ((W + ew - 1) / ew) * bpe;
 	if (!alloc) alloc = 1;  // zero-size surfaces exist (e.g. values-only); give them a page
 	s->st.allocSize = (uint32_t)alloc;
 	size_t pg = (size_t)getpagesize();
 	s->mapsize = (alloc + pg - 1) & ~(pg - 1);
+	bool implicitPitch = !has(props, "IOSurfaceBytesPerRow") && !(np == 1 && plane0ExplicitBpr);
+	bool brokered = !clientShmem && gPending &&
+	    allocateGPUPlane(s, alloc, implicitPitch, has(props, "IOSurfaceAllocSize"));
+	if (!brokered && invalidSize) { free(s); return kIOReturnBadArgument; }
 	if (clientShmem) {
 		void* m = NULL;
 		size_t sz = xpc_shmem_map(clientShmem, &m);
 		if (!sz || sz < alloc) { if (m) munmap(m, sz); free(s); return kIOReturnNoMemory; }
 		s->mem = m; s->mapsize = sz; s->clientMem = true;
-	} else {
+	} else if (!brokered) {
 		s->mem = mmap(NULL, s->mapsize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 		if (s->mem == MAP_FAILED) { free(s); return kIOReturnNoMemory; }
 	}
@@ -216,7 +251,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
 	*out = s;
 	LOG("create %u: %ux%u '%.4s' bpe %u bpr %u alloc %u planes %u%s\n", s->id, W, H, (char*)&s->st.pixelFormat,
-	    bpe, bpr, s->st.allocSize, np, clientShmem ? " (client memory)" : "");
+	    bpe, s->st.bytesPerRow, s->st.allocSize, np, clientShmem ? " (client memory)" : "");
 	return 0;
 }
 
@@ -318,7 +353,6 @@ static void armNoSenders(Surf* s) {
 #define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
 #define IOSURF_PENDING_N 65536
 #define kIOSurfaceLockAvoidSync 2
-static _Atomic uint32_t* gPending;
 static void pendingInit(void) {
 	int fd = open(IOSURF_PENDING_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", IOSURF_PENDING_PATH, strerror(errno)); return; }
@@ -343,7 +377,9 @@ static void lockReplyWhenIdle(xpc_connection_t peer, xpc_object_t reply, uint32_
 	else if (polls) LOG("lock of surface %u waited %d polls for the GPU\n", sid, polls);
 	Surf* s = surfFor(sid);
 	if (s) putState(reply, s);
-	xpc_dictionary_set_uint64(reply, "ErrorCode", s ? 0 : kIOReturnNotFound);
+	uint32_t error = s ? 0 : kIOReturnNotFound;
+	if (s && s->gpuObject && n) error = kIOReturnTimeout;
+	xpc_dictionary_set_uint64(reply, "ErrorCode", error);
 	xpc_connection_send_message(peer, reply);
 	xpc_release(reply);
 	xpc_release(peer);
@@ -400,10 +436,12 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			if (MACH_PORT_VALID(p)) mach_port_deallocate(mach_task_self(), p);
 		}
 		if (!kr && s) {
-			xpc_object_t shm = xpc_shmem_create(s->mem, s->mapsize);
-			if (!shm) { kr = kIOReturnNoMemory; if (s->refs == 0) surfFree(s); s = NULL; break; }
-			xpc_dictionary_set_value(reply, "MemoryObject", shm);
-			xpc_release(shm);
+			if (!putSurfaceMemory(reply, s)) {
+				kr = kIOReturnNoMemory;
+				if (s->refs == 0) surfFree(s);
+				s = NULL;
+				break;
+			}
 			addRef(refs, s);
 			putState(reply, s);
 		}

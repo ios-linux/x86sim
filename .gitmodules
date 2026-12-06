@@ -4,7 +4,7 @@
 	branch = x86sim
 [submodule "external/metal2vulkan"]
 	path = external/metal2vulkan
-	url = git@github.com:x86sim/metal2vulkan.git
+	url = https://github.com/ios-linux/metal2vulkan.git
 	branch = x86sim
 	sync = merge
 [submodule "external/dynarmic"]

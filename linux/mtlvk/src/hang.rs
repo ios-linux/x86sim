@@ -13,15 +13,21 @@
 use metal2vulkan_runtime::{Device, SharedEvent};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum number of render-pass target sizes kept per command buffer summary.
+pub const MAX_SUMMARY_TARGETS: usize = 6;
+/// Maximum number of distinct pipeline names kept per command buffer summary.
+pub const MAX_SUMMARY_PIPELINES: usize = 8;
 
 /// What one committed command buffer carries, built while its commands are decoded.
 #[derive(Default)]
 pub struct Summary {
     pub passes: u32,
-    /// The first colour (or depth) target size of each render pass, up to a few.
-    pub targets: Vec<(u32, u32)>,
+    /// The first colour (or depth) target size of each render pass, up to [`MAX_SUMMARY_TARGETS`].
+    targets: [(u32, u32); MAX_SUMMARY_TARGETS],
+    targets_len: u8,
     pub draws: u32,
     pub indirect_draws: u32,
     /// The most vertices (or indices) x instances of one direct draw.
@@ -31,8 +37,10 @@ pub struct Summary {
     /// The most threads of one direct dispatch.
     pub max_threads: u64,
     pub blits: u32,
-    /// Function names of the pipelines bound, in order, without repeats (up to a few).
-    pub pipelines: Vec<String>,
+    /// Function names of the pipelines bound, in order, without repeats (up to [`MAX_SUMMARY_PIPELINES`]).
+    /// A `None` slot inside `0..pipelines_len` stands for an unnamed pipeline (`"?"`).
+    pipelines: [Option<Arc<str>>; MAX_SUMMARY_PIPELINES],
+    pipelines_len: u8,
     /// (event id, value): the event waits and signals it encodes.
     pub waits: Vec<(u64, SharedEvent, u64)>,
     pub signals: Vec<(u64, u64)>,
@@ -40,24 +48,47 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub fn pipeline(&mut self, name: Option<&str>) {
-        let name = name.unwrap_or("?");
-        if self.pipelines.len() < 8 && !self.pipelines.iter().any(|p| p == name) {
-            self.pipelines.push(name.to_owned());
+    #[inline]
+    pub fn can_add_target(&self) -> bool {
+        (self.targets_len as usize) < self.targets.len()
+    }
+
+    pub fn push_target(&mut self, w: u32, h: u32) {
+        let n = self.targets_len as usize;
+        if n < self.targets.len() {
+            self.targets[n] = (w, h);
+            self.targets_len = (n + 1) as u8;
         }
+    }
+
+    pub fn pipeline(&mut self, name: Option<&Arc<str>>) {
+        let n = self.pipelines_len as usize;
+        if n >= self.pipelines.len() {
+            return;
+        }
+        let want: &str = match name {
+            Some(s) => s,
+            None => "?",
+        };
+        if self.pipelines[..n].iter().any(|p| p.as_deref().unwrap_or("?") == want) {
+            return;
+        }
+        self.pipelines[n] = name.cloned();
+        self.pipelines_len = (n + 1) as u8;
     }
 
     fn line(&self) -> String {
         let mut s = format!("{} pass(es)", self.passes);
-        if !self.targets.is_empty() {
-            let t: Vec<String> = self.targets.iter().map(|(w, h)| format!("{w}x{h}")).collect();
+        if self.targets_len > 0 {
+            let t: Vec<String> = self.targets[..self.targets_len as usize].iter().map(|(w, h)| format!("{w}x{h}")).collect();
             s += &format!(" [{}]", t.join(" "));
         }
         s += &format!(", {} draw(s) (+{} indirect, largest {})", self.draws, self.indirect_draws, self.max_draw);
         s += &format!(", {} dispatch(es) (+{} indirect, largest {} threads)", self.dispatches, self.indirect_dispatches, self.max_threads);
         s += &format!(", {} blit(s), {} VRAM-target copy-back(s)", self.blits, self.proxy_copies);
-        if !self.pipelines.is_empty() {
-            s += &format!(", functions: {}", self.pipelines.join(" "));
+        if self.pipelines_len > 0 {
+            let names: Vec<&str> = self.pipelines[..self.pipelines_len as usize].iter().map(|p| p.as_deref().unwrap_or("?")).collect();
+            s += &format!(", functions: {}", names.join(" "));
         }
         for (id, ev, v) in &self.waits {
             let now = ev.signaled_value();
@@ -86,18 +117,29 @@ fn secs() -> f64 {
     std::env::var("MTLVK_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0)
 }
 
+/// Whether late-command-buffer hang capture is enabled (`MTLVK_HANG_SECS > 0`, set by [`start`]).
+#[inline]
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Notes a command buffer as it is committed; the token goes to [`done`] from its completed handler.
+/// Returns `0` when hang capture is off so [`done`] skips the global lock.
 pub fn committed(conn: usize, cb: u64, summary: Summary) -> u64 {
-    let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    if ON.load(Ordering::Relaxed) {
-        let f = Flight { conn, cb, at: Instant::now(), summary, reported: false };
-        FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(token, f);
+    if !enabled() {
+        return 0;
     }
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    let f = Flight { conn, cb, at: Instant::now(), summary, reported: false };
+    FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(token, f);
     token
 }
 
 /// The command buffer of `token` completed (`ok`) or failed.
 pub fn done(token: u64, ok: bool) {
+    if token == 0 {
+        return;
+    }
     let Some(f) = FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) else { return };
     if f.reported || !ok {
         eprintln!("mtlvk hang: conn{} cb {:#x} {} after {:.1} s", f.conn, f.cb, if ok { "completed" } else { "FAILED" }, f.at.elapsed().as_secs_f64());
@@ -188,4 +230,57 @@ fn log_driver(device: &Device) {
         p.vendor_id,
         p.device_id
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_pipelines_and_targets_dedup_cap_and_format() {
+        let mut sum = Summary::default();
+        sum.passes = 2;
+        sum.draws = 5;
+        sum.max_draw = 120;
+        for i in 0..8u32 {
+            assert_eq!(sum.can_add_target(), (i as usize) < MAX_SUMMARY_TARGETS);
+            sum.push_target(100 + i, 200 + i);
+        }
+        assert_eq!(sum.targets_len as usize, MAX_SUMMARY_TARGETS);
+
+        let p0: Arc<str> = Arc::from("vs0/fs0");
+        sum.pipeline(Some(&p0));
+        sum.pipeline(Some(&p0));
+        assert_eq!(sum.pipelines_len, 1);
+        // Shared Arc<str> ref instead of allocating a per-CB String copy.
+        assert_eq!(Arc::strong_count(&p0), 2);
+
+        // None and explicit "?" deduplicate against each other.
+        sum.pipeline(None);
+        sum.pipeline(None);
+        let q: Arc<str> = Arc::from("?");
+        sum.pipeline(Some(&q));
+        assert_eq!(sum.pipelines_len, 2);
+
+        // Cap at MAX_SUMMARY_PIPELINES distinct entries.
+        for i in 2..12 {
+            let name: Arc<str> = Arc::from(format!("vs{i}/fs{i}"));
+            sum.pipeline(Some(&name));
+        }
+        assert_eq!(sum.pipelines_len as usize, MAX_SUMMARY_PIPELINES);
+
+        let line = sum.line();
+        assert!(line.starts_with("2 pass(es) [100x200 101x201 102x202 103x203 104x204 105x205]"), "line={line}");
+        assert!(line.ends_with(", functions: vs0/fs0 ? vs2/fs2 vs3/fs3 vs4/fs4 vs5/fs5 vs6/fs6 vs7/fs7"), "line={line}");
+    }
+
+    #[test]
+    fn disabled_hang_tracking_skips_flight_table() {
+        assert!(!enabled());
+        let token = committed(1, 0x42, Summary::default());
+        assert_eq!(token, 0);
+        assert!(FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        done(0, true);
+        done(0, false);
+    }
 }

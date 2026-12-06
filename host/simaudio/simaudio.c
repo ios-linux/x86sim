@@ -222,6 +222,12 @@ static int connect_linux(struct dev* d) {
 	if (!path || !*path) return -1;
 	int s = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (s < 0) return -1;
+	int one = 1;
+	if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+		LOG("SO_NOSIGPIPE: %s", strerror(errno));
+		close(s);
+		return -1;
+	}
 	struct sockaddr_un a = { 0 }; a.sun_family = AF_UNIX;
 	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
 	if (connect(s, (struct sockaddr*)&a, sizeof(a)) != 0) { LOG("connect %s: %s", path, strerror(errno)); close(s); return -1; }
@@ -229,7 +235,6 @@ static int connect_linux(struct dev* d) {
 	memcpy(hdr, "x86A", 4);
 	if (write(s, hdr, sizeof(hdr)) != sizeof(hdr)) { close(s); return -1; }
 	if (!d->input) { int fl = fcntl(s, F_GETFL); fcntl(s, F_SETFL, fl | O_NONBLOCK); }
-	int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 	LOG("%s stream to Linux: %.0f Hz, %u ch", d->input ? "input" : "output", d->rate, d->channels);
 	return s;
 }

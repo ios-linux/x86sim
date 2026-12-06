@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <errno.h>
+#include "frame_compare.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -105,6 +106,7 @@ struct disp {
 	bool ring_tried;
 	struct ring_hdr* ring;
 	size_t ring_slot_bytes;
+	struct frame_probe probe;   // last differing region, accessed on dump_q
 	uint64_t ring_frames;
 	uint64_t ring_last_ns;   // RAM 15: last frame copied; ring_trimmed: the slots but the latest given back
 	uint64_t ring_pub_ns;    // RAM 14: last publish (a copy, or a repeated frame republished)
@@ -573,20 +575,6 @@ static void file_from_ring(void) {   // on dump_q: the ring's latest slot (only 
 	file_seq = seq;
 }
 
-// Load 1: is the surface the ring's latest frame? A frame that changed almost always differs in one of 32 rows spread
-// over the screen, so those are compared first; only a frame that matches them all (a repeated present) is compared
-// whole. Before, every changed frame was compared from the top down to its first difference (a scroll: the status
-// and navigation bars first), then copied: ~10% of backboardd's CPU while scrolling.
-static bool same_frame(const char* a, const char* b, size_t stride, uint32_t h) {
-	enum { PROBES = 32 };
-	if (h >= 2 * PROBES)
-		for (uint32_t k = 0; k < PROBES; k++) {
-			size_t row = (size_t)(2 * k + 1) * h / (2 * PROBES);
-			if (memcmp(a + row * stride, b + row * stride, stride)) return false;
-		}
-	return !memcmp(a, b, stride * h);
-}
-
 // Load 1: frames no one reads are not copied. Every present was copied into the ring (12-32 MB, ~20% of backboardd's
 // CPU under a scroll load) though a phone an agent or a test drives has no viewer between its reads. Readers (fbring.py,
 // the launcher's ring.rs: viewers, settles, screenshots, recordings) move the header's want_ns 3 s ahead on every read.
@@ -650,7 +638,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 	struct disp* D = sc->d ?: &disps[0];
 	if (lazy_hold(D, sc, s, submit_ns)) return;
 	uint64_t t0 = now_ns();
-	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+	if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) return;
 	uint32_t w = (uint32_t)IOSurfaceGetWidth(s), h = (uint32_t)IOSurfaceGetHeight(s), stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
 	uint64_t seq = ++sc->seq;
 	ring_open(D, stride, h);
@@ -661,7 +649,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 	// latest slot is republished at most once a second (seq and time only) for readers waiting on a newer frame.
 	struct ring_slot* cur = ring && ring->seq ? &ring->slots[atomic_load_explicit(&ring->latest, memory_order_relaxed)] : NULL;
 	if (cur && cur->width == w && cur->height == h && cur->stride == stride && (size_t)stride * h <= ring_slot_bytes &&
-	    same_frame((char*)ring + RING_HDR + (size_t)(cur - ring->slots) * ring_slot_bytes, IOSurfaceGetBaseAddress(s), stride, h)) {
+	    same_frame(&D->probe, (char*)ring + RING_HDR + (size_t)(cur - ring->slots) * ring_slot_bytes, IOSurfaceGetBaseAddress(s), stride, h)) {
 		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 		if (now_ns() - D->ring_pub_ns >= 1000000000ull) {
 			D->ring_pub_ns = now_ns();
@@ -676,9 +664,15 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		uint32_t slot = (atomic_load_explicit(&ring->latest, memory_order_relaxed) + 1) % RING_SLOTS;
 		D->ring_pub_ns = now_ns();
 		struct ring_slot* rs = &ring->slots[slot];
+		bool reuse = atomic_load_explicit(&rs->seq, memory_order_relaxed) && !D->ring_trimmed &&
+		            rs->width == w && rs->height == h && rs->stride == stride;
 		atomic_store_explicit(&rs->seq, 0, memory_order_relaxed);
 		atomic_thread_fence(memory_order_release);
-		memcpy((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
+		char* dst = (char*)ring + RING_HDR + slot * ring_slot_bytes;
+		const char* src = IOSurfaceGetBaseAddress(s);
+		size_t bytes = (size_t)stride * h;
+		if (reuse) update_frame_slot(dst, src, bytes);
+		else memcpy(dst, src, bytes);
 		rs->time_ns = wall_ns(); rs->width = w; rs->height = h; rs->stride = stride;
 		{ uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0; rs->age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age; }
 		ring->width = w; ring->height = h; ring->stride = stride;

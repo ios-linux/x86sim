@@ -12,6 +12,14 @@
 
 #define VKMTL_SOCKET_DEFAULT "/tmp/x86sim-mtlvk.sock"
 #define VKMTL_VERSION 1
+#define VKMTL_CAP_ALLOC_SURFACE 1u
+// Broker appends u64 logical size and u64 page-rounded mapping size. BUF_NEW can reopen the canonical buffer by fd.
+#define VKMTL_CAP_BROKER_SURFACE 2u
+// 48-byte broker request with pitch and mapped zero asks for driver layout.
+// Success returns pitch in reply word 1. Zero logical requests pitch * height; nonzero fixes it. fd size is the mapping length.
+#define VKMTL_CAP_SURFACE_PITCH 4u
+// Broker queries driver layout (TEX_SURFACE_LAYOUT) and binds an unpublished caller-owned memfd (TEX_BIND_SURFACE).
+#define VKMTL_CAP_BROKER_SURFACE_FD 8u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -19,9 +27,11 @@ enum {
 	VKMTL_REPLY = 0x80000000u,
 
 	// {u32 version, u32 pid} -> {u64 registryID, u64 recommendedMaxWorkingSetSize, u64 maxBufferLength,
-	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen]}
+	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], optional trailing u32 capabilities (absent = 0)}
 	VKMTL_HELLO = 1,
 	// {u64 id, u64 length, u64 options, u64 fdOffset, u32 hasFd, u32 shared} + fd -> {i32 status, u32 copied, u64 gpuAddress}
+	// A recognized broker buffer appends u32 1 to the reply. A synchronized IOSurface attachment
+	// over that buffer appends u32 1 to TEX_NEW_BUF. All ordinary frames keep their original size.
 	// hasFd=0: mtlvk allocates. shared=0: the fd is a snapshot (contents copied from the fd once).
 	// copied=1 in the reply: mtlvk could not import the pages and keeps its own copy (see BUF_WRITE/READ).
 	VKMTL_BUF_NEW = 2,
@@ -73,6 +83,23 @@ enum {
 	// x86Sim: a texture view: {u64 id, u64 parent, u32 pixelFormat, u32 textureType, u64 levelStart, u64 levelCount,
 	//  u64 sliceStart, u64 sliceCount, u32 hasSwizzle, u32 swizzle (r,g,b,a bytes)} -> as TEX_NEW
 	VKMTL_TEX_VIEW = 22,
+	// Allocate a fresh shared packed color plane (BGRA8/RGBA8/BGR10A2/RGB10A2/RGBA16F). No request fd; seq must be nonzero.
+	// {u64 id, u32 width,height,pixelFormat,usage, u64 bytesPerRow} -> as TEX_NEW,
+	// with one initialized memfd attached to the success reply header via SCM_RIGHTS.
+	VKMTL_TEX_ALLOC_SURFACE = 23,
+	// x86Sim: 1-way notification that a buffer's GPU address (or a buffer-backed texture's gpuResourceID)
+	// was observed by the guest: {u64 id}. Sticky until OBJ_DEL; mtlvk conservatively syncs any mirrored
+	// buffer marked exposed on every command buffer even if absent from its command stream.
+	VKMTL_BUF_ADDR_EXPOSED = 24,
+	// Query direct broker surface layout without allocating. No request fd; seq must be nonzero.
+	// {u32 width, height, pixelFormat, usage, u64 pitch, logical} -> {i32 status, u32 pitch, u64 logical, mapped}.
+	// pitch=0 negotiates the driver's linear pitch; logical=0 derives pitch * height.
+	VKMTL_TEX_SURFACE_LAYOUT = 25,
+	// Bind an unpublished, shrink-sealed, page-aligned memfd as a shared packed color broker plane
+	// (BGRA8/RGBA8/BGR10A2/RGB10A2/RGBA16F).
+	// {u64 id, u32 width, height, pixelFormat, usage, u64 pitch, logical, mapped} + 1 SCM_RIGHTS fd -> as TEX_NEW.
+	// seq must be nonzero. On success the pages are zeroed after the initial layout transition and registered by (dev, ino).
+	VKMTL_TEX_BIND_SURFACE = 26,
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError),
 	//  double gpuStart, double gpuEnd}
@@ -93,6 +120,15 @@ typedef struct {
 } vkmtl_texdesc;
 
 typedef struct { uint64_t x, y, z, w, h, d; } vkmtl_region;
+
+// Fixed fields preceding the borrowed body of an upload.
+typedef struct { uint64_t id, offset, length; } vkmtl_buf_write;
+typedef struct {
+	uint64_t id;
+	vkmtl_region region;
+	uint32_t level, slice;
+	uint64_t bytesPerRow, bytesPerImage, length;
+} vkmtl_tex_replace;
 
 // Commands of VKMTL_CB_COMMIT: {u32 kind, u32 size} + size bytes.
 enum {

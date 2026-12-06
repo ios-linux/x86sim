@@ -26,6 +26,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <sys/mman.h>
+#import <sys/stat.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <pthread.h>
@@ -34,7 +35,8 @@
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
-#include "vkmtl_proto.h"
+#include "vkmtl_send.h"
+#include "vkmtl_cmd.h"
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
@@ -59,15 +61,6 @@ static pthread_cond_t g_pcond = PTHREAD_COND_INITIALIZER;
 
 static uint64_t vk_new_id(void) { return atomic_fetch_add(&g_next_id, 1); }
 
-static int write_all(int fd, const void* p, size_t n) {
-	const char* c = p;
-	while (n) {
-		ssize_t w = write(fd, c, n);
-		if (w < 0) { if (errno == EINTR) continue; return -1; }
-		c += w; n -= w;
-	}
-	return 0;
-}
 static int read_all(int fd, void* p, size_t n) {
 	char* c = p;
 	while (n) {
@@ -79,29 +72,19 @@ static int read_all(int fd, void* p, size_t n) {
 	return 0;
 }
 
-// Sends one message (with an fd as SCM_RIGHTS when fd >= 0).
-static void vk_send_seq(uint32_t op, uint64_t seq, const void* payload, uint32_t size, int fd) {
-	vkmtl_hdr h = { op, size, seq };
+static void vk_send_parts(uint32_t op, uint64_t seq, const void* prefix, uint32_t prefix_size,
+	const void* body, size_t body_size, int fd) {
 	pthread_mutex_lock(&g_send_lock);
-	if (g_sock < 0) { pthread_mutex_unlock(&g_send_lock); return; }
-	if (fd >= 0) {
-		struct iovec iov = { &h, sizeof(h) };
-		union { struct cmsghdr c; char buf[CMSG_SPACE(sizeof(int))]; } u;
-		memset(&u, 0, sizeof(u));
-		struct msghdr m = { 0 };
-		m.msg_iov = &iov; m.msg_iovlen = 1;
-		m.msg_control = u.buf; m.msg_controllen = sizeof(u.buf);
-		struct cmsghdr* c = CMSG_FIRSTHDR(&m);
-		c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-		memcpy(CMSG_DATA(c), &fd, sizeof(int));
-		ssize_t n;
-		do { n = sendmsg(g_sock, &m, 0); } while (n < 0 && errno == EINTR);
-		if (n != sizeof(h)) VKLOG("sendmsg with fd: %zd errno %d", n, errno);
-	} else {
-		write_all(g_sock, &h, sizeof(h));
+	int sock = g_sock;
+	if (sock >= 0 && vk_write_frame(sock, op, seq, prefix, prefix_size, body, body_size, fd) < 0) {
+		VKLOG("send op %u: %s", op, strerror(errno));
+		// A partial frame cannot be resumed by another sender. Wake the connection-loss reader.
+		shutdown(sock, SHUT_RDWR);
 	}
-	if (size) write_all(g_sock, payload, size);
 	pthread_mutex_unlock(&g_send_lock);
+}
+static void vk_send_seq(uint32_t op, uint64_t seq, const void* payload, uint32_t size, int fd) {
+	vk_send_parts(op, seq, payload, size, NULL, 0, fd);
 }
 static void vk_send(uint32_t op, const void* payload, uint32_t size) { vk_send_seq(op, 0, payload, size, -1); }
 
@@ -176,6 +159,10 @@ static int vk_connect(void) {
 	const char* full = a.sun_path;
 	for (int attempt = 0; attempt < 50; attempt++) {
 		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		// x86Sim: a write to a peer that went away fails with EPIPE (vk_send_parts shuts the socket down, the reader sees
+		// the loss) instead of raising SIGPIPE, whose default action terminates metalhostd and every client's Metal with it
+		int one = 1;
+		if (s >= 0 && setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0 && attempt == 0) VKLOG("SO_NOSIGPIPE: errno %d", errno);
 		if (connect(s, (struct sockaddr*)&a, sizeof(a)) == 0) {
 			g_sock = s;
 			pthread_t t;
@@ -190,14 +177,7 @@ static int vk_connect(void) {
 	return -1;
 }
 
-// little-endian payload builder
-typedef struct { char* p; size_t n, cap; } wbuf;
-static void wb_put(wbuf* b, const void* v, size_t n) {
-	if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = realloc(b->p, b->cap); }
-	memcpy(b->p + b->n, v, n); b->n += n;
-}
-static void wb_u32(wbuf* b, uint32_t v) { wb_put(b, &v, 4); }
-static void wb_u64(wbuf* b, uint64_t v) { wb_put(b, &v, 8); }
+// little-endian payload builder (wbuf, wb_put, wb_u32, wb_u64) and in-place commands (wb_cmd): vkmtl_cmd.h
 
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding base: logs selectors we don't implement (answering zero) instead of raising
@@ -305,12 +285,18 @@ static VKMTLDevice* g_device;
 	NSUInteger _length;
 	size_t _ownedLen;          // our own mmap (newBufferWithLength/Bytes)
 	void (^_deallocator)(void*, NSUInteger);
-	BOOL _copied;              // mtlvk holds a copy: BUF_WRITE before commits, BUF_READ after
+	BOOL _brokerPlane;
+	BOOL _copied;              // mtlvk holds a copy: selective BUF_WRITE before commits, BUF_READ after writes
 	uint64_t _gpuAddress;      // the buffer's address in mtlvk's (the runtime's) GPU address space
+	_Atomic int _addrExposed;  // sticky: -gpuAddress (or backing texture -gpuResourceID) was observed by guest
 }
+- (void)vkMarkAddrExposed;
+- (void)pushToGPU;
+- (void)pullFromGPU;
 @end
 
-static NSMutableSet* g_copiedBuffers;     // VKMTLBuffer with _copied
+static _Atomic uint32_t g_copied_count;
+static NSHashTable* g_exposedCopied;      // weak VKMTLBuffer with _copied && _addrExposed
 static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 
 @implementation VKMTLBuffer
@@ -318,9 +304,13 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 	self = [super init];
 	_vkid = vk_new_id();
 	_contents = p; _length = len; _options = opts; _ownedLen = owned;
+	BOOL isPrivate = ((opts >> 4) & 0xf) == MTLStorageModePrivate;
 	uint64_t off = 0; uint32_t shared = 0;
-	int fd = x86sim_syscall(SYS_X86SIM_MEMFD_FOR_REGION, (uint64_t)(uintptr_t)p, (uint64_t)(len ? len : 1), &off, &shared);
-	if (fd < 0) VKLOG("buffer %llu: no memfd for %p+%lu (errno %d): mtlvk keeps a copy", _vkid, p, (unsigned long)len, errno);
+	int fd = -1;
+	if (!isPrivate && p) {
+		fd = x86sim_syscall(SYS_X86SIM_MEMFD_FOR_REGION, (uint64_t)(uintptr_t)p, (uint64_t)(len ? len : 1), &off, &shared);
+		if (fd < 0) VKLOG("buffer %llu: no memfd for %p+%lu (errno %d): mtlvk keeps a copy", _vkid, p, (unsigned long)len, errno);
+	}
 	wbuf b = { 0 };
 	wb_u64(&b, _vkid); wb_u64(&b, len); wb_u64(&b, vk_tracked(opts)); wb_u64(&b, off);
 	wb_u32(&b, fd >= 0); wb_u32(&b, shared);
@@ -334,26 +324,43 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 		[self release];
 		return nil;
 	}
-	_copied = r[1] != 0 || fd < 0;
+	_copied = !isPrivate && (r[1] != 0 || fd < 0);
+	_brokerPlane = rs >= 20 && r[4] == 1;
 	if (rs >= 16) memcpy(&_gpuAddress, (char*)r + 8, 8);
 	free(r);
-	VKTRACE("buffer %llu: %p %lu bytes options %#lx fd-offset %llu shared %u%s", _vkid, p, (unsigned long)len, (unsigned long)opts, off, shared, _copied ? " (copied)" : "");
-	if (_copied) {
-		pthread_mutex_lock(&g_copied_lock);
-		if (!g_copiedBuffers) g_copiedBuffers = [[NSMutableSet alloc] init];
-		[g_copiedBuffers addObject:[NSValue valueWithNonretainedObject:self]];
-		pthread_mutex_unlock(&g_copied_lock);
+	VKTRACE("buffer %llu: %p %lu bytes options %#lx fd-offset %llu shared %u%s%s", _vkid, p, (unsigned long)len, (unsigned long)opts, off, shared,
+		isPrivate ? " (private)" : "", _copied ? " (copied)" : "");
+	if (isPrivate && p && len) {
+		// Defensive: if a Private buffer was given initial bytes, upload once without tracking it as copied.
+		[self pushToGPU];
+	} else if (_copied) {
+		atomic_fetch_add_explicit(&g_copied_count, 1, memory_order_relaxed);
 		[self pushToGPU];
 	}
 	return self;
 }
+- (void)vkMarkAddrExposed {
+	if (!atomic_exchange_explicit(&_addrExposed, 1, memory_order_relaxed)) {
+		if (_copied) {
+			pthread_mutex_lock(&g_copied_lock);
+			if (!g_exposedCopied) g_exposedCopied = [[NSHashTable weakObjectsHashTable] retain];
+			[g_exposedCopied addObject:self];
+			pthread_mutex_unlock(&g_copied_lock);
+		}
+		if (((_options >> 4) & 0xf) != MTLStorageModePrivate && _vkid) {
+			uint64_t id_ = _vkid;
+			vk_send(VKMTL_BUF_ADDR_EXPOSED, &id_, 8);
+		}
+	}
+}
 - (void)pushToGPU {
-	wbuf b = { 0 };
-	wb_u64(&b, _vkid); wb_u64(&b, 0); wb_u64(&b, _length); wb_put(&b, _contents, _length);
-	vk_send(VKMTL_BUF_WRITE, b.p, (uint32_t)b.n);
-	free(b.p);
+	if (!_contents || !_length) return;
+	vkmtl_buf_write prefix = { _vkid, 0, _length };
+	_Static_assert(sizeof(prefix) == 24, "BUF_WRITE prefix wire size");
+	vk_send_parts(VKMTL_BUF_WRITE, 0, &prefix, sizeof(prefix), _contents, _length, -1);
 }
 - (void)pullFromGPU {
+	if (!_contents || !_length) return;
 	uint64_t q[3] = { _vkid, 0, _length };
 	uint32_t rs = 0;
 	char* r = vk_call(VKMTL_BUF_READ, q, sizeof(q), &rs);
@@ -362,37 +369,29 @@ static pthread_mutex_t g_copied_lock = PTHREAD_MUTEX_INITIALIZER;
 }
 - (void)dealloc {
 	if (_copied) {
-		pthread_mutex_lock(&g_copied_lock);
-		[g_copiedBuffers removeObject:[NSValue valueWithNonretainedObject:self]];
-		pthread_mutex_unlock(&g_copied_lock);
+		atomic_fetch_sub_explicit(&g_copied_count, 1, memory_order_relaxed);
+		if (atomic_load_explicit(&_addrExposed, memory_order_relaxed)) {
+			pthread_mutex_lock(&g_copied_lock);
+			[g_exposedCopied removeObject:self];
+			pthread_mutex_unlock(&g_copied_lock);
+		}
 	}
-	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
+	if (_vkid) vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
 	_vkid = 0;
 	if (_ownedLen) munmap(_contents, _ownedLen);
 	if (_deallocator) { _deallocator(_contents, _length); [_deallocator release]; }
 	[super dealloc];
 }
-- (void*)contents { return _contents; }
+- (void*)contents { return ((_options >> 4) & 0xf) == MTLStorageModePrivate ? NULL : _contents; }
 - (NSUInteger)length { return _length; }
 - (NSUInteger)allocatedSize { return (_length + 4095) & ~(NSUInteger)4095; }
 - (void)didModifyRange:(NSRange)range { if (_copied) [self pushToGPU]; (void)range; }
-- (uint64_t)gpuAddress { return _gpuAddress; }
+- (uint64_t)gpuAddress { [self vkMarkAddrExposed]; return _gpuAddress; }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }
 - (void)addDebugMarker:(NSString*)m range:(NSRange)r { (void)m; (void)r; }
 - (void)removeAllDebugMarkers {}
 - (BOOL)isSparse { return NO; }
 @end
-
-static void vk_push_copied(void) {
-	pthread_mutex_lock(&g_copied_lock);
-	for (NSValue* v in g_copiedBuffers) [(VKMTLBuffer*)v.nonretainedObjectValue pushToGPU];
-	pthread_mutex_unlock(&g_copied_lock);
-}
-static void vk_pull_copied(void) {
-	pthread_mutex_lock(&g_copied_lock);
-	for (NSValue* v in g_copiedBuffers) [(VKMTLBuffer*)v.nonretainedObjectValue pullFromGPU];
-	pthread_mutex_unlock(&g_copied_lock);
-}
 
 // ---------------------------------------------------------------------------------------------------------
 // Textures
@@ -455,6 +454,8 @@ static size_t vk_region_bytes(MTLPixelFormat f, MTLRegion r, NSUInteger bpr, NSU
 static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	return (uint32_t)s.red | (uint32_t)s.green << 8 | (uint32_t)s.blue << 16 | (uint32_t)s.alpha << 24;
 }
+
+static _Atomic uint32_t* vk_pending(void);
 
 @implementation VKMTLTexture
 // A new texture's fields from its descriptor, and the descriptor as TEX_NEW / TEX_NEW_BUF send it.
@@ -600,6 +601,7 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	wbuf b = { 0 };
 	wb_u64(&b, _vkid); wb_u64(&b, ((VKMTLObject*)buffer)->_vkid); wb_put(&b, &td, sizeof(td));
 	wb_u64(&b, offset); wb_u64(&b, bpr); wb_u32(&b, surface != NULL); wb_u32(&b, planar);
+	if (surface && ((VKMTLBuffer*)buffer)->_brokerPlane && vk_pending()) wb_u32(&b, 1);
 	uint32_t rs = 0;
 	int32_t* r = vk_call(VKMTL_TEX_NEW_BUF, b.p, (uint32_t)b.n, &rs);
 	free(b.p);
@@ -621,7 +623,10 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 // x86Sim: iOS 27 MTLSimTexture compressionMetadata (lossy/compressed layouts); none of ours are compressed.
 - (id)compressionMetadata { return nil; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = _rid; return r; }
+- (MTLResourceID)gpuResourceID {
+	if (_buffer && [_buffer isKindOfClass:[VKMTLBuffer class]]) [(VKMTLBuffer*)_buffer vkMarkAddrExposed];
+	MTLResourceID r; r._impl = _rid; return r;
+}
 - (NSUInteger)allocatedSize {
 	NSUInteger bpp = vk_bytes_per_pixel(_format) ?: 4;
 	return _width * _height * _depth * _array * bpp * _samples * (_mips > 1 ? 2 : 1);
@@ -630,11 +635,9 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
 	size_t n = vk_region_bytes(_format, region, bpr, bpi);
 	vkmtl_region r = { region.origin.x, region.origin.y, region.origin.z, region.size.width, region.size.height, region.size.depth };
-	wbuf b = { 0 };
-	wb_u64(&b, _vkid); wb_put(&b, &r, sizeof(r)); wb_u32(&b, (uint32_t)level); wb_u32(&b, (uint32_t)slice);
-	wb_u64(&b, bpr); wb_u64(&b, bpi); wb_u64(&b, n); wb_put(&b, bytes, n);
-	vk_send(VKMTL_TEX_REPLACE, b.p, (uint32_t)b.n);
-	free(b.p);
+	vkmtl_tex_replace prefix = { _vkid, r, (uint32_t)level, (uint32_t)slice, bpr, bpi, n };
+	_Static_assert(sizeof(prefix) == 88, "TEX_REPLACE prefix wire size");
+	vk_send_parts(VKMTL_TEX_REPLACE, 0, &prefix, sizeof(prefix), bytes, n, -1);
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void*)bytes bytesPerRow:(NSUInteger)bpr {
 	[self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
@@ -807,7 +810,7 @@ static void vk_check_all_listeners(void) {
 // ---------------------------------------------------------------------------------------------------------
 // Command queues, buffers, encoders
 
-@class VKMTLCommandBuffer;
+@class VKMTLCommandBuffer, VKMTLRenderCommandEncoder;
 @interface VKMTLCommandQueue : VKMTLObject {
 @public
 	NSUInteger _max;
@@ -816,10 +819,16 @@ static void vk_check_all_listeners(void) {
 	pthread_mutex_t _olock;
 	VKMTLCommandBuffer* _ohead;
 	VKMTLCommandBuffer* _otail;
+	// x86Sim: bounded free list of VKMTLCommandBuffer _cmds allocations, guarded by its own leaf lock so -vkFlush
+	// (which holds _olock while sending and releasing a CB) can never deadlock with -dealloc or block CB creation.
+	pthread_mutex_t _plock;
+	wb_pool _cmdPool;
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb;
 - (void)vkRemove:(VKMTLCommandBuffer*)cb;
 - (void)vkFlush;
+- (wbuf)vkTakeCmds;
+- (void)vkPutCmds:(wbuf*)b;
 @end
 
 typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
@@ -838,14 +847,26 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	pthread_mutex_t _lock;
 	pthread_cond_t _cond;
 	NSMutableArray* _keep;     // resources used (retained until completion, like retainedReferences)
+	wb_recent _kept;           // x86Sim: the last few objects put in _keep (one bound again adds nothing: see -keep:)
 	uint32_t* _surfs; uint32_t _nsurfs;  // IOSurfaces under textures in _keep: their implicit-sync counts (see vk_pending)
 	VKMTLCommandBuffer* _onext;           // the queue's enqueue order (VKMTLCommandQueue _ohead), under its _olock
 	BOOL _enqueued, _ready;               // in that order / committed, waiting for the ones enqueued before it
+	// x86Sim: the render encoder recording straight into _cmds (unretained: it retains this command buffer; nil: none)
+	// and where its C_RENDER_PASS is (see -vkOpenPass:pass:)
+	VKMTLRenderCommandEncoder* _openPass;
+	wb_pass _openAt;
+	// x86Sim: _copied buffers in WriteSet(CB) U exposed_copied to pull on completion (nil when none).
+	NSMutableArray* _pullCopied;
 }
 - (void)vkSend;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
+- (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n;
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count;
 - (void)keep:(id)o;
+- (BOOL)vkOpenPass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p;
+- (void)vkClosePass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p;
+- (void)vkDetachPass;
+- (void)vkDropPass:(VKMTLRenderCommandEncoder*)e;
 @end
 
 static NSMutableDictionary* g_inflight; // @(cb id) -> VKMTLCommandBuffer
@@ -884,14 +905,11 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
 	destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opt {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u64(&b, so); wb_u64(&b, bpr); wb_u64(&b, bpi);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u32(&b, (uint32_t)slice); wb_u32(&b, (uint32_t)level);
-	wb_u64(&b, o.x); wb_u64(&b, o.y); wb_u64(&b, o.z); wb_u64(&b, opt);
+	struct { uint64_t src, so, bpr, bpi, w, h, d, dst; uint32_t slice, level; uint64_t x, y, z, opt; } c = { vid(src), so, bpr, bpi,
+		size.width, size.height, size.depth, vid(dst), (uint32_t)slice, (uint32_t)level, o.x, o.y, o.z, opt };
+	_Static_assert(sizeof(c) == 104, "C_COPY_BT wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_BT data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_BT data:&c size:sizeof(c)];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
@@ -902,14 +920,11 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)o
 	sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
 	destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u32(&b, (uint32_t)slice); wb_u32(&b, (uint32_t)level);
-	wb_u64(&b, o.x); wb_u64(&b, o.y); wb_u64(&b, o.z);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u64(&b, dof); wb_u64(&b, bpr); wb_u64(&b, bpi); wb_u64(&b, opt);
+	struct { uint64_t src; uint32_t slice, level; uint64_t x, y, z, w, h, d, dst, dof, bpr, bpi, opt; } c = { vid(src), (uint32_t)slice,
+		(uint32_t)level, o.x, o.y, o.z, size.width, size.height, size.depth, vid(dst), dof, bpr, bpi, opt };
+	_Static_assert(sizeof(c) == 104, "C_COPY_TB wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_TB data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_TB data:&c size:sizeof(c)];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)o
 	sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
@@ -920,15 +935,12 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
 	sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
 	destinationOrigin:(MTLOrigin)dor {
-	wbuf b = { 0 };
-	wb_u64(&b, vid(src)); wb_u32(&b, (uint32_t)ss); wb_u32(&b, (uint32_t)sl);
-	wb_u64(&b, so.x); wb_u64(&b, so.y); wb_u64(&b, so.z);
-	wb_u64(&b, size.width); wb_u64(&b, size.height); wb_u64(&b, size.depth);
-	wb_u64(&b, vid(dst)); wb_u32(&b, (uint32_t)ds); wb_u32(&b, (uint32_t)dl);
-	wb_u64(&b, dor.x); wb_u64(&b, dor.y); wb_u64(&b, dor.z);
+	struct { uint64_t src; uint32_t ss, sl; uint64_t sx, sy, sz, w, h, d, dst; uint32_t ds, dl; uint64_t dx, dy, dz; } c = { vid(src),
+		(uint32_t)ss, (uint32_t)sl, so.x, so.y, so.z, size.width, size.height, size.depth, vid(dst), (uint32_t)ds, (uint32_t)dl,
+		dor.x, dor.y, dor.z };
+	_Static_assert(sizeof(c) == 104, "C_COPY_TT wire size");
 	[_cb keep:src]; [_cb keep:dst];
-	[_cb addCommand:VKMTL_C_COPY_TT data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	[_cb addCommand:VKMTL_C_COPY_TT data:&c size:sizeof(c)];
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
 	destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)sc levelCount:(NSUInteger)lc {
@@ -1264,10 +1276,9 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 	[_cb addCommand:VKMTL_C_CS_BUFFER_OFFSET data:c size:sizeof(c)];
 }
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
-	wbuf b = { 0 };
-	wb_u32(&b, (uint32_t)i); wb_u32(&b, (uint32_t)n); wb_put(&b, p, n);
-	[_cb addCommand:VKMTL_C_CS_BYTES data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	// x86Sim: {index, len} and the caller's bytes go into the command buffer's list in one copy (no temporary buffer)
+	uint32_t c[2] = { (uint32_t)i, (uint32_t)n };
+	[_cb addCommand:VKMTL_C_CS_BYTES prefix:c size:sizeof(c) body:p length:n];
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
 	uint64_t c[2] = { vid(t), (uint32_t)i };
@@ -1367,14 +1378,19 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 - (void)dealloc { vk_send(VKMTL_OBJ_DEL, &_vkid, 8); [super dealloc]; }
 @end
 
-// The encoder records into its own list; endEncoding sends the pass (with the store actions known by then), the
-// list, and RE_END to the command buffer.
+// x86Sim: the encoder records straight into its command buffer's list, after a C_RENDER_PASS reserved where it begins;
+// endEncoding writes the pass (with the store actions known by then) over that reservation and adds RE_END. A list of
+// its own (_rc) took every render command once more: grown by realloc as the pass went on and then copied whole into
+// the command buffer's. It is still the encoder's list when anything else reaches the command buffer before
+// endEncoding (Metal forbids it): -[VKMTLCommandBuffer vkDetachPass] moves the pass there, and endEncoding sends it as
+// before (the pass, that list, RE_END).
 @interface VKMTLRenderCommandEncoder : VKMTLEncoder {
 @public
 	vkmtl_pass _pass;
 	wbuf _rc;
 	uint32_t _rcount;
 	BOOL _ended;
+	BOOL _inPlace;                // recording into _cb's list (its _openPass); NO: into _rc
 	id<MTLBuffer> _vis;           // Platforms 2: the pass's visibilityResultBuffer
 	NSMutableIndexSet* _visOffsets;  // offsets a draw's visibility query writes
 }
@@ -1406,13 +1422,20 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	_pass.renderTargetWidth = p.renderTargetWidth; _pass.renderTargetHeight = p.renderTargetHeight;
 	_pass.renderTargetArrayLength = p.renderTargetArrayLength; _pass.defaultRasterSampleCount = p.defaultRasterSampleCount;
 	_vis = [p.visibilityResultBuffer retain];
+	_inPlace = [cb vkOpenPass:self pass:&_pass];
 	return self;
 }
-- (void)dealloc { free(_rc.p); [_vis release]; [_visOffsets release]; [super dealloc]; }
-- (void)cmd:(uint32_t)kind data:(const void*)d size:(uint32_t)n {
-	wb_u32(&_rc, kind); wb_u32(&_rc, n); wb_put(&_rc, d, n);
-	_rcount++;
+- (void)dealloc {
+	if (_inPlace) [_cb vkDropPass:self];  // released without endEncoding: nothing of the pass is sent, as before
+	free(_rc.p); [_vis release]; [_visOffsets release]; [super dealloc];
 }
+// x86Sim: one command, its fixed fields (prefix) and the caller's bytes (body) written into the list in one copy each:
+// the command buffer's own list while the pass is in place there, else the encoder's
+- (void)cmd:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
+	if (wb_cmd(_inPlace ? &_cb->_cmds : &_rc, kind, p, pn, d, n) < 0) { VKLOG("render command %u: %zu bytes do not fit a command", kind, n); return; }
+	if (_inPlace) _cb->_count++; else _rcount++;
+}
+- (void)cmd:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self cmd:kind prefix:d size:n body:NULL length:0]; }
 - (void)endEncoding {
 	if (_ended) return;
 	_ended = YES;
@@ -1422,9 +1445,15 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	all[VKMTL_MAX_COLOR] = &_pass.depth; all[VKMTL_MAX_COLOR + 1] = &_pass.stencil;
 	for (int i = 0; i < VKMTL_MAX_COLOR + 2; i++)
 		if (all[i]->storeAction == MTLStoreActionUnknown) all[i]->storeAction = all[i]->resolveTexture ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
-	[_cb addCommand:VKMTL_C_RENDER_PASS data:&_pass size:sizeof(_pass)];
-	[_cb appendCommands:_rc.p size:_rc.n count:_rcount];
-	[_cb addCommand:VKMTL_C_RE_END data:NULL size:0];
+	if (_inPlace) {
+		// the pass's commands are in the command buffer's list already: the final pass over its C_RENDER_PASS, then RE_END
+		_inPlace = NO;
+		[_cb vkClosePass:self pass:&_pass];
+	} else {
+		[_cb addCommand:VKMTL_C_RENDER_PASS data:&_pass size:sizeof(_pass)];
+		[_cb appendCommands:_rc.p size:_rc.n count:_rcount];
+		[_cb addCommand:VKMTL_C_RE_END data:NULL size:0];
+	}
 	// Platforms 2: occlusion queries answer "visible". Visibility results are not carried to mtlvk, and the buffer was
 	// left as it was: RealityKit's occlusion culling read stale results and dropped whole meshes at random each frame
 	// (visionOS's room flickered: no walls in one frame, no furniture in the next). Every queried draw now reports
@@ -1436,11 +1465,22 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 			(void)c;
 			uint8_t* base = (uint8_t*)[vb contents];
 			NSUInteger len = [vb length];
-			if (base)
+			if (base) {
 				[offs enumerateIndexesUsingBlock:^(NSUInteger o, BOOL* stop) {
 					(void)stop;
 					if (o + 8 <= len) { uint64_t v = 0x10000; memcpy(base + o, &v, 8); }
 				}];
+			} else if (((VKMTLObject*)vb)->_vkid) {
+				uint64_t vid_ = ((VKMTLObject*)vb)->_vkid;
+				[offs enumerateIndexesUsingBlock:^(NSUInteger o, BOOL* stop) {
+					(void)stop;
+					if (o + 8 <= len) {
+						uint64_t v = 0x10000;
+						vkmtl_buf_write prefix = { vid_, o, 8 };
+						vk_send_parts(VKMTL_BUF_WRITE, 0, &prefix, sizeof(prefix), &v, 8, -1);
+					}
+				}];
+			}
 			[vb release];
 			[offs release];
 		}];
@@ -1468,10 +1508,9 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	[self cmd:VKMTL_C_RE_BUFFER_OFFSET data:&c size:sizeof(c)];
 }
 - (void)vkBytes:(const void*)p length:(NSUInteger)n stage:(uint32_t)st index:(NSUInteger)i {
-	wbuf b = { 0 };
-	wb_u32(&b, st); wb_u32(&b, (uint32_t)i); wb_u32(&b, (uint32_t)n); wb_u32(&b, 0); wb_put(&b, p, n);
-	[self cmd:VKMTL_C_RE_BYTES data:b.p size:(uint32_t)b.n];
-	free(b.p);
+	// x86Sim: setVertexBytes:/setFragmentBytes: (per-draw constants) need no temporary buffer: one copy into the list
+	uint32_t c[4] = { st, (uint32_t)i, (uint32_t)n, 0 };
+	[self cmd:VKMTL_C_RE_BYTES prefix:c size:sizeof(c) body:p length:n];
 }
 - (void)vkTexture:(id<MTLTexture>)t stage:(uint32_t)st index:(NSUInteger)i {
 	struct { uint64_t t; uint32_t st, i; } c = { vid(t), st, (uint32_t)i };
@@ -1648,16 +1687,35 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 #define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
 #define IOSURF_PENDING_N 65536
 static _Atomic uint32_t* vk_pending(void) {
-	static _Atomic uint32_t* table;
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
+	static _Atomic(uintptr_t) table;
+	uintptr_t cached = atomic_load_explicit(&table, memory_order_acquire);
+	if (cached) return (_Atomic uint32_t*)cached;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static int logged;
+	pthread_mutex_lock(&lock);
+	cached = atomic_load_explicit(&table, memory_order_relaxed);
+	if (!cached) {
+		size_t bytes = IOSURF_PENDING_N * sizeof(uint32_t);
 		int fd = open(IOSURF_PENDING_PATH, O_RDWR);
-		if (fd < 0) { VKLOG("%s: %s: no implicit IOSurface sync", IOSURF_PENDING_PATH, strerror(errno)); return; }
-		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		close(fd);
-		if (m != MAP_FAILED) table = m;
-	});
-	return table;
+		if (fd < 0) {
+			if (!logged) {
+				VKLOG("%s: %s: waiting for implicit IOSurface sync table", IOSURF_PENDING_PATH, strerror(errno));
+				logged = 1;
+			}
+		} else {
+			struct stat st;
+			void* m = (!fstat(fd, &st) && (uint64_t)st.st_size >= bytes)
+				? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+				: MAP_FAILED;
+			close(fd);
+			if (m != MAP_FAILED) {
+				cached = (uintptr_t)m;
+				atomic_store_explicit(&table, cached, memory_order_release);
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return (_Atomic uint32_t*)cached;
 }
 
 @implementation VKMTLCommandBuffer
@@ -1667,8 +1725,8 @@ static _Atomic uint32_t* vk_pending(void) {
 	_queue = [q retain];
 	_retained = retained;
 	_status = MTLCommandBufferStatusNotEnqueued;
-	_scheduled = [[NSMutableArray alloc] init];
-	_completed = [[NSMutableArray alloc] init];
+	if (q) _cmds = [q vkTakeCmds];
+	// _scheduled and _completed are allocated lazily when a handler is registered.
 	_keep = [[NSMutableArray alloc] init];
 	pthread_mutex_init(&_lock, NULL);
 	pthread_cond_init(&_cond, NULL);
@@ -1676,19 +1734,62 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)dealloc {
 	if (_enqueued) [_queue vkRemove:self];   // enqueued and never committed: don't hold up the ones after it
-	free(_cmds.p); free(_surfs);
-	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_error release];
+	if (_cmds.p) {
+		if (_queue) [_queue vkPutCmds:&_cmds];
+		else free(_cmds.p);
+	}
+	free(_surfs);
+	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_pullCopied release]; [_error release];
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
 }
-- (void)keep:(id)o { if (o) [_keep addObject:o]; }
-- (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n {
-	wb_u32(&_cmds, kind); wb_u32(&_cmds, n); wb_put(&_cmds, d, n);
+// x86Sim: an object bound again (the pass's pipeline and buffers at every draw, ...) is in _keep already: added once, not
+// retained and released again for each bind, and walked once by -vkSend. Every pointer in _kept is retained by _keep
+// until -finishWithStatus: empties both, so none is freed (and its address reused) while it is there.
+- (void)keep:(id)o { if (o && !wb_recent_note(&_kept, (const void*)o)) [_keep addObject:o]; }
+// x86Sim: {u32 kind, u32 size, prefix, body} reserved once at the end of the list and filled in place
+- (void)addCommand:(uint32_t)kind prefix:(const void*)p size:(uint32_t)pn body:(const void*)d length:(size_t)n {
+	if (_openPass) [self vkDetachPass];
+	if (wb_cmd(&_cmds, kind, p, pn, d, n) < 0) { VKLOG("command %u: %zu bytes do not fit a command", kind, n); return; }
 	_count++;
 }
+- (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self addCommand:kind prefix:d size:n body:NULL length:0]; }
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count {
+	if (_openPass) [self vkDetachPass];
 	if (n) wb_put(&_cmds, d, n);
 	_count += count;
+}
+// x86Sim: render encoder e begins: its C_RENDER_PASS is reserved at the end of the list and its commands follow it in
+// place (VKMTLRenderCommandEncoder). NO when this command buffer is committed already (Metal forbids it): the encoder
+// keeps a list of its own, which goes nowhere, as before.
+- (BOOL)vkOpenPass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p {
+	if (_status >= MTLCommandBufferStatusCommitted) return NO;
+	if (_openPass) [self vkDetachPass];
+	_openAt = wb_pass_open(&_cmds, &_count, p, (uint32_t)sizeof(*p));
+	_openPass = e;
+	return YES;
+}
+// e's endEncoding: its final pass (the store actions set late) over the reservation, and RE_END
+- (void)vkClosePass:(VKMTLRenderCommandEncoder*)e pass:(const vkmtl_pass*)p {
+	if (_openPass != e) return;
+	wb_pass_patch(&_cmds, _openAt, p, (uint32_t)sizeof(*p));
+	_openPass = nil;
+	[self addCommand:VKMTL_C_RE_END data:NULL size:0];
+}
+// Something else reached the list before the open pass's endEncoding (another encoder's or this command buffer's
+// command, its commit): the pass's commands go to the encoder's own list, which its endEncoding sends as before
+- (void)vkDetachPass {
+	VKMTLRenderCommandEncoder* e = _openPass;
+	if (!e) return;
+	_openPass = nil;
+	e->_inPlace = NO;
+	wb_pass_detach(&_cmds, &_count, _openAt, (uint32_t)sizeof(vkmtl_pass), &e->_rc, &e->_rcount);
+}
+// The open pass's encoder was released without endEncoding: none of it is sent
+- (void)vkDropPass:(VKMTLRenderCommandEncoder*)e {
+	if (_openPass != e) return;
+	_openPass = nil;
+	wb_pass_detach(&_cmds, &_count, _openAt, (uint32_t)sizeof(vkmtl_pass), NULL, NULL);
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)g_device; }
 - (id<MTLCommandQueue>)commandQueue { return (id<MTLCommandQueue>)_queue; }
@@ -1731,12 +1832,22 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v timeout:(uint64_t)t { (void)t; [self encodeWaitForEvent:e value:v]; }
 - (void)presentDrawable:(id<MTLDrawable>)d { (void)d; }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)b { @synchronized (self) { [_scheduled addObject:[[b copy] autorelease]]; } }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)b {
+	if (!b) return;
+	@synchronized (self) {
+		if (!_scheduled) _scheduled = [[NSMutableArray alloc] init];
+		[_scheduled addObject:[[b copy] autorelease]];
+	}
+}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)b {
+	if (!b) return;
 	BOOL now = NO;
 	@synchronized (self) {
 		if (_status >= MTLCommandBufferStatusCompleted) now = YES;
-		else [_completed addObject:[[b copy] autorelease]];
+		else {
+			if (!_completed) _completed = [[NSMutableArray alloc] init];
+			[_completed addObject:[[b copy] autorelease]];
+		}
 	}
 	if (now) b((id<MTLCommandBuffer>)self);
 }
@@ -1746,6 +1857,8 @@ static _Atomic uint32_t* vk_pending(void) {
 }
 - (void)commit {
 	if (_status >= MTLCommandBufferStatusCommitted) { VKLOG("command buffer committed twice"); return; }
+	// x86Sim: a render encoder not ended yet is not sent (it was in a list of its own until its endEncoding)
+	if (_openPass) [self vkDetachPass];
 	_status = MTLCommandBufferStatusCommitted;
 	pthread_mutex_lock(&g_inflight_lock);
 	if (!g_inflight) g_inflight = [[NSMutableDictionary alloc] init];
@@ -1756,11 +1869,11 @@ static _Atomic uint32_t* vk_pending(void) {
 	// (message 101, the client drops the command buffer's ref) before "scheduled" (100), and the client crashed looking
 	// the ref up (SpringBoard SIGSEGV in -[MTLSimDevice commandBufferForReference:]). Metal always
 	// reports scheduled before completed.
-	NSArray* sched;
+	NSArray* sched = nil;
 	@synchronized (self) {
 		if (_status < MTLCommandBufferStatusScheduled) _status = MTLCommandBufferStatusScheduled;
-		sched = [_scheduled copy];
-		[_scheduled removeAllObjects];
+		sched = _scheduled;
+		_scheduled = nil;
 	}
 	for (MTLCommandBufferHandler h in sched) h((id<MTLCommandBuffer>)self);
 	[sched release];
@@ -1774,6 +1887,99 @@ static _Atomic uint32_t* vk_pending(void) {
 	pthread_mutex_unlock(&_queue->_olock);
 	[_queue vkFlush];
 }
+static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
+	if (atomic_load_explicit(&g_copied_count, memory_order_relaxed) == 0) return;
+	@autoreleasepool {
+		NSMutableArray* cands = [[NSMutableArray alloc] init];
+		vk_sync_entry* entries = NULL;
+		size_t nentries = 0, cap_entries = 0;
+		vk_tex_backing* texs = NULL;
+		size_t ntexs = 0, cap_texs = 0;
+
+		NSArray* exposed = nil;
+		pthread_mutex_lock(&g_copied_lock);
+		if (g_exposedCopied) exposed = [[g_exposedCopied allObjects] retain];
+		pthread_mutex_unlock(&g_copied_lock);
+
+		// Add every exposed _copied buffer first (conservatively pre-marked READ | WRITE).
+		for (VKMTLBuffer* b in exposed) {
+			if (!b->_copied || !b->_vkid) continue;
+			size_t i = 0;
+			for (; i < nentries && entries[i].id != b->_vkid; i++) {}
+			if (i < nentries) {
+				entries[i].flags |= (uint8_t)(VK_SYNC_READ | VK_SYNC_WRITE);
+				continue;
+			}
+			if (nentries == cap_entries) {
+				cap_entries = cap_entries ? cap_entries * 2u : 8u;
+				entries = realloc(entries, cap_entries * sizeof(*entries));
+				if (!entries) abort();
+			}
+			entries[nentries++] = (vk_sync_entry){ b->_vkid, (uint8_t)(VK_SYNC_READ | VK_SYNC_WRITE) };
+			[cands addObject:b];
+		}
+		[exposed release];
+
+		// Collect _copied buffers referenced directly or through buffer-backed textures in cb->_keep.
+		for (id o in cb->_keep) {
+			VKMTLBuffer* b = nil;
+			if ([o isKindOfClass:[VKMTLBuffer class]]) {
+				b = (VKMTLBuffer*)o;
+			} else if ([o isKindOfClass:[VKMTLTexture class]]) {
+				VKMTLTexture* t = (VKMTLTexture*)o;
+				if (t->_buffer && [t->_buffer isKindOfClass:[VKMTLBuffer class]]) {
+					b = (VKMTLBuffer*)t->_buffer;
+					if (b->_copied && t->_vkid && b->_vkid) {
+						size_t ti = 0;
+						for (; ti < ntexs && texs[ti].tex_id != t->_vkid; ti++) {}
+						if (ti == ntexs) {
+							if (ntexs == cap_texs) {
+								cap_texs = cap_texs ? cap_texs * 2u : 8u;
+								texs = realloc(texs, cap_texs * sizeof(*texs));
+								if (!texs) abort();
+							}
+							uint8_t writable = (t->_usage == 0 || (t->_usage & MTLTextureUsageShaderWrite) != 0) ? 1u : 0u;
+							texs[ntexs++] = (vk_tex_backing){ t->_vkid, b->_vkid, writable };
+						}
+					}
+				}
+			}
+			if (!b || !b->_copied || !b->_vkid) continue;
+			size_t i = 0;
+			for (; i < nentries && entries[i].id != b->_vkid; i++) {}
+			if (i == nentries) {
+				if (nentries == cap_entries) {
+					cap_entries = cap_entries ? cap_entries * 2u : 8u;
+					entries = realloc(entries, cap_entries * sizeof(*entries));
+					if (!entries) abort();
+				}
+				entries[nentries++] = (vk_sync_entry){ b->_vkid, 0u };
+				[cands addObject:b];
+			}
+		}
+
+		if (nentries > 0) {
+			vk_scan_cb_sync(cb->_cmds.p, cb->_cmds.n, cb->_count, entries, nentries, texs, ntexs);
+			for (size_t i = 0; i < nentries; i++) {
+				VKMTLBuffer* b = cands[i];
+				// Push ReadSet U WriteSet U exposed (WriteSet included so full-buffer pullFromGPU never
+				// clobbers host bytes outside a partial GPU write).
+				if (entries[i].flags & (VK_SYNC_READ | VK_SYNC_WRITE)) {
+					[b pushToGPU];
+				}
+				// Pull ONLY WriteSet U exposed on completion (skip synchronous BUF_READ for read-only buffers).
+				if (entries[i].flags & VK_SYNC_WRITE) {
+					if (!cb->_pullCopied) cb->_pullCopied = [[NSMutableArray alloc] init];
+					[cb->_pullCopied addObject:b];
+				}
+			}
+		}
+		free(entries);
+		free(texs);
+		[cands release];
+	}
+}
+
 // to mtlvk (the queue's _olock held: in enqueue order)
 - (void)vkSend {
 	_Atomic uint32_t* pend = vk_pending();
@@ -1788,20 +1994,24 @@ static _Atomic uint32_t* vk_pending(void) {
 		_surfs[_nsurfs++] = sid;
 		atomic_fetch_add(&pend[sid % IOSURF_PENDING_N], 1);
 	}
-	vk_push_copied();
-	wbuf b = { 0 };
-	wb_u64(&b, _queue->_vkid); wb_u64(&b, _vkid); wb_u32(&b, _count); wb_u32(&b, 0);
-	wb_put(&b, _cmds.p, _cmds.n);
+	vk_prepare_copied_sync(self);
+	struct { uint64_t queue, cb; uint32_t count, pad; } prefix = { _queue->_vkid, _vkid, _count, 0 };
+	_Static_assert(sizeof(prefix) == 24, "CB_COMMIT prefix wire size");
 	VKTRACE("commit cb %llu: %u commands, %zu bytes", _vkid, _count, _cmds.n);
-	vk_send(VKMTL_CB_COMMIT, b.p, (uint32_t)b.n);
-	free(b.p);
+	vk_send_parts(VKMTL_CB_COMMIT, 0, &prefix, sizeof(prefix), _cmds.p, _cmds.n, -1);
+	// x86Sim: _cmds has been sent to mtlvk; return its backing storage to the queue pool immediately so the next CB
+	// can reuse it while this CB is still in flight on the GPU.
+	if (_cmds.p && _queue) [_queue vkPutCmds:&_cmds];
 	pthread_mutex_lock(&_lock);
 	pthread_cond_broadcast(&_cond);
 	pthread_mutex_unlock(&_lock);
 }
 - (void)finishWithStatus:(uint32_t)st error:(uint32_t)er start:(double)t0 end:(double)t1 {
-	vk_pull_copied();
-	NSArray* done;
+	NSArray* pull = _pullCopied;
+	_pullCopied = nil;
+	for (VKMTLBuffer* b in pull) [b pullFromGPU];
+	[pull release];
+	NSArray* done = nil;
 	@synchronized (self) {
 		_start = t0; _end = t1;
 		if (st != MTLCommandBufferStatusCompleted) {
@@ -1809,8 +2019,8 @@ static _Atomic uint32_t* vk_pending(void) {
 			VKLOG("command buffer %llu failed (status %u error %u)", _vkid, st, er);
 		}
 		_status = st;
-		done = [_completed copy];
-		[_completed removeAllObjects];
+		done = _completed;
+		_completed = nil;
 	}
 	// the GPU is done with the surfaces: CPU locks may go ahead (before the handlers: they may read them too)
 	_Atomic uint32_t* pend = _nsurfs ? vk_pending() : NULL;
@@ -1818,6 +2028,7 @@ static _Atomic uint32_t* vk_pending(void) {
 	free(_surfs); _surfs = NULL; _nsurfs = 0;
 	for (MTLCommandBufferHandler h in done) h((id<MTLCommandBuffer>)self);
 	[done release];
+	wb_recent_clear(&_kept);  // before _keep lets go of the objects it points to
 	[_keep removeAllObjects];
 	pthread_mutex_lock(&_lock);
 	pthread_cond_broadcast(&_cond);
@@ -1863,7 +2074,21 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (instancetype)init {
 	self = [super init];
 	pthread_mutex_init(&_olock, NULL);
+	pthread_mutex_init(&_plock, NULL);
+	wb_pool_init(&_cmdPool);
 	return self;
+}
+- (wbuf)vkTakeCmds {
+	pthread_mutex_lock(&_plock);
+	wbuf b = wb_pool_take(&_cmdPool);
+	pthread_mutex_unlock(&_plock);
+	return b;
+}
+- (void)vkPutCmds:(wbuf*)b {
+	if (!b || !b->p) return;
+	pthread_mutex_lock(&_plock);
+	wb_pool_put(&_cmdPool, b);
+	pthread_mutex_unlock(&_plock);
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb {
 	pthread_mutex_lock(&_olock);
@@ -1893,11 +2118,13 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (void)vkFlush {
 	pthread_mutex_lock(&_olock);
 	while (_ohead && _ohead->_ready) {
-		VKMTLCommandBuffer* c = _ohead;
+		// A fast completion can drop the inflight reference while vkSend still uses c.
+		VKMTLCommandBuffer* c = [_ohead retain];
 		_ohead = c->_onext;
 		if (!_ohead) _otail = nil;
 		c->_onext = nil; c->_enqueued = NO;
 		[c vkSend];
+		[c release];
 	}
 	if (_ohead) VKTRACE("queue %llu: cb %llu waits for cb %llu (enqueued before it, not committed)", _vkid, _otail->_vkid, _ohead->_vkid);
 	pthread_mutex_unlock(&_olock);
@@ -1905,7 +2132,13 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (void)insertDebugCaptureBoundary {}
 - (void)setMaxCommandBufferCount:(NSUInteger)n { _max = n; }
 - (NSUInteger)maxCommandBufferCount { return _max; }
-- (void)dealloc { vk_send(VKMTL_OBJ_DEL, &_vkid, 8); pthread_mutex_destroy(&_olock); [super dealloc]; }
+- (void)dealloc {
+	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
+	wb_pool_drain(&_cmdPool);
+	pthread_mutex_destroy(&_plock);
+	pthread_mutex_destroy(&_olock);
+	[super dealloc];
+}
 @end
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2232,6 +2465,9 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
+	if (((opts >> 4) & 0xf) == MTLStorageModePrivate) {
+		return (id<MTLBuffer>)[[VKMTLBuffer alloc] initWithPointer:NULL length:len options:opts owned:0];
+	}
 	size_t map = (MAX(len, 1) + 4095) & ~(size_t)4095;
 	void* p = mmap(NULL, map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (p == MAP_FAILED) return nil;
