@@ -59,6 +59,10 @@ fn disable_timestamps_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
     }
 }
 
+fn texture_pool_bytes_for(env_val: Option<&str>) -> u64 {
+    env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_shl(20)
+}
+
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
@@ -98,6 +102,10 @@ fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Resu
     );
     if o.disable_timestamps {
         eprintln!("mtlvk: GPU timestamps disabled (MTLVK_TIMESTAMPS=0 or CPU device)");
+    }
+    o.texture_pool_bytes = texture_pool_bytes_for(std::env::var("MTLVK_TEXTURE_POOL_MB").ok().as_deref());
+    if o.texture_pool_bytes > 0 {
+        eprintln!("mtlvk: Private 2D texture pool {} MiB (MTLVK_TEXTURE_POOL_MB)", o.texture_pool_bytes >> 20);
     }
     let device = Device::new(&physical, o).map_err(|e| format!("device: {e}"))?;
     conn::grant_indices(&device)?;
@@ -360,7 +368,7 @@ fn main() {
 
 #[cfg(test)]
 mod main_tests {
-    use super::disable_timestamps_for;
+    use super::{disable_timestamps_for, texture_pool_bytes_for};
 
     #[test]
     fn disable_timestamps_defaults_on_for_cpu_and_honors_env_override() {
@@ -369,5 +377,13 @@ mod main_tests {
         assert!(!disable_timestamps_for("integrated", None));
         assert!(!disable_timestamps_for("cpu", Some("1")));
         assert!(disable_timestamps_for("discrete", Some("0")));
+    }
+
+    #[test]
+    fn texture_pool_bytes_defaults_to_64_mib_and_honors_env_override() {
+        assert_eq!(texture_pool_bytes_for(None), 64 << 20);
+        assert_eq!(texture_pool_bytes_for(Some("0")), 0);
+        assert_eq!(texture_pool_bytes_for(Some("128")), 128 << 20);
+        assert_eq!(texture_pool_bytes_for(Some("bad")), 64 << 20);
     }
 }
