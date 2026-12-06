@@ -49,6 +49,22 @@ fn is_wallpaper(bundle: &str) -> bool {
     bundle.contains("Poster")
 }
 
+/// Out-of-process Apple ExtensionKit / ViewService pickers (Photos, Contacts, DocumentManager, FileProvider,
+/// Sharing) hosted inside another app's scene: their process often stays `state="active"` while presented or briefly
+/// after dismissal, so they must never outrank a real foreground app in `snap.front[0]` or `front_space`.
+fn is_remote_service(bundle: &str) -> bool {
+    bundle.starts_with("com.apple.DocumentManager")
+        || bundle.starts_with("com.apple.FileProvider")
+        || bundle.starts_with("com.apple.CloudDocs")
+        || bundle.starts_with("com.apple.mobileslideshow.photospicker")
+        || bundle.starts_with("com.apple.Photos.PhotosPicker")
+        || bundle.starts_with("com.apple.PhotosUI")
+        || bundle.starts_with("com.apple.ContactsUI")
+        || bundle.starts_with("com.apple.Sharing")
+        || (bundle.starts_with("com.apple.")
+            && (bundle.ends_with("ViewService") || bundle.ends_with(".photospicker")))
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -1355,11 +1371,11 @@ fn snapshot_once_with_guest_states(
         }
         if let Some(sp) = proc_space {
             let rank = if bundle != SPRINGBOARD && !is_wallpaper(&bundle) && bundle != INPUT_UI && has_app_content && state == "active" {
-                0
+                if is_remote_service(&bundle) { 1 } else { 0 }
             } else if bundle == SPRINGBOARD {
-                1
-            } else {
                 2
+            } else {
+                3
             };
             spaces.push((rank, bundle.clone(), sp));
         }
@@ -1384,8 +1400,8 @@ fn snapshot_once_with_guest_states(
     }
     // iPadOS windowed apps: SpringBoard's window chrome is not an overlay, and gives the windows' stacking order
     let z = windows_z(&mut snap);
-    // top window first, then active before inactive (an app under an alert)
-    fronts.sort_by_key(|f| (std::cmp::Reverse(z.get(&f.1).copied().unwrap_or(-1)), !f.2));
+    // top window first, then real apps before remote picker/view services, then active before inactive (an app under an alert)
+    fronts.sort_by_key(|f| (std::cmp::Reverse(z.get(&f.1).copied().unwrap_or(-1)), is_remote_service(&f.1), !f.2));
     if !z.is_empty() {
         // what shows of an element is inside its window (a web page wider than the window): taps land there
         for e in snap.elements.iter_mut().filter(|e| e.layer == "app" && !e.offscreen) {
@@ -3659,6 +3675,125 @@ mod tests {
         assert!(snap.elements.iter().any(|e| e.app == "com.example.app" && e.role == "textfield"));
 
         let _ = kb_server.join();
+        let _ = app_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_view_service_classifier_matches_pickers_only() {
+        assert!(is_remote_service("com.apple.ContactsUI.ContactsViewService"));
+        assert!(is_remote_service("com.apple.mobileslideshow.photospicker"));
+        assert!(is_remote_service("com.apple.Photos.PhotosPicker"));
+        assert!(is_remote_service("com.apple.PhotosUI.PhotosPickerService"));
+        assert!(is_remote_service("com.apple.DocumentManager.Service"));
+        assert!(is_remote_service("com.apple.FileProviderUI.Service"));
+        assert!(is_remote_service("com.apple.CloudDocs.MobileDocumentsFileProvider"));
+        assert!(is_remote_service("com.apple.Sharing.ShareSheet"));
+        assert!(is_remote_service("com.apple.SomePickerViewService"));
+        assert!(!is_remote_service("com.example.app"));
+        assert!(!is_remote_service("com.ioslinux.nativecmpkit.sample"));
+        assert!(!is_remote_service("com.apple.mobilesafari"));
+        assert!(!is_remote_service("com.apple.Preferences"));
+    }
+
+    #[test]
+    fn remote_view_service_never_wins_front_over_active_app() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("x86sim-ax-remote-svc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = Instance {
+            id: "fixture-remote-svc".into(),
+            dir: dir.clone(),
+            name: "test".into(),
+            model: String::new(),
+            model_id: String::new(),
+            runtime_dir: String::new(),
+            runtime_root: dir.clone(),
+            runtime_present: true,
+            unavailable: None,
+            ios: String::new(),
+            platform: "ios".into(),
+            build: String::new(),
+            screen: (402, 874),
+            scale: 2.0,
+            corner: 0.0,
+            ring: dir.join("ring"),
+            inner: None,
+            sock: dir.join("simhid.sock"),
+            state_dir: dir.clone(),
+            prefix: dir.clone(),
+            log_dir: dir.clone(),
+            is_default: false,
+            udid: "fixture-remote-svc".into(),
+            created: 0,
+        };
+
+        let svc_sock = dir.join("x86sim-ax-fixture-remote-svc-150.sock");
+        std::fs::write(
+            dir.join("x86sim-ax-fixture-remote-svc-150.fg"),
+            "com.apple.ContactsUI.ContactsViewService\n",
+        )
+        .unwrap();
+        let svc_listener = UnixListener::bind(&svc_sock).unwrap();
+        let svc_server = std::thread::spawn(move || {
+            let mut stream = svc_listener.incoming().next().unwrap().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            // Remote view service replies immediately as active (e.g. lingering after dismissal).
+            let reply = json!({
+                "pid": 150,
+                "bundle": "com.apple.ContactsUI.ContactsViewService",
+                "state": "active",
+                "partial": false,
+                "screen": [402.0, 800.0, 2.0],
+                "windows": [{"class": "_UIHostedWindow", "frame": [0.0, 0.0, 402.0, 800.0], "screen": [402.0, 800.0, 2.0]}],
+                "elements": [{"oid": "0x10", "role": "button", "label": "Cancel", "focused": false, "enabled": true, "frame": [320.0, 20.0, 70.0, 36.0]}]
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        });
+
+        let app_sock = dir.join("x86sim-ax-fixture-remote-svc-250.sock");
+        std::fs::write(
+            dir.join("x86sim-ax-fixture-remote-svc-250.fg"),
+            "com.ioslinux.nativecmpkit.sample\n",
+        )
+        .unwrap();
+        let app_listener = UnixListener::bind(&app_sock).unwrap();
+        let app_server = std::thread::spawn(move || {
+            let mut stream = app_listener.incoming().next().unwrap().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            std::thread::sleep(Duration::from_millis(60));
+            let reply = json!({
+                "pid": 250,
+                "bundle": "com.ioslinux.nativecmpkit.sample",
+                "state": "active",
+                "partial": false,
+                "screen": [402.0, 874.0, 2.0],
+                "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 402.0, 874.0], "screen": [402.0, 874.0, 2.0]}],
+                "elements": [{"oid": "0x20", "role": "button", "label": "Pick contact", "focused": false, "enabled": true, "frame": [20.0, 200.0, 360.0, 48.0]}]
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        });
+
+        let opts = SnapOpts { no_ocr: true, timeout_ms: 1000, ..Default::default() };
+        let states = HashMap::from([(150, 'S'), (250, 'S')]);
+        let snap = snapshot_once_with_guest_states(&inst, opts, Some(states)).unwrap();
+        assert_eq!(
+            snap.front,
+            vec![
+                "com.ioslinux.nativecmpkit.sample".to_string(),
+                "com.apple.ContactsUI.ContactsViewService".to_string(),
+            ]
+        );
+        assert_eq!(snap.screen, (402.0, 874.0));
+        assert!(snap.elements.iter().any(|e| e.app == "com.ioslinux.nativecmpkit.sample" && e.label.as_deref() == Some("Pick contact")));
+        assert!(snap.elements.iter().any(|e| e.app == "com.apple.ContactsUI.ContactsViewService" && e.label.as_deref() == Some("Cancel")));
+
+        let _ = svc_server.join();
         let _ = app_server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
