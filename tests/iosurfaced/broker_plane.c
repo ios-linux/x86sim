@@ -215,7 +215,9 @@ static void* mockServerThread(void* arg) {
 			uint32_t caps = VKMTL_CAP_ALLOC_SURFACE | VKMTL_CAP_BROKER_SURFACE |
 			                VKMTL_CAP_SURFACE_PITCH | VKMTL_CAP_BROKER_SURFACE_FD;
 			memcpy(rep + 32 + nameLen, &caps, 4);
-			vkmtl_hdr rh = {VKMTL_HELLO | VKMTL_REPLY, 36 + nameLen, h.seq};
+			uint32_t linearAlign = 64u;
+			memcpy(rep + 36 + nameLen, &linearAlign, 4);
+			vkmtl_hdr rh = {VKMTL_HELLO | VKMTL_REPLY, 40 + nameLen, h.seq};
 			assert(writeExact(srv->fd, &rh, sizeof(rh)));
 			assert(writeExact(srv->fd, rep, rh.size));
 		} else if (h.op == VKMTL_TEX_SURFACE_LAYOUT) {
@@ -230,7 +232,7 @@ static void* mockServerThread(void* arg) {
 				uint64_t logical = req.logical ? req.logical : rows;
 				uint64_t extraRows = (4u - req.h % 4u) % 4u;
 				uint64_t required = rows + extraRows * dp;
-				if (logical >= rows && logical - rows < 65536) {
+				if (logical >= rows && logical - rows < BROKER_MAX_LOGICAL_TAIL) {
 					uint64_t base = required > logical ? required : logical;
 					rep.status = 0;
 					rep.pitch = dp;
@@ -376,7 +378,7 @@ int main(void) {
 	assert(!allocateGPUPlane(&tiny1x1, tiny1x1.st.allocSize, true, false));
 	assert(atomic_load(&srv.layoutCount) == layoutsBefore1D);
 
-	// 4. Explicit pitch with 16 KiB..64 KiB padded IOSurfaceAllocSize succeeds; >= 64 KiB is rejected early.
+	// 4. Explicit/negotiated pitch with tile-padded IOSurfaceAllocSize (< 1 MiB) succeeds; >= 1 MiB is rejected early.
 	uint64_t paddedAlloc = 3264ull * 1760; // 39,168 B tail over 3264 * 1748
 	Surf paddedExplicit = makeSurfFmt(804, 1748, 0x42475241u, 4, 3264, paddedAlloc);
 	assert(allocateGPUPlane(&paddedExplicit, paddedExplicit.st.allocSize, false, true));
@@ -386,8 +388,26 @@ int main(void) {
 	xpc_release(paddedExplicit.memory);
 	munmap(paddedExplicit.mem, paddedExplicit.mapsize);
 
+	uint64_t padded64Alloc = 3264ull * 1792; // 143,616 B 64-row tile tail over 3264 * 1748
+	Surf padded64 = makeSurfFmt(804, 1748, 0x42475241u, 4, 3264, padded64Alloc);
+	assert(allocateGPUPlane(&padded64, padded64.st.allocSize, false, true));
+	assert(padded64.st.bytesPerRow == 3264u && padded64.st.allocSize == padded64Alloc);
+	assert(padded64.mapsize % 16384 == 0 && padded64.mapsize - padded64Alloc < BROKER_MAX_MAPPED_TAIL);
+	releaseGPU(padded64.gpuObject);
+	xpc_release(padded64.memory);
+	munmap(padded64.mem, padded64.mapsize);
+
+	uint64_t paddedTileAlloc = 832ull * 1792ull * 4ull; // 258,304 B tail when negotiated to pitch 3264
+	Surf paddedTile = makeSurfFmt(804, 1748, 0x42475241u, 4, 3328, paddedTileAlloc);
+	assert(allocateGPUPlane(&paddedTile, paddedTile.st.allocSize, true, true));
+	assert(paddedTile.st.bytesPerRow == 3264u && paddedTile.st.allocSize == paddedTileAlloc);
+	assert(paddedTile.mapsize % 16384 == 0 && paddedTile.mapsize - paddedTileAlloc < BROKER_MAX_MAPPED_TAIL);
+	releaseGPU(paddedTile.gpuObject);
+	xpc_release(paddedTile.memory);
+	munmap(paddedTile.mem, paddedTile.mapsize);
+
 	uint32_t layoutsBeforeHugeTail = atomic_load(&srv.layoutCount);
-	Surf hugeTail = makeSurfFmt(804, 1748, 0x42475241u, 4, 3264, 3264ull * 1748 + 65536);
+	Surf hugeTail = makeSurfFmt(804, 1748, 0x42475241u, 4, 3264, 3264ull * 1748 + BROKER_MAX_LOGICAL_TAIL);
 	assert(!allocateGPUPlane(&hugeTail, hugeTail.st.allocSize, false, true));
 	assert(atomic_load(&srv.layoutCount) == layoutsBeforeHugeTail);
 
@@ -441,6 +461,6 @@ int main(void) {
 	disconnectGPU();
 	assert(pthread_join(thr, NULL) == 0);
 	close(sv[1]);
-	assert(srv.objDelCount == 11 && srv.bindCount == 12 && atomic_load(&srv.layoutCount) == 14);
+	assert(srv.objDelCount == 13 && srv.bindCount == 14 && atomic_load(&srv.layoutCount) == 16);
 	return 0;
 }

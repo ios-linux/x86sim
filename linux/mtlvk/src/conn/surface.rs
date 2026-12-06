@@ -95,12 +95,42 @@ fn broker_format_bpp(format: PixelFormat) -> Option<u64> {
     }
 }
 
+const MAX_LOGICAL_TAIL: u64 = 1024 * 1024;
+const MAX_MAPPED_TAIL: u64 = 65536;
+
+#[cfg_attr(not(feature = "surface-diag"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LayoutMissKind {
+    Decode,
+    NoLayout,
+    DriverPitch,
+    PitchMismatch { larger: bool, align256: bool },
+    LogicalUnder,
+    LogicalTail,
+    Mapped,
+}
+
+#[derive(Debug)]
+pub(super) struct LayoutQueryError {
+    #[cfg_attr(not(feature = "surface-diag"), allow(dead_code))]
+    pub(super) kind: LayoutMissKind,
+    pub(super) message: String,
+}
+
+impl LayoutQueryError {
+    pub(super) fn new(kind: LayoutMissKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct SurfaceLayout {
     pub(super) pitch: u32,
     pub(super) logical: u64,
     pub(super) mapped: u64,
 }
 
+#[derive(Debug)]
 struct LayoutQuery {
     desc: TextureDescriptor,
     pitch: u64,
@@ -108,23 +138,26 @@ struct LayoutQuery {
 }
 
 impl LayoutQuery {
-    fn decode(payload: &[u8]) -> Res<Self> {
+    fn decode(payload: &[u8]) -> Result<Self, LayoutQueryError> {
         let mut r = Rd::new(payload);
         let (width, height, format, usage) = (r.u32(), r.u32(), r.u32(), r.u32());
         let (pitch, logical) = (r.u64(), r.u64());
         if r.short || r.at != payload.len() || payload.len() != 32 || width == 0 || height == 0 {
-            return Err("invalid surface layout query".into());
+            return Err(LayoutQueryError::new(LayoutMissKind::Decode, "invalid surface layout query"));
         }
-        let format = PixelFormat::try_from(format).map_err(err("surface format"))?;
-        let bpp = broker_format_bpp(format).ok_or("unsupported surface layout")?;
+        let format = PixelFormat::try_from(format)
+            .map_err(|e| LayoutQueryError::new(LayoutMissKind::Decode, format!("surface format: {e}")))?;
+        let bpp = broker_format_bpp(format)
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::Decode, "unsupported surface layout"))?;
         let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
         desc.storage_mode = StorageMode::Shared;
-        desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
+        desc.usage = TextureUsage::try_from(usage)
+            .map_err(|e| LayoutQueryError::new(LayoutMissKind::Decode, format!("surface usage: {e}")))?;
         let min_pitch = u64::from(width)
             .checked_mul(bpp)
-            .ok_or("surface size overflow")?;
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::Decode, "surface size overflow"))?;
         if pitch != 0 && (pitch < min_pitch || pitch % bpp != 0 || pitch > i32::MAX as u64) {
-            return Err("unsupported surface pitch".into());
+            return Err(LayoutQueryError::new(LayoutMissKind::Decode, "unsupported surface pitch"));
         }
         Ok(Self { desc, pitch, logical })
     }
@@ -132,41 +165,60 @@ impl LayoutQuery {
     fn resolve(
         self,
         layout: impl FnOnce(&TextureDescriptor) -> Option<(u64, u64)>,
-    ) -> Res<SurfaceLayout> {
-        let bpp = broker_format_bpp(self.desc.pixel_format).ok_or("unsupported surface layout")?;
-        let (driver_pitch, required) =
-            layout(&self.desc).ok_or("no external linear surface layout")?;
+    ) -> Result<SurfaceLayout, LayoutQueryError> {
+        let bpp = broker_format_bpp(self.desc.pixel_format)
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::Decode, "unsupported surface layout"))?;
+        let (driver_pitch, required) = layout(&self.desc)
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::NoLayout, "no external linear surface layout"))?;
         let min_pitch = u64::from(self.desc.width)
             .checked_mul(bpp)
-            .ok_or("surface size overflow")?;
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::Decode, "surface size overflow"))?;
         let pitch = if self.pitch == 0 {
             if driver_pitch < min_pitch || driver_pitch > i32::MAX as u64 || driver_pitch % 64 != 0 {
-                return Err("driver pitch violates IOSurface limits".into());
+                return Err(LayoutQueryError::new(
+                    LayoutMissKind::DriverPitch,
+                    "driver pitch violates IOSurface limits",
+                ));
             }
             driver_pitch
         } else {
             if driver_pitch != self.pitch {
-                return Err("surface pitch does not match driver linear layout".into());
+                return Err(LayoutQueryError::new(
+                    LayoutMissKind::PitchMismatch {
+                        larger: self.pitch > driver_pitch,
+                        align256: self.pitch % 256 == 0,
+                    },
+                    "surface pitch does not match driver linear layout",
+                ));
             }
             self.pitch
         };
         let rows = pitch
             .checked_mul(u64::from(self.desc.height))
-            .ok_or("surface size overflow")?;
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::LogicalTail, "surface size overflow"))?;
         let logical = if self.logical != 0 { self.logical } else { rows };
-        if logical < rows || logical > i32::MAX as u64 || logical - rows >= 65536 {
-            return Err("driver layout exceeds IOSurface length".into());
+        if logical < rows {
+            return Err(LayoutQueryError::new(
+                LayoutMissKind::LogicalUnder,
+                "driver layout exceeds IOSurface length",
+            ));
+        }
+        if logical > i32::MAX as u64 || logical - rows >= MAX_LOGICAL_TAIL {
+            return Err(LayoutQueryError::new(
+                LayoutMissKind::LogicalTail,
+                "IOSurface logical tail exceeds broker limit",
+            ));
         }
         let mapped = required
             .max(logical)
             .checked_next_multiple_of(PAGE)
-            .ok_or("surface size overflow")?;
+            .ok_or_else(|| LayoutQueryError::new(LayoutMissKind::Mapped, "surface size overflow"))?;
         if mapped < logical
-            || mapped - logical >= 65536
+            || mapped - logical >= MAX_MAPPED_TAIL
             || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH
             || mapped > isize::MAX as u64
         {
-            return Err("invalid logical IOSurface length".into());
+            return Err(LayoutQueryError::new(LayoutMissKind::Mapped, "invalid logical IOSurface length"));
         }
         Ok(SurfaceLayout {
             pitch: pitch as u32,
@@ -258,7 +310,7 @@ impl Plane {
             & !(PAGE - 1);
         let (bytes, mapped) = sizes.unwrap_or((minimum, minimum));
         if bytes < span || bytes > mapped || mapped < minimum || mapped % PAGE != 0
-            || mapped - bytes >= 65536 || bytes - span >= 65536
+            || mapped - bytes >= MAX_MAPPED_TAIL || bytes - span >= MAX_LOGICAL_TAIL
             || mapped > metal2vulkan_runtime::MAX_BUFFER_LENGTH || mapped > isize::MAX as u64
         {
             return Err("invalid logical IOSurface length".into());
@@ -356,7 +408,7 @@ impl State {
         }
     }
 
-    pub(super) fn query_surface_layout(&self, payload: &[u8]) -> Res<SurfaceLayout> {
+    pub(super) fn query_surface_layout(&self, payload: &[u8]) -> Result<SurfaceLayout, LayoutQueryError> {
         LayoutQuery::decode(payload)?.resolve(|desc| self.device.unpublished_surface_layout(desc))
     }
 
@@ -905,8 +957,109 @@ mod tests {
         assert_eq!(p90.desc.pixel_format, PixelFormat::RGB10A2Unorm);
         assert!(Plane::decode_bind(&encode(4, 174, 174, 115, 1344, 1344 * 174, 245760)).is_err());
         assert!(Plane::decode_bind(&encode(5, 174, 174, 115, 1404, 1404 * 174, 245760)).is_err());
-        // Logical tail >= 64 KiB remains rejected.
-        assert!(Plane::decode_bind(&encode(6, 804, 1748, 94, 3264, span + 65536, (span + 65536 + 16383) & !16383)).is_err());
+        // 64-row tile-padded IOSurfaceAllocSize (143,616 B tail) and 832x1792x4 (258,304 B tail)
+        // are accepted while >= 1 MiB logical tail and >= 64 KiB mapped tail remain rejected.
+        let padded64 = 3264u64 * 1792;
+        assert_eq!(padded64 - span, 143_616);
+        let mapped64 = (padded64 + 16383) & !16383;
+        let p64 = Plane::decode_bind(&encode(6, 804, 1748, 80, 3264, padded64, mapped64)).unwrap();
+        assert_eq!(p64.logical, Some(padded64));
+
+        let padded_tile = 832u64 * 1792 * 4;
+        assert_eq!(padded_tile - span, 258_304);
+        let mapped_tile = (padded_tile + 16383) & !16383;
+        let pt = Plane::decode_bind(&encode(7, 804, 1748, 80, 3264, padded_tile, mapped_tile)).unwrap();
+        assert_eq!(pt.logical, Some(padded_tile));
+
+        assert!(Plane::decode_bind(&encode(8, 804, 1748, 94, 3264, span + MAX_LOGICAL_TAIL, (span + MAX_LOGICAL_TAIL + 16383) & !16383)).is_err());
+        assert!(Plane::decode_bind(&encode(9, 804, 1748, 94, 3264, padded_logical, mapped_16k + MAX_MAPPED_TAIL)).is_err());
+    }
+
+    #[test]
+    fn layout_query_classifies_every_miss_kind() {
+        let encode = |w_px, h_px, fmt, usage, pitch, logical| {
+            let mut w = Wr::default();
+            w.u32(w_px).u32(h_px).u32(fmt).u32(usage).u64(pitch).u64(logical);
+            w.0
+        };
+        // Decode error (truncated / unsupported format / unaligned pitch).
+        assert_eq!(LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, 0)[..31]).unwrap_err().kind, LayoutMissKind::Decode);
+        assert_eq!(LayoutQuery::decode(&encode(804, 1748, 81, 5, 0, 0)).unwrap_err().kind, LayoutMissKind::Decode);
+        assert_eq!(LayoutQuery::decode(&encode(804, 1748, 80, 5, 3218, 0)).unwrap_err().kind, LayoutMissKind::Decode);
+
+        // No external linear layout from driver.
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, 0)).unwrap().resolve(|_| None).unwrap_err().kind,
+            LayoutMissKind::NoLayout
+        );
+
+        // Driver pitch violates IOSurface 64B alignment limit.
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, 0)).unwrap().resolve(|_| Some((3216, 3216 * 1748))).unwrap_err().kind,
+            LayoutMissKind::DriverPitch
+        );
+
+        // Explicit 256B-aligned pitch 3328 vs Lavapipe 3264 on 804x1748 BGRA8.
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 3328, 3328 * 1748))
+                .unwrap()
+                .resolve(|_| Some((3264, 3264 * 1748)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::PitchMismatch { larger: true, align256: true }
+        );
+        // Explicit non-256B pitch larger/smaller than driver pitch.
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 3392, 3392 * 1748))
+                .unwrap()
+                .resolve(|_| Some((3264, 3264 * 1748)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::PitchMismatch { larger: true, align256: false }
+        );
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 3264, 3264 * 1748))
+                .unwrap()
+                .resolve(|_| Some((3328, 3328 * 1748)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::PitchMismatch { larger: false, align256: false }
+        );
+
+        // Logical underflow and logical tail >= 1 MiB.
+        let rows = 3264u64 * 1748;
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, rows - 64))
+                .unwrap()
+                .resolve(|_| Some((3264, rows)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::LogicalUnder
+        );
+        // 64-row tile-padded (143,616 B) and 832x1792x4 (258,304 B) succeed under 1 MiB cap.
+        let resolved = LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, 832 * 1792 * 4))
+            .unwrap()
+            .resolve(|_| Some((3264, rows)))
+            .unwrap();
+        assert_eq!((resolved.pitch, resolved.logical), (3264, 832 * 1792 * 4));
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, rows + MAX_LOGICAL_TAIL))
+                .unwrap()
+                .resolve(|_| Some((3264, rows)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::LogicalTail
+        );
+
+        // Mapped tail >= 64 KiB rejected.
+        assert_eq!(
+            LayoutQuery::decode(&encode(804, 1748, 80, 5, 0, rows))
+                .unwrap()
+                .resolve(|_| Some((3264, rows + MAX_MAPPED_TAIL)))
+                .unwrap_err()
+                .kind,
+            LayoutMissKind::Mapped
+        );
     }
 
     #[test]

@@ -27,7 +27,8 @@ enum {
 	VKMTL_REPLY = 0x80000000u,
 
 	// {u32 version, u32 pid} -> {u64 registryID, u64 recommendedMaxWorkingSetSize, u64 maxBufferLength,
-	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], optional trailing u32 capabilities (absent = 0)}
+	//  u32 hasUnifiedMemory, u32 nameLen, char name[nameLen], optional trailing u32 capabilities (absent = 0),
+	//  optional trailing u32 linearAlignment (absent/0 = 256)}
 	VKMTL_HELLO = 1,
 	// {u64 id, u64 length, u64 options, u64 fdOffset, u32 hasFd, u32 shared} + fd -> {i32 status, u32 copied, u64 gpuAddress}
 	// A recognized broker buffer appends u32 1 to the reply. A synchronized IOSurface attachment
