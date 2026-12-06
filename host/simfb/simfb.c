@@ -108,9 +108,11 @@ struct disp {
 	size_t ring_slot_bytes;
 	struct frame_probe probe;   // last differing region, accessed on dump_q
 	uint64_t ring_frames;
-	uint64_t ring_last_ns;   // RAM 15: last frame copied; ring_trimmed: the slots but the latest given back
+	uint64_t ring_last_ns;   // RAM 15: last frame copied; ring_trimmed_mask: slots given back
 	uint64_t ring_pub_ns;    // RAM 14: last publish (a copy, or a repeated frame republished)
-	bool ring_trimmed;
+	uint8_t ring_trimmed_mask;
+	uint8_t dense_streak;    // P4-3a: consecutive >=75%-dirty frames (accessed on dump_q)
+	uint8_t dense_probe_tick; // P4-3a: re-probes sparse copy every 8th dense frame
 	// Load 1: the newest present held while no reader wants frames (lazy_publish)
 	IOSurfaceRef lazy_s;
 	SFBSwapchainRef lazy_sc;
@@ -490,12 +492,18 @@ static dispatch_source_t ring_trim_timer;
 static void ring_trim_tick(void) {   // on dump_q (the only writer of slots)
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
-		if (!D->ring || D->ring_trimmed || !D->ring_frames || now_ns() - D->ring_last_ns < ring_idle_ns) continue;
+		if (!D->ring || !D->ring_frames || now_ns() - D->ring_last_ns < ring_idle_ns) continue;
 		uint32_t latest = atomic_load(&D->ring->latest);
+		uint8_t want_mask = (uint8_t)(((1u << RING_SLOTS) - 1u) & ~(1u << latest));
+		if ((D->ring_trimmed_mask & want_mask) == want_mask) continue;
 		long r = 0;
 		for (uint32_t k = 0; k < RING_SLOTS; k++)
-			if (k != latest) r |= ring_madvise_remove((char*)D->ring + RING_HDR + k * D->ring_slot_bytes, D->ring_slot_bytes);
-		D->ring_trimmed = true;
+			if (k != latest && !(D->ring_trimmed_mask & (1u << k))) {
+				r |= ring_madvise_remove((char*)D->ring + RING_HDR + k * D->ring_slot_bytes, D->ring_slot_bytes);
+				D->ring_trimmed_mask |= (uint8_t)(1u << k);
+			}
+		D->dense_streak = 0;
+		D->dense_probe_tick = 0;
 		static int logged;
 		if (logged++ < 4) fprintf(stderr, "simfb: display %u idle: %d of %d ring slots given back (%zu MB each)%s\n", D->id,
 			RING_SLOTS - 1, RING_SLOTS, D->ring_slot_bytes >> 20, r ? " (madvise failed)" : "");
@@ -660,6 +668,8 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 	if (cur && cur->width == w && cur->height == h && cur->stride == stride && (size_t)stride * h <= ring_slot_bytes &&
 	    same_frame(&D->probe, (char*)ring + RING_HDR + (size_t)(cur - ring->slots) * ring_slot_bytes, IOSurfaceGetBaseAddress(s), stride, h)) {
 		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		D->dense_streak = 0;
+		D->dense_probe_tick = 0;
 		if (now_ns() - D->ring_pub_ns >= 1000000000ull) {
 			D->ring_pub_ns = now_ns();
 			cur->time_ns = wall_ns();
@@ -673,19 +683,33 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		uint32_t slot = (atomic_load_explicit(&ring->latest, memory_order_relaxed) + 1) % RING_SLOTS;
 		D->ring_pub_ns = now_ns();
 		struct ring_slot* rs = &ring->slots[slot];
-		bool reuse = atomic_load_explicit(&rs->seq, memory_order_relaxed) && !D->ring_trimmed &&
+		bool slot_trimmed = (D->ring_trimmed_mask & (1u << slot)) != 0;
+		bool reuse = atomic_load_explicit(&rs->seq, memory_order_relaxed) && !slot_trimmed &&
 		            rs->width == w && rs->height == h && rs->stride == stride;
 		atomic_store_explicit(&rs->seq, 0, memory_order_relaxed);
 		atomic_thread_fence(memory_order_release);
 		char* dst = (char*)ring + RING_HDR + slot * ring_slot_bytes;
 		const char* src = IOSurfaceGetBaseAddress(s);
 		size_t bytes = (size_t)stride * h;
-		if (reuse) update_frame_slot(dst, src, bytes);
-		else memcpy(dst, src, bytes);
+		if (!reuse) {
+			memcpy(dst, src, bytes);
+			D->dense_streak = 0;
+			D->dense_probe_tick = 0;
+		} else if (D->dense_streak >= 2 && (++D->dense_probe_tick & 7u) != 0) {
+			memcpy(dst, src, bytes);
+		} else {
+			size_t copied = update_frame_slot_counted(dst, src, bytes);
+			if (copied * 4 >= bytes * 3) {
+				if (D->dense_streak < 2) D->dense_streak++;
+			} else {
+				D->dense_streak = 0;
+				D->dense_probe_tick = 0;
+			}
+		}
 		rs->time_ns = wall_ns(); rs->width = w; rs->height = h; rs->stride = stride;
 		{ uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0; rs->age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age; }
 		ring->width = w; ring->height = h; ring->stride = stride;
-		D->ring_last_ns = now_ns(); D->ring_trimmed = false;
+		D->ring_last_ns = now_ns(); D->ring_trimmed_mask &= (uint8_t)~(1u << slot);
 		atomic_store_explicit(&rs->seq, ++D->ring_frames, memory_order_release);
 		atomic_store_explicit(&ring->latest, slot, memory_order_release);
 		atomic_store_explicit(&ring->seq, D->ring_frames, memory_order_release);

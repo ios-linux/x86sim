@@ -43,24 +43,38 @@ static bool same_frame(struct frame_probe* probe, const char* a, const char* b, 
 
 // Update a reused ring slot from the locked surface. The destination may be
 // several publications old (or contain zero pages after an idle trim).
-static void update_frame_slot(char* dst, const char* src, size_t size) {
-	enum { BLOCK = 4096 };
+// Returns the total number of bytes copied so callers can detect dense animations.
+static size_t update_frame_slot_counted(char* dst, const char* src, size_t size) {
+	enum { BLOCK = 4096, MIN_STREAM = 16, MAX_STREAM = 128 };
 	unsigned dirty_run = 0;
+	size_t stream_pages = MIN_STREAM;
+	size_t copied = 0;
 	while (size) {
 		size_t n = size < BLOCK ? size : BLOCK;
 		if (memcmp(dst, src, n)) {
-			// Stream a dense region, then look for unchanged pages again.
-			if (++dirty_run == 4) {
-				if (size > 16 * BLOCK) n = 16 * BLOCK;
-				else n = size;
-				dirty_run = 0;
+			// Stream a dense region with exponentially growing chunks (64 KB -> 512 KB),
+			// then re-probe one page so unchanged regions still skip writes.
+			if (dirty_run >= 3) {
+				size_t chunk = stream_pages * BLOCK;
+				n = size > chunk ? chunk : size;
+				if (stream_pages < MAX_STREAM) stream_pages <<= 1;
+				dirty_run = 3;
+			} else {
+				dirty_run++;
 			}
 			memcpy(dst, src, n);
+			copied += n;
 		} else {
 			dirty_run = 0;
+			stream_pages = MIN_STREAM;
 		}
 		dst += n;
 		src += n;
 		size -= n;
 	}
+	return copied;
+}
+
+static void update_frame_slot(char* dst, const char* src, size_t size) {
+	(void)update_frame_slot_counted(dst, src, size);
 }

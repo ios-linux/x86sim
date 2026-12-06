@@ -20,8 +20,38 @@ static void test_slot_updates(void) {
 	}
 }
 
+static void test_adaptive_slot_copy(void) {
+	enum { SIZE = 256 * 4096 + 13 };
+	static char src[SIZE], dst_buf[SIZE + 2];
+	char* dst = dst_buf + 1;
+	dst[-1] = dst[SIZE] = 77;
+	memset(src, 0x11, SIZE);
+	memset(dst, 0x11, SIZE);
+
+	// Single dirty page: exact 4096-byte sparse copy.
+	src[17 * 4096 + 5] = 0x22;
+	assert(update_frame_slot_counted(dst, src, SIZE) == 4096);
+	assert(!memcmp(dst, src, SIZE));
+	assert(dst[-1] == 77 && dst[SIZE] == 77);
+
+	// Full-frame dirty: exponential chunk growth copies every byte including unaligned tail.
+	memset(src, 0x33, SIZE);
+	assert(update_frame_slot_counted(dst, src, SIZE) == SIZE);
+	assert(!memcmp(dst, src, SIZE));
+	assert(dst[-1] == 77 && dst[SIZE] == 77);
+
+	// Top half dirty + bottom half static except final tail byte: streak resets and tail is copied.
+	memset(src, 0x44, 128 * 4096);
+	src[SIZE - 1] = 0x55;
+	size_t copied = update_frame_slot_counted(dst, src, SIZE);
+	assert(copied >= 128 * 4096 + 13 && copied < SIZE);
+	assert(!memcmp(dst, src, SIZE));
+	assert(dst[-1] == 77 && dst[SIZE] == 77);
+}
+
 int main(void) {
 	test_slot_updates();
+	test_adaptive_slot_copy();
 	// Padded rows and a partial final block. The last byte is outside all sampled rows.
 	enum { STRIDE = 1088, HEIGHT = 129 };
 	static char a[STRIDE * HEIGHT], b[sizeof(a)];
