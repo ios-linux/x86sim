@@ -825,9 +825,14 @@ impl Boot {
     /// the chunks that are up to date, then the cleanup of what nothing uses), then the image checked against this
     /// runtime / placement / codegen (<state>/aot-status.txt, the launcher offers the rebuild). A missing image, one a
     /// translator update made stale, or one far smaller than planned is rebuilt at once (2 builders, nice 19, idle
-    /// IO); X86SIM_AOT_AUTOUPDATE=1 also a partly stale one, =0 never. RAM 14: the programs running then are this
-    /// runtime's residents, ranked higher for the image (hot.rs RESIDENT_WEIGHT): the union over boots.
+    /// IO); X86SIM_AOT_AUTOUPDATE=1 also a partly stale one, =0 never; X86SIM_NO_AUTO_AOT=1 skips upkeep completely.
+    /// RAM 14: the programs running then are this runtime's residents, ranked higher for the image (hot.rs
+    /// RESIDENT_WEIGHT): the union over boots.
     fn aot_upkeep(&self, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Option<std::thread::JoinHandle<()>> {
+        let no_auto = self.cfg.var("X86SIM_NO_AUTO_AOT");
+        if !aot_upkeep_enabled(&no_auto) {
+            return None;
+        }
         let aot = crate::aot::bin();
         if !is_exec(&aot) {
             return None;
@@ -871,8 +876,7 @@ impl Boot {
             run(&["maintain"], "aot-maintain.log");
             run(&["status"], "aot-status.txt");
             let status = std::fs::read_to_string(st.join("aot-status.txt")).unwrap_or_default();
-            let stale = status.lines().any(|l| (l.starts_with("image ") && l.ends_with("(missing)")) || l.contains("[translator update") || l.starts_with("warning: the image holds"));
-            if (au == "1" && status.contains("need rebuilding")) || (au == "translator" && stale) {
+            if aot_should_autoupdate(&no_auto, &au, &status) {
                 run(&["update", "--workers", "2"], "aot-update.log");
             }
         }))
@@ -967,4 +971,35 @@ pub fn scope_cli(dev: Option<&Path>, cmd: &[String]) -> Result<i32> {
     let cfg = Cfg::load(&dev.map(crate::limits::device_vars).unwrap_or_default())?;
     let argv: Vec<&std::ffi::OsStr> = cmd.iter().map(|s| s.as_ref()).collect();
     Err(container::scope(&|k| cfg.var(k), &format!("x86sim-{}", std::process::id()), &argv).env_clear().envs(&cfg.env).exec().into())
+}
+
+fn aot_upkeep_enabled(no_auto_aot: &str) -> bool {
+    no_auto_aot != "1"
+}
+
+fn aot_should_autoupdate(no_auto_aot: &str, autoupdate: &str, status: &str) -> bool {
+    if !aot_upkeep_enabled(no_auto_aot) {
+        return false;
+    }
+    let stale = status.lines().any(|l| (l.starts_with("image ") && l.ends_with("(missing)")) || l.contains("[translator update") || l.starts_with("warning: the image holds"));
+    (autoupdate == "1" && status.contains("need rebuilding")) || (autoupdate == "translator" && stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aot_upkeep_honors_no_auto_aot() {
+        assert!(!aot_upkeep_enabled("1"));
+        assert!(aot_upkeep_enabled(""));
+        assert!(aot_upkeep_enabled("0"));
+        assert!(!aot_should_autoupdate("1", "translator", "image foo (missing)\n"));
+        assert!(!aot_should_autoupdate("1", "1", "need rebuilding\n"));
+        assert!(!aot_should_autoupdate("", "0", "image foo (missing)\n"));
+        assert!(aot_should_autoupdate("", "translator", "image foo (missing)\n"));
+        assert!(aot_should_autoupdate("", "translator", "chunk bar [translator update]\n"));
+        assert!(!aot_should_autoupdate("", "translator", "image foo ok\n"));
+        assert!(aot_should_autoupdate("", "1", "need rebuilding\n"));
+    }
 }
