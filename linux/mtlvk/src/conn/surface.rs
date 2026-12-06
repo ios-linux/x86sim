@@ -33,6 +33,10 @@ pub(super) struct BrokerPlane {
     derived_views: Mutex<HashMap<BrokerViewKey, CachedBrokerView>>,
     texture: Texture,
     pitch: u64,
+    /// Cross-connection invariant: true iff every pixel of mip 0 / slice 0 is mathematically
+    /// guaranteed to have `alpha == 1.0` (e.g. cleared with `clear[3] >= 1.0` and only drawn
+    /// with alpha-preserving blend pipelines). Conservatively reset to `false` on any other write.
+    pub(super) opaque_alpha: std::sync::atomic::AtomicBool,
     _index: Option<Arc<HeldIndex>>,
 }
 
@@ -534,6 +538,7 @@ impl State {
             derived_views: Mutex::new(HashMap::new()),
             texture: t.clone(),
             pitch,
+            opaque_alpha: std::sync::atomic::AtomicBool::new(false),
             _index: self.idx.remove(&id),
         });
         {
@@ -648,6 +653,7 @@ impl State {
                 derived_views: Mutex::new(HashMap::new()),
                 texture: t.clone(),
                 pitch,
+                opaque_alpha: std::sync::atomic::AtomicBool::new(false),
                 _index: self.idx.remove(&id),
             });
             SURFACES.lock().unwrap().insert(key, Arc::downgrade(&plane));
