@@ -92,10 +92,13 @@ fn settings_levels_inherited_configurations() {
     }
 }
 
+/// The device build's CocoaPods target
+const DEVICE: package::PodTarget = package::PodTarget { sdk: "iphoneos", configuration: "Release" };
+
 #[test]
 fn flavors_pick_scheme_and_configuration() {
     let (fl, stock) = (fixtures().join("flavors"), fixtures().join("stock"));
-    let pick = |ios: &Path, f: &str| settings::flavor_configuration(ios, f);
+    let pick = |ios: &Path, f: &str| settings::flavor_configuration(ios, f, "Release");
     assert_eq!(pick(&fl, "dev").unwrap(), ("Release-dev".into(), "dev".into()));
     assert_eq!(
         values(&fl, "Release-dev", &["PRODUCT_BUNDLE_IDENTIFIER", "ASSETCATALOG_COMPILER_APPICON_NAME", "FLUTTER_TARGET", "BUNDLE_DISPLAY_NAME"]),
@@ -115,6 +118,21 @@ fn flavors_pick_scheme_and_configuration() {
 
 /// The Info.plist of an app whose ios/ has SETTINGS and XCCONFIG, built from INFO in CONF
 fn info(name: &str, settings: &[(&str, &[&str])], xcconfig: &[(&str, &[u8])], info: Value, conf: &str) -> anyhow::Result<plist::Dictionary> {
+    info_for(name, settings, xcconfig, info, conf, false)
+}
+
+#[test]
+fn info_plist_for_the_simulator() {
+    let d = info_for("infosim", &[], &[], Value::Dictionary(Default::default()), "Debug", true).unwrap();
+    let s = |k: &str| d.get(k).and_then(Value::as_string).unwrap_or_default().to_string();
+    assert_eq!((s("DTPlatformName"), s("DTSDKName")), ("iphonesimulator".into(), "iphonesimulator27.0".into()));
+    assert_eq!(d.get("CFBundleSupportedPlatforms"), Some(&Value::Array(vec![Value::from("iPhoneSimulator")])));
+    assert!(d.get("UIRequiredDeviceCapabilities").is_none());
+    let dev = info_for("infodev", &[], &[], Value::Dictionary(Default::default()), "Release", false).unwrap();
+    assert_eq!(dev.get("UIRequiredDeviceCapabilities"), Some(&Value::Array(vec![Value::from("arm64")])));
+}
+
+fn info_for(name: &str, settings: &[(&str, &[&str])], xcconfig: &[(&str, &[u8])], info: Value, conf: &str, simulator: bool) -> anyhow::Result<plist::Dictionary> {
     let t = tmp(name);
     let ios = stock_ios(&t.join("ios"), settings, xcconfig);
     info.to_file_xml(ios.join("Runner/Info.plist"))?;
@@ -123,7 +141,7 @@ fn info(name: &str, settings: &[(&str, &[&str])], xcconfig: &[(&str, &[u8])], in
     std::fs::create_dir_all(sdk.join("System/Library/CoreServices"))?;
     std::fs::write(sdk.join("SDKSettings.json"), r#"{"Version": "27.0"}"#)?;
     Value::Dictionary([("ProductBuildVersion".to_string(), Value::from("24A1"))].into_iter().collect()).to_file_xml(sdk.join("System/Library/CoreServices/SystemVersion.plist"))?;
-    let k = settings::InfoKeys { bundle_id: "ly.example.app", build_name: "1.0.0", build_number: "7", min_ios: "15.0", sdk: &sdk, families: "1,2", configuration: conf };
+    let k = settings::InfoKeys { bundle_id: "ly.example.app", build_name: "1.0.0", build_number: "7", min_ios: "15.0", sdk: &sdk, families: "1,2", configuration: conf, simulator };
     let r = settings::info_plist(&ios, &ios.join("Runner/Info.plist"), &t.join("icon.plist"), &t.join("out.plist"), &k).and_then(|_| crate::dev::ship::dict(&t.join("out.plist")));
     std::fs::remove_dir_all(&t).ok();
     r
@@ -366,7 +384,7 @@ fn shell_package() {
         serde_json::json!([{"name": "keep_plug", "path": keep}, {"name": "dev_plug", "path": dev, "dev_dependency": true}, {"name": "pod_plug", "path": "/nonexistent", "native_build": false}]),
     );
     let out = t.join("Out");
-    let (line, pods) = package::shell(&app, &out, "16.0").unwrap();
+    let (line, pods) = package::shell(&app, &out, "16.0", &DEVICE).unwrap();
     assert!(pods.is_empty() && line == "shell package: 1 plugins: keep_plug", "{line}");
     let reg = std::fs::read_to_string(out.join("Sources/PluginRegistrant/GeneratedPluginRegistrant.m")).unwrap();
     assert!(reg.contains("<keep_plug/KeepPlugPlugin.h>") && reg.contains("[KeepPlugPlugin registerWithRegistrar"));
@@ -381,22 +399,32 @@ fn shell_package() {
     assert!(m.contains(r#".iOS("16.0")"#) && m.contains(r#".package(path: "Packages/keep_plug")"#) && m.contains(r#".product(name: "keep_plugLib", package: "keep_plug")"#), "{m}");
     // a plugin with neither a package nor a podspec; a manifest without a library; an unsupported reference
     let bare = t.join("pkgsrc/bare").display().to_string();
-    assert!(err(package::shell(&shell_app(&t.join("b"), serde_json::json!([{"name": "bare", "path": bare}])), &t.join("Out2"), "15.0")).contains("no ios/ or darwin/ Package.swift or bare.podspec"));
+    assert!(err(package::shell(&shell_app(&t.join("b"), serde_json::json!([{"name": "bare", "path": bare}])), &t.join("Out2"), "15.0", &DEVICE)).contains("no ios/ or darwin/ Package.swift or bare.podspec"));
     let nolib = plugin(&t, "nolib", Some("let package = Package(name: \"nolib\")\n"));
-    assert!(err(package::shell(&shell_app(&t.join("c"), serde_json::json!([{"name": "nolib", "path": nolib}])), &t.join("Out3"), "15.0")).contains("no .library product"));
+    assert!(err(package::shell(&shell_app(&t.join("c"), serde_json::json!([{"name": "nolib", "path": nolib}])), &t.join("Out3"), "15.0", &DEVICE)).contains("no .library product"));
     let split = plugin(
         &t,
         "split",
         Some("let package = Package(\n  dependencies: [.product(name:\n    \"FlutterFramework\", package: \"FF\")],\n  products: [.library(name: \"splitLib\", targets: [\"split\"])],\n)\n"),
     );
-    assert!(err(package::shell(&shell_app(&t.join("d"), serde_json::json!([{"name": "split", "path": split}])), &t.join("Out4"), "15.0")).contains("unsupported FlutterFramework reference"));
+    assert!(err(package::shell(&shell_app(&t.join("d"), serde_json::json!([{"name": "split", "path": split}])), &t.join("Out4"), "15.0", &DEVICE)).contains("unsupported FlutterFramework reference"));
     // a podspec-only plugin goes to CocoaPods, its headers into the registrant's flags
     let pod = t.join("podsrc/pod_plug/ios");
     std::fs::create_dir_all(&pod).unwrap();
     std::fs::write(pod.join("pod_plug.podspec"), "").unwrap();
-    let (line, pods) = package::shell(&shell_app(&t.join("e"), serde_json::json!([{"name": "pod_plug", "path": t.join("podsrc/pod_plug")}])), &t.join("Out5"), "15.0").unwrap();
+    let (line, pods) = package::shell(&shell_app(&t.join("e"), serde_json::json!([{"name": "pod_plug", "path": t.join("podsrc/pod_plug")}])), &t.join("Out5"), "15.0", &DEVICE).unwrap();
     assert!(line.ends_with("; CocoaPods plugins: pod_plug") && pods[0].dir == pod, "{line}");
     assert!(std::fs::read_to_string(t.join("Out5/Package.swift")).unwrap().contains(r#"cSettings: [.unsafeFlags(["-I", ""#));
+    // a simulator build reads the pods' headers from its own products
+    let sim = package::PodTarget { sdk: "iphonesimulator", configuration: "Debug" };
+    package::shell(&shell_app(&t.join("f"), serde_json::json!([{"name": "pod_plug", "path": t.join("podsrc/pod_plug")}])), &t.join("Out6"), "15.0", &sim).unwrap();
+    let m = std::fs::read_to_string(t.join("Out6/Package.swift")).unwrap();
+    assert!(m.contains("Products/Debug-iphonesimulator/pod_plug") && !m.contains("Release-iphoneos"), "{m}");
+    // Flutter 3.50 writes no .flutter-plugins-dependencies for an app without plugins: no plugins, not an error
+    let bare = shell_app(&t.join("g"), serde_json::json!([]));
+    std::fs::remove_file(bare.join(".flutter-plugins-dependencies")).unwrap();
+    let (line, pods) = package::shell(&bare, &t.join("Out7"), "15.0", &DEVICE).unwrap();
+    assert!(line.starts_with("shell package: 0 plugins") && pods.is_empty(), "{line}");
     std::fs::remove_dir_all(&t).ok();
 }
 
@@ -600,6 +628,10 @@ fn weaklink_refuses_what_it_cannot_check() {
     let dyld_info = |bind: u32, lazy: u32| le(&[0x8000_0022, 48, 0, 0, 0, bind, 0, 0, 0, lazy, 0, 0]);
     refused(exe(&[dylib("SwiftUICore", 0xC), dyld_info(0, 16)]), "classic dyld bind opcodes");
     refused(exe(&[dylib("SwiftUICore", 0xC), dyld_info(16, 0)]), "classic dyld bind opcodes");
+    // classic binds in a binary that loads no framework to weaken (a debug simulator Runner): nothing to check
+    let plain = exe(&[dylib("Foundation", 0xC), dyld_info(16, 0)]);
+    let (r, after) = weak(&plain, &["SwiftUICore"], &[]);
+    assert!(r.unwrap().loads.is_empty() && after == plain);
     let first = dylib("SwiftUICore", 0xC);
     let mut trunc = le(&[0xFEED_FACF, 0x0100_000C, 0, 2, 2, first.len() as u32 + 8, 0, 0]);
     trunc.extend(&first);

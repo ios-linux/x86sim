@@ -272,7 +272,7 @@ pub fn build(app: &Path, debug: bool) -> Result<i32> {
     c.args(["--module", "Runner", "--target-device", "iphone", "--target-device", "ipad", "--link"]).arg(bundle.join("Base.lproj")).args(super::glob(&sbc, "", ".storyboardc"));
     quiet(&mut c)?;
     fixplist(&runner.join("Info.plist"), &out.join("Info.src.plist"))?;
-    let keys = InfoKeys { bundle_id: &bid, build_name: "1.0.0", build_number: "1", min_ios: MIN, sdk: &sr, families: "1,2", configuration: if debug { "Debug" } else { "Release" } };
+    let keys = InfoKeys { bundle_id: &bid, build_name: "1.0.0", build_number: "1", min_ios: MIN, sdk: &sr, families: "1,2", configuration: if debug { "Debug" } else { "Release" }, simulator: false };
     info_plist(&app.join("ios"), &out.join("Info.src.plist"), &icons.join("icon.plist"), &bundle.join("Info.plist"), &keys)?;
 
     println!("== 5. bundle and ipa");

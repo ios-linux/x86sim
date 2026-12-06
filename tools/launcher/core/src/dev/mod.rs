@@ -12,7 +12,7 @@
 //!   - App Store builds (ship/: signing, provisioning, App Store Connect, offline validation, .xcarchive);
 //!   - the no-Xcode mode's builds for a real iPhone (nosdk/);
 //!   - macOS apps (shipmac/: the .app, Developer ID signing and provisioning, notarization);
-//!   - Flutter's device and App Store builds (flutter/, build/flutter.rs).
+//!   - Flutter's simulator (debug), device and App Store builds (flutter/, build/flutter.rs).
 //!
 //! The dev toolchain's own non-Rust files (Swift, Ruby, JS, C#, patches, templates) are in tools/dev (assets()); the
 //! external tools' versions in tools/dev/pins.toml (pins.rs).
@@ -603,7 +603,7 @@ pub fn mcp_tools() -> Vec<serde_json::Value> {
         json!({"name": "dev_new", "description": "Make a new SwiftUI app project (xtool new) in parent (default: ~/x86sim-apps), set up for every simulator platform. Returns its directory.",
                "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "a Swift identifier, e.g. HelloApp"}, "parent": {"type": "string"}}, "required": ["name"]}}),
         json!({"name": "dev_projects", "description": "Recently built app projects: name, kind, bundle id, directory, last build.", "inputSchema": {"type": "object", "properties": {}}}),
-        json!({"name": "dev_build", "description": "Build an app project for the simulator (xtool: xtool dev build, then the app laid out as Xcode does, icon included; an .xcodeproj / .xcworkspace: Swift Build; React Native / Expo: CocoaPods + xcbuild; a Rust cargo package: cargo for aarch64-apple-ios-sim; .NET for iOS: NativeAOT; Kotlin Multiplatform: the shared framework linked, then the xtool app), for a device's platform (or platform: ios, tvos, watchos, xros). Returns the .app path and the build log's tail.",
+        json!({"name": "dev_build", "description": "Build an app project for the simulator (xtool: xtool dev build, then the app laid out as Xcode does, icon included; an .xcodeproj / .xcworkspace: Swift Build; React Native / Expo: CocoaPods + xcbuild; a Rust cargo package: cargo for aarch64-apple-ios-sim; .NET for iOS: NativeAOT; Kotlin Multiplatform: the shared framework linked, then the xtool app; Flutter: a debug build with the simulator's JIT engine, as flutter run on a Mac, release refused), for a device's platform (or platform: ios, tvos, watchos, xros). Returns the .app path and the build log's tail.",
                "inputSchema": {"type": "object", "properties": {"project": project, "phone": phone, "platform": {"type": "string", "enum": ["ios", "tvos", "watchos", "xros"]}, "release": {"type": "boolean"}}, "required": ["project"]}}),
         json!({"name": "dev_run", "description": "Build an app project for a device, install it and launch it (the edit-build-run loop). start=true boots the device first when it is off (minutes). args go to the app. Returns the bundle id, the install / launch answers and the log's tail.",
                "inputSchema": {"type": "object", "properties": {"project": project, "phone": phone, "start": {"type": "boolean"}, "release": {"type": "boolean"}, "no_build": {"type": "boolean"}, "args": args}, "required": ["project"]}}),

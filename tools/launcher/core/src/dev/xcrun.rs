@@ -193,31 +193,37 @@ fn general(args: &[String], l: &dyn Look) -> Do {
         None => "iphoneos".into(),
     };
     let clang = || l.shim("clang-darwin.d/clang").unwrap_or_else(|| "clang".into());
-    let mut rest = vec![];
+    // xcrun reads all its options before it acts: `--show-sdk-path --sdk iphonesimulator` (Dart's objective_c hook)
+    // names the simulator SDK as `--sdk iphonesimulator --show-sdk-path` does
+    let (mut rest, mut action, mut find) = (vec![], None::<&str>, None::<String>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--sdk" | "-sdk" => sdk = it.next().cloned().unwrap_or_default(),
             "--version" => return Do::Out("xcrun version 71.".into(), 0),
-            "--show-sdk-path" => return Do::Out(path_of(&sdk).display().to_string(), 0),
-            "--show-sdk-version" | "--show-sdk-platform-version" => {
-                return match l.version(&path_of(&sdk).join("SDKSettings.json")) {
-                    Some(v) => Do::Out(v, 0),
-                    None => Do::Err(format!("xcrun: no SDKSettings.json in {}", path_of(&sdk).display()), 1),
-                }
-            }
-            "--find" | "-f" => {
-                let n = it.next().cloned().unwrap_or_default();
-                if matches!(n.as_str(), "clang" | "clang++" | "cc") {
-                    return Do::Out(clang().display().to_string(), 0);
-                }
-                return match l.shim(&n).or_else(|| l.which(&format!("llvm-{n}"))).or_else(|| l.which(&n)) {
-                    Some(p) => Do::Out(p.display().to_string(), 0),
-                    None => Do::Status(1),
-                };
-            }
+            "--show-sdk-path" | "--show-sdk-version" | "--show-sdk-platform-version" => action = Some(a.as_str()),
+            "--find" | "-f" => find = Some(it.next().cloned().unwrap_or_default()),
             _ => rest.push(a.clone()),
         }
+    }
+    match action {
+        Some("--show-sdk-path") => return Do::Out(path_of(&sdk).display().to_string(), 0),
+        Some(_) => {
+            return match l.version(&path_of(&sdk).join("SDKSettings.json")) {
+                Some(v) => Do::Out(v, 0),
+                None => Do::Err(format!("xcrun: no SDKSettings.json in {}", path_of(&sdk).display()), 1),
+            }
+        }
+        None => {}
+    }
+    if let Some(n) = find {
+        if matches!(n.as_str(), "clang" | "clang++" | "cc") {
+            return Do::Out(clang().display().to_string(), 0);
+        }
+        return match l.shim(&n).or_else(|| l.which(&format!("llvm-{n}"))).or_else(|| l.which(&n)) {
+            Some(p) => Do::Out(p.display().to_string(), 0),
+            None => Do::Status(1),
+        };
     }
     let Some((tool, rest)) = rest.split_first() else { return Do::Status(0) };
     match tool.as_str() {
@@ -569,6 +575,9 @@ mod tests {
         assert_eq!(g("simctl list -j"), Do::Simctl(v("list -j")));
         assert_eq!(g("--version"), out("xcrun version 71."));
         assert_eq!(g("--sdk iphonesimulator --show-sdk-path"), out(SIM));
+        // every option is read before xcrun acts (Dart's objective_c build hook passes --sdk last)
+        assert_eq!(g("--show-sdk-path --sdk iphonesimulator"), out(SIM));
+        assert_eq!(g("--show-sdk-version -sdk iphonesimulator27.2"), out("27.2"));
         assert_eq!(g("--show-sdk-path"), out("/b/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk")); // (iphoneos)
         assert_eq!(g("-sdk iphonesimulator27.2 --show-sdk-version"), out("27.2"));
         assert_eq!(g("-f clang++"), out("/fl/clang-darwin.d/clang"));

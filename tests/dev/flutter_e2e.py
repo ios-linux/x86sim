@@ -11,12 +11,14 @@ a reflink copy of the user's install, and xcbuild). The app is Flutter's stock i
   options  BUILD_NUMBER, SPLIT_DEBUG_INFO, DART_OBFUSCATION and two --dart-defines
   ext      the template plus a WidgetKit extension target (tests/dev/fixtures/flutter/extensions' objects) and a target
            with no Swift (skipped)
+  sim      the simulator build (`--simulator`: debug, the fake's simulator frameworks): build/ios-linux-sim/Runner.app,
+           every Mach-O for the simulator platform, the simulator's Info.plist keys, signed
 
 Each must give the exit code, the Payload tree, the load commands of every Mach-O (dylibs, weak, rpaths, platform and
 minimum OS), the Info.plist keys (without the SDK's DT* stamps) and the fake flutter's argv recorded in
 tests/dev/fixtures/flutter/expect.json. --record rewrites it (review the diff).
 
-Usage: tests/dev/flutter_e2e.py [--only stock,options,ext] [--record] [--keep] [--x86sim PATH]
+Usage: tests/dev/flutter_e2e.py [--only stock,options,ext,sim] [--record] [--keep] [--x86sim PATH]
 Needs the Darwin SDK and Swift Build (`x86sim dev setup sdk`, `swiftbuild`); CocoaPods for hello_pod (else skipped).
 Exit status: failed checks.
 """
@@ -38,22 +40,37 @@ FX = os.path.join(devrig.FIXTURES, "flutter")
 EXPECT = os.path.join(FX, "expect.json")
 BUNDLE = os.path.join(devrig.REAL["XDG_CONFIG_HOME"], "swiftpm/swift-sdks/darwin.artifactbundle")
 SDK = f"{BUNDLE}/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+SIM_SDK = f"{BUNDLE}/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"
 PODS = os.path.join(devrig.REAL["XDG_DATA_HOME"], "omarchy-apple-dev/cocoapods")
 SWIFTBUILD = os.path.join(devrig.REAL["XDG_DATA_HOME"], "omarchy-apple-dev/swiftbuild")
 CASES = {"stock": ("app", {}, []), "options": ("app", {"BUILD_NUMBER": "46", "SPLIT_DEBUG_INFO": "SYMS", "DART_OBFUSCATION": "true"}, ["A=1", "B=two words"]),
-         "ext": ("app-ext", {}, [])}
+         "ext": ("app-ext", {}, []), "sim": ("app", {}, [])}
+SIM = {"sim"}
 
 
 def sdk_frameworks(w):
-    """the fake SDK: bin/flutter, the engine artifacts it names, and the frameworks assemble copies"""
-    f = f"{w}/frameworks"
+    """the fake SDK: bin/flutter, the engine artifacts it names, and the frameworks assemble copies (device ones in
+    frameworks/, simulator ones in frameworks-sim/)"""
+    write(f"{w}/app.c", "int kDartVmSnapshotData = 1;\n")
+    write(f"{w}/native.c", "int fake_native(void) { return 7; }\n")
+    frameworks(w, f"{w}/frameworks", "arm64-apple-ios13.0", SDK)
+    frameworks(w, f"{w}/frameworks-sim", "arm64-apple-ios13.0-simulator", SIM_SDK)
+    write(f"{w}/frameworks-sim/App.framework/flutter_assets/kernel_blob.bin", "kernel\n")
+    s = f"{w}/flutter"
+    write(f"{s}/bin/flutter", open(f"{FX}/fake/flutter").read(), 0o755)
+    e = f"{s}/bin/cache/artifacts/engine/ios-release"
+    os.makedirs(e, exist_ok=True)
+    shutil.copy("/usr/bin/true", f"{e}/gen_snapshot_arm64")  # x86sim checks it is a Linux (ELF) build
+    write(f"{e}/Flutter.xcframework/ios-arm64/dSYMs/Flutter.framework.dSYM/Contents/Resources/DWARF/Flutter", "dwarf\n")
+
+
+def frameworks(w, f, target, sdk):
+    """Flutter, App and a native-asset framework in F for TARGET (real dylibs: the build links and embeds them)"""
     for d in ("Flutter.framework/Headers", "Flutter.framework/Modules", "App.framework", "native_assets/fake_native.framework"):
         os.makedirs(f"{f}/{d}")
     shutil.copy(f"{FX}/fake/engine/Flutter.h", f"{f}/Flutter.framework/Headers/")
     shutil.copy(f"{FX}/fake/engine/module.modulemap", f"{f}/Flutter.framework/Modules/")
-    cc = ["clang", "-target", "arm64-apple-ios13.0", "-isysroot", SDK, "-fuse-ld=lld", "-mlinker-version=1167", "-dynamiclib"]
-    write(f"{w}/app.c", "int kDartVmSnapshotData = 1;\n")
-    write(f"{w}/native.c", "int fake_native(void) { return 7; }\n")
+    cc = ["clang", "-target", target, "-isysroot", sdk, "-fuse-ld=lld", "-mlinker-version=1167", "-dynamiclib"]
     for args in ([f"{FX}/fake/engine/flutter.m", "-fobjc-arc", "-fmodules", f"-I{f}/Flutter.framework/Headers", "-framework", "UIKit", "-install_name", "@rpath/Flutter.framework/Flutter", "-o", f"{f}/Flutter.framework/Flutter"],
                  ["-g", f"{w}/app.c", "-install_name", "@rpath/App.framework/App", "-o", f"{f}/App.framework/App"],
                  [f"{w}/native.c", "-install_name", "@rpath/fake_native.framework/fake_native", "-o", f"{f}/native_assets/fake_native.framework/fake_native"]):
@@ -63,12 +80,6 @@ def sdk_frameworks(w):
     for fw in ("Flutter", "App", "native_assets/fake_native"):
         n = os.path.basename(fw)
         write(f"{f}/{fw}.framework/Info.plist", plistlib.dumps({"CFBundleExecutable": n, "CFBundleIdentifier": f"io.flutter.{n}", "CFBundlePackageType": "FMWK", "MinimumOSVersion": "13.0"}, fmt=plistlib.FMT_BINARY))
-    s = f"{w}/flutter"
-    write(f"{s}/bin/flutter", open(f"{FX}/fake/flutter").read(), 0o755)
-    e = f"{s}/bin/cache/artifacts/engine/ios-release"
-    os.makedirs(e, exist_ok=True)
-    shutil.copy("/usr/bin/true", f"{e}/gen_snapshot_arm64")  # x86sim checks it is a Linux (ELF) build
-    write(f"{e}/Flutter.xcframework/ios-arm64/dSYMs/Flutter.framework.dSYM/Contents/Resources/DWARF/Flutter", "dwarf\n")
 
 
 def app(w, pods):
@@ -140,10 +151,10 @@ def load_commands(path):
     return out
 
 
-def result(w, a, log):
-    root = f"{a}/build/ios-linux/Payload"
+def result(w, a, log, sim=False):
+    root = f"{a}/build/ios-linux-sim" if sim else f"{a}/build/ios-linux/Payload"
     tree, macho, plists = [], {}, {}
-    for d, dirs, files in os.walk(root):
+    for d, dirs, files in os.walk(f"{root}/Runner.app"):
         dirs.sort()
         for n in sorted(files):
             p = os.path.join(d, n)
@@ -151,10 +162,10 @@ def result(w, a, log):
             tree.append(rel)
             lc = load_commands(p)
             if lc is not None:
-                macho[rel] = lc
+                macho[rel] = [l.replace(w, "W") for l in lc]  # (a debug Runner's rpaths name its build folder)
             if n == "Info.plist" and re.search(r"\.(app|appex)/Info.plist$", rel):
                 plists[rel] = {k: v for k, v in plistlib.load(open(p, "rb")).items() if not k.startswith("DT") and k != "BuildMachineOSBuild"}
-    argv = [l.replace(w, "W").replace(SDK, "SDK") for l in (open(log).read().splitlines() if os.path.exists(log) else [])]
+    argv = [l.replace(w, "W").replace(SDK, "SDK").replace(SIM_SDK, "SIM_SDK") for l in (open(log).read().splitlines() if os.path.exists(log) else [])]
     return {"tree": tree, "macho": macho, "plists": json.loads(json.dumps(plists, default=str)), "flutter": argv}
 
 
@@ -181,6 +192,11 @@ def main():
     os.symlink(BUNDLE, f"{h}/.config/swiftpm/swift-sdks/darwin.artifactbundle")
     os.makedirs(f"{h}/.local/share/omarchy-apple-dev")
     os.symlink(SWIFTBUILD, f"{h}/.local/share/omarchy-apple-dev/swiftbuild")
+    # rcodesign signs the simulator build (ad hoc), where `x86sim dev setup` puts it
+    rcs = shutil.which("rcodesign") or os.path.join(devrig.REAL_HOME, ".local/bin/rcodesign")
+    if os.path.isfile(rcs):
+        os.makedirs(f"{h}/.local/bin")
+        os.symlink(rcs, f"{h}/.local/bin/rcodesign")
     if pods:
         subprocess.run(["cp", "-a", "--reflink=auto", PODS, f"{h}/.local/share/omarchy-apple-dev/cocoapods"], check=True)
         write(f"{h}/.local/share/omarchy-apple-dev/cocoapods/bin/pod", f'#!/bin/sh\nexec "{a.x86sim}" tool pod "$@"\n', 0o755)
@@ -194,11 +210,15 @@ def main():
             log = f"{w}/{name}.flutter.log"
             env = devrig.private_env(h, path=f"{w}/flutter/bin:/usr/local/bin:/usr/bin:/bin", FAKE_FLUTTER_LOG=log, **{k: v.replace("SYMS", f"{w}/syms") for k, v in extra.items()})
             with open(f"{w}/{name}.log", "w") as lf:
-                rc, out = devrig.run([a.x86sim, "dev", "flutter", "build", d, *defines], env, cwd=w, timeout=900, log=lf)
-            got[name] = {"rc": rc, **result(w, d, log)}
+                sim = name in SIM
+                rc, out = devrig.run([a.x86sim, "dev", "flutter", "build", *(["--simulator"] if sim else []), d, *defines], env, cwd=w, timeout=900, log=lf)
+            got[name] = {"rc": rc, **result(w, d, log, sim)}
             if name == "options":
                 c.check("options: split debug info", os.path.isfile(f"{w}/syms/app.ios-arm64.symbols"))
-            c.check(f"{name}: Runner.ipa", os.path.isfile(f"{d}/build/ios-linux/Runner.ipa"), out[-1500:])
+            if name in SIM:
+                c.check(f"{name}: Runner.app, signed", os.path.isfile(f"{d}/build/ios-linux-sim/Runner.app/_CodeSignature/CodeResources"), out[-1500:])
+            else:
+                c.check(f"{name}: Runner.ipa", os.path.isfile(f"{d}/build/ios-linux/Runner.ipa"), out[-1500:])
             want = expect.get(name)
             if want is None:
                 c.check(f"{name}: has an expectation (--record)", a.record)

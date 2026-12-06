@@ -1,9 +1,16 @@
-//! A Flutter app built for a real iPhone on Linux (release, arm64): `flutter assemble` (Dart AOT with the Linux-hosted
-//! iOS gen_snapshot `x86sim dev setup flutter` builds, assets, the engine framework, native assets) with the flutter
-//! shims first on PATH; the Runner and its plugins as one SwiftPM package built by Swift Build (CocoaPods-only plugins
-//! through xcbuild), the app extensions as a second; actool, ibtool, the Info.plist; the bundle assembled, then
-//! <app>/build/ios-linux/Runner.ipa (unsigned: `xtool install` signs it; `x86sim dev flutter ship` for the App Store)
-//! and build/ios-linux/dSYMs.
+//! A Flutter app built on Linux, for a real iPhone or for the simulator:
+//! - device ([`build`]: release, arm64): `flutter assemble` (Dart AOT with the Linux-hosted iOS gen_snapshot `x86sim
+//!   dev setup flutter` builds, assets, the engine framework, native assets) with the flutter shims first on PATH; the
+//!   Runner and its plugins as one SwiftPM package built by Swift Build (CocoaPods-only plugins through xcbuild), the
+//!   app extensions as a second; actool, ibtool, the Info.plist; the bundle assembled, then
+//!   <app>/build/ios-linux/Runner.ipa (unsigned: `xtool install` signs it; `x86sim dev flutter ship` for the App
+//!   Store) and build/ios-linux/dSYMs.
+//! - simulator ([`build_sim`]: debug, arm64 simulator), as `flutter run` / `flutter build ios --simulator` makes it on
+//!   a Mac: the same steps against the simulator SDK, in Debug: the engine's simulator slice (Flutter.xcframework's
+//!   ios-arm64_x86_64-simulator, the JIT engine) and the app's kernel snapshot (`flutter_assets/kernel_blob.bin`) run by
+//!   the Dart VM; no gen_snapshot. Flutter runs on simulators in debug mode only. The bundle is
+//!   <app>/build/ios-linux-sim/Runner.app, ad-hoc signed. A release device build's engine (Impeller over
+//!   wide-gamut BGRA10_XR drawables) draws nothing on the simulator's Metal here: that is what this build is for.
 //!
 //! Env: FLUTTER, BUNDLE_ID, BUILD_NAME, BUILD_NUMBER, MIN_IOS (defaults: the Runner target's settings in the
 //! configuration, pubspec.yaml); FLAVOR / TARGET (`flutter build ios --flavor` / `-t`); STRIP_FRAMEWORKS (frameworks left
@@ -74,16 +81,39 @@ fn cp(args: &[&OsStr]) -> Result<()> {
     Ok(())
 }
 
-/// Builds the Flutter app in DIR (KEY=VALUE DEFINES become --dart-defines); INSTALL: then `xtool install --usb`.
-/// Returns build/ios-linux/Payload/Runner.app.
+/// Builds the Flutter app in DIR for a real iPhone (KEY=VALUE DEFINES become --dart-defines); INSTALL: then `xtool
+/// install --usb`. Returns build/ios-linux/Payload/Runner.app.
 pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<PathBuf> {
+    build_for(dir, defines, false, install, say)
+}
+
+/// Builds the Flutter app in DIR for the simulator (debug, JIT; KEY=VALUE DEFINES become --dart-defines). Returns
+/// build/ios-linux-sim/Runner.app.
+pub fn build_sim(dir: &Path, defines: &[String], say: Say) -> Result<PathBuf> {
+    build_for(dir, defines, true, false, say)
+}
+
+/// Where a build's bundle lands: build/ios-linux/Payload/Runner.app (device), build/ios-linux-sim/Runner.app (simulator)
+pub fn app_path(dir: &Path, sim: bool) -> PathBuf {
+    if sim {
+        dir.join("build/ios-linux-sim/Runner.app")
+    } else {
+        dir.join("build/ios-linux/Payload/Runner.app")
+    }
+}
+
+fn build_for(dir: &Path, defines: &[String], sim: bool, install: bool, say: Say) -> Result<PathBuf> {
     let app = std::fs::canonicalize(dir).with_context(|| dir.display().to_string())?;
     let ios = app.join("ios");
     let flutter = env("FLUTTER").map(PathBuf::from).or_else(|| crate::dev::which("flutter")).ok_or_else(|| fail("flutter is not on PATH; set FLUTTER"))?;
     let flutter_root = std::fs::canonicalize(&flutter)?.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let sdkb = crate::dev::shims::bundle();
     ensure!(sdkb.is_dir(), fail("no Darwin SDK bundle: x86sim dev setup sdk"));
-    let ios_sdk = sdkb.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+    // the SDK, Swift Build's configuration and products, the CocoaPods target, the Mach-O platform, Flutter's mode
+    let (plat, sdk_name, mode, conf_dir, ld_platform) =
+        if sim { ("iPhoneSimulator", "iphonesimulator", "Debug", "Debug-iphonesimulator", "ios-simulator") } else { ("iPhoneOS", "iphoneos", "Release", "Release-iphoneos", "ios") };
+    let ios_sdk = sdkb.join(format!("Developer/Platforms/{plat}.platform/Developer/SDKs/{plat}.sdk"));
+    ensure!(ios_sdk.is_dir(), fail(format!("no {plat} SDK in {}: x86sim dev setup sdk", sdkb.display())));
     let actool = sdkb.join("Developer/Platforms/iPhoneOS.platform/Developer/usr/bin/actool");
     let swift = crate::dev::which("swift").ok_or_else(|| fail("swift is not installed: x86sim dev setup swift"))?;
     let tc = std::fs::canonicalize(&swift)?.parent().unwrap().to_path_buf();
@@ -91,20 +121,23 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     // assemble runs rsync
     let missing: Vec<&str> = ["llvm-strip", "llvm-lipo", "llvm-otool", "llvm-install-name-tool", "llvm-ar", "rsync"].into_iter().filter(|t| crate::dev::which(t).is_none()).collect();
     ensure!(missing.is_empty(), fail(format!("missing: {} (the llvm and rsync packages; docs/BUILDING-APPS.md lists them per distribution)", missing.join(" "))));
-    let gs = std::fs::read(flutter_root.join("bin/cache/artifacts/engine/ios-release/gen_snapshot_arm64")).unwrap_or_default();
-    ensure!(gs.starts_with(b"\x7fELF"), fail("Flutter's iOS gen_snapshot is not the Linux build: x86sim dev setup flutter"));
+    // a release build compiles Dart ahead of time with gen_snapshot; a debug (simulator) one ships the kernel snapshot
+    if !sim {
+        let gs = std::fs::read(flutter_root.join("bin/cache/artifacts/engine/ios-release/gen_snapshot_arm64")).unwrap_or_default();
+        ensure!(gs.starts_with(b"\x7fELF"), fail("Flutter's iOS gen_snapshot is not the Linux build: x86sim dev setup flutter"));
+    }
 
     // the configuration and scheme (flutter build ios --flavor), then the Runner's settings in it
     let (configuration, flavor_opts) = match env("FLAVOR") {
         Some(flavor) => {
-            let (conf, scheme) = settings::flavor_configuration(&ios, &flavor)?;
+            let (conf, scheme) = settings::flavor_configuration(&ios, &flavor, mode)?;
             if scheme != flavor {
                 say(&format!("warning: FLAVOR={flavor} builds scheme {scheme}; appFlavor and flavor-scoped assets get '{scheme}'"));
             }
             let opts = vec![format!("-dFlavor={scheme}"), format!("-dConfiguration={conf}")];
             (conf, opts)
         }
-        None => ("Release".to_string(), vec![]),
+        None => (mode.to_string(), vec![]),
     };
     let st = settings::Settings::new(&ios, &configuration, "Runner")?;
     let bundle_id = env("BUNDLE_ID").unwrap_or_else(|| st.value("PRODUCT_BUNDLE_IDENTIFIER"));
@@ -140,11 +173,12 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     // Dart symbols as `flutter build --split-debug-info=DIR --obfuscate` passes them (a relative DIR is taken from
     // where the build runs)
     let mut dart_opts = vec![];
-    let split_dir = env("SPLIT_DEBUG_INFO").map(|d| crate::devlife::realpath(Path::new(&d)));
+    // (release options: a debug build keeps its Dart symbols)
+    let split_dir = env("SPLIT_DEBUG_INFO").filter(|_| !sim).map(|d| crate::devlife::realpath(Path::new(&d)));
     if let Some(d) = &split_dir {
         dart_opts.push(format!("-dSplitDebugInfo={}", d.display()));
     }
-    match env("DART_OBFUSCATION").as_deref().unwrap_or("false") {
+    match env("DART_OBFUSCATION").filter(|_| !sim).as_deref().unwrap_or("false") {
         "true" if split_dir.is_none() => bail!(fail("DART_OBFUSCATION=true needs SPLIT_DEBUG_INFO, as --obfuscate needs --split-debug-info")),
         "true" => dart_opts.push("-dDartObfuscation=true".into()),
         "false" => {}
@@ -152,11 +186,11 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     }
     let sdk_version = settings::sdk_version(&ios_sdk)?;
 
-    let out = app.join("build/ios-linux");
+    let out = app.join(if sim { "build/ios-linux-sim" } else { "build/ios-linux" });
     let (asm, shell_pkg, stage, payload) = (out.join("assemble"), out.join("shell"), out.join("stage"), out.join("Payload"));
-    let bundle = payload.join("Runner.app");
+    let bundle = if sim { out.join("Runner.app") } else { payload.join("Runner.app") };
     // everything but the Swift build directories is rebuilt from scratch
-    for d in [&asm, &stage, &payload] {
+    for d in [&asm, &stage, &payload, &out.join("Runner.app")] {
         if d.is_dir() {
             remove_tree(d)?;
         }
@@ -177,30 +211,38 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     let lim = libc::rlimit { rlim_cur: 65536, rlim_max: 65536 };
     unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
 
-    say("== 1. Flutter: Dart AOT, assets, engine framework, native assets");
+    say(if sim { "== 1. Flutter (debug, simulator): kernel snapshot, assets, the JIT engine framework, native assets" } else { "== 1. Flutter: Dart AOT, assets, engine framework, native assets" });
     let alog = out.join("assemble.log");
     let pub_get = e.cmd(&flutter).args(["pub", "get"]).current_dir(&app).stdout(Stdio::null()).stderr(std::fs::File::create(&alog)?).status()?;
     ensure!(pub_get.success(), fail(tail(&alog, 40, false)));
     let mut a = e.cmd(&flutter);
     a.current_dir(&app).arg("assemble").arg("--no-version-check").arg(format!("--output={}", asm.display()));
-    a.args(["-dTargetPlatform=ios", &format!("-dTargetFile={target}"), "-dBuildMode=release", "-dIosArchs=arm64", &format!("-dSdkRoot={}", ios_sdk.display())]);
-    a.args(["-dTrackWidgetCreation=false", "-dTreeShakeIcons=true", "-dCodesignIdentity=-"]).args(&dart_opts).args(&flavor_opts);
+    let m = mode.to_lowercase();
+    a.args(["-dTargetPlatform=ios", &format!("-dTargetFile={target}"), &format!("-dBuildMode={m}"), "-dIosArchs=arm64", &format!("-dSdkRoot={}", ios_sdk.display())]);
+    // as flutter_tools' Xcode build passes them: widget creation tracked (the inspector) and icons kept in debug
+    a.args([format!("-dTrackWidgetCreation={sim}"), format!("-dTreeShakeIcons={}", !sim), "-dCodesignIdentity=-".into()]).args(&dart_opts).args(&flavor_opts);
+    // inside an Xcode build SDKROOT is the target's SDK, which `xcrun clang` (the App.framework stub) follows
+    if sim {
+        a.env("SDKROOT", &ios_sdk);
+    }
     if !defines.is_empty() {
         use base64::Engine;
         a.arg(format!("--DartDefines={}", defines.iter().map(|d| base64::engine::general_purpose::STANDARD.encode(d)).collect::<Vec<_>>().join(",")));
     }
-    a.arg("release_ios_bundle_flutter_assets");
+    a.arg(format!("{m}_ios_bundle_flutter_assets"));
     e.run(&mut a, &alog, true, || tail(&alog, 40, false))?;
 
     say("== 2. Native: Runner and plugins as one Swift package");
-    let (line, pod_plugins) = package::shell(&app, &shell_pkg, &min_ios)?;
+    let pod_target = package::PodTarget { sdk: sdk_name, configuration: mode };
+    let (line, pod_plugins) = package::shell(&app, &shell_pkg, &min_ios, &pod_target)?;
     say(&line);
-    let pods =
-        package::pods(&app, &shell_pkg, &asm, &pod_plugins, &min_ios, &out.join("pod-plugins.log")).map_err(|err| fail(format!("{err:#}\n{}", tail(&out.join("pod-plugins.log"), 40, false))))?;
+    let pods = package::pods(&app, &shell_pkg, &asm, &pod_plugins, &min_ios, &pod_target, &out.join("pod-plugins.log"))
+        .map_err(|err| fail(format!("{err:#}\n{}", tail(&out.join("pod-plugins.log"), 40, false))))?;
     let toolset = sdkb.join("toolset-swb.json");
     let swift_build = |dir: &Path, min: &str| {
         let mut c = e.cmd(&swift);
-        c.current_dir(dir).args(["build", "--configuration", "release", "--build-system", "swiftbuild", "--triple", &format!("arm64-apple-ios{min}"), "--toolset"]).arg(&toolset);
+        let triple = format!("arm64-apple-ios{min}{}", if sim { "-simulator" } else { "" });
+        c.current_dir(dir).args(["build", "--configuration", &m, "--build-system", "swiftbuild", "--triple", &triple, "--toolset"]).arg(&toolset);
         c
     };
     let xl = |c: &mut Command, args: &[&str]| {
@@ -222,7 +264,7 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
         }
     }
     c.args(&pods.swift_args);
-    xl(&mut c, &["-rpath", "@executable_path/Frameworks", "-platform_version", "ios", &min_ios, &sdk_version]);
+    xl(&mut c, &["-rpath", "@executable_path/Frameworks", "-platform_version", ld_platform, &min_ios, &sdk_version]);
     let slog = out.join("shell-build.log");
     e.run(&mut c, &slog, false, || {
         // a transitive package that gates its target on `#if canImport(Darwin)` picks its Linux branch on this host
@@ -235,7 +277,7 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
         };
         format!("{hint}{}", tail(&slog, 40, true))
     })?;
-    let products = shell_pkg.join(".build/out/Products/Release-iphoneos");
+    let products = shell_pkg.join(".build/out/Products").join(conf_dir);
 
     say("== 2b. Extensions: the app extensions the Runner embeds (widgets and friends)");
     let ext_pkg = out.join("extensions");
@@ -244,10 +286,10 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     let names: Vec<&str> = plan.exts.iter().map(|x| x.name.as_str()).collect();
     say(&if names.is_empty() { "no embedded app extensions; nothing to build".into() } else { format!("extensions: {} (iOS {}+)", names.join(", "), plan.platform) });
     plan.warnings.iter().for_each(|w| say(w));
-    let ext_products = ext_pkg.join(".build/out/Products/Release-iphoneos");
+    let ext_products = ext_pkg.join(".build/out/Products").join(conf_dir);
     if !names.is_empty() {
         let mut c = swift_build(&ext_pkg, &plan.platform);
-        xl(&mut c, &["-platform_version", "ios", &plan.platform, &sdk_version]);
+        xl(&mut c, &["-platform_version", ld_platform, &plan.platform, &sdk_version]);
         let log = out.join("extensions-build.log");
         e.run(&mut c, &log, false, || tail(&log, 40, true))?;
     }
@@ -256,7 +298,7 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     let actool_log = out.join("actool.log");
     let catalog = |dirs: &[PathBuf], to: &Path, min: &str, partial: &Path, icon: bool| {
         let mut c = e.cmd(&actool);
-        c.args(dirs).arg("--compile").arg(to).args(["--platform", "iphoneos"]);
+        c.args(dirs).arg("--compile").arg(to).args(["--platform", sdk_name]);
         if icon && !appicon.is_empty() {
             c.args(["--app-icon", &appicon]);
         }
@@ -291,7 +333,16 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
         c.args(["--target-device", "iphone", "--target-device", "ipad", "--link"]).arg(&bundle).args(&compiled);
         e.run(&mut c, &iblog, false, || tail(&iblog, 1000, false))?;
     }
-    let keys = settings::InfoKeys { bundle_id: &bundle_id, build_name: &build_name, build_number: &build_number, min_ios: &min_ios, sdk: &ios_sdk, families: &families, configuration: &configuration };
+    let keys = settings::InfoKeys {
+        bundle_id: &bundle_id,
+        build_name: &build_name,
+        build_number: &build_number,
+        min_ios: &min_ios,
+        sdk: &ios_sdk,
+        families: &families,
+        configuration: &configuration,
+        simulator: sim,
+    };
     settings::info_plist(&ios, &ios.join("Runner/Info.plist"), &stage.join("icon.plist"), &bundle.join("Info.plist"), &keys)?;
     // the rest of the Copy Bundle Resources phase, at its project path (an X.lproj kept): storyboards are compiled
     // above, asset catalogs by actool
@@ -318,7 +369,9 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
     say("== 4. Assemble");
     let fws = bundle.join("Frameworks");
     cp(&[products.join("Runner").as_os_str(), bundle.join("Runner").as_os_str()])?;
-    e.quiet(e.cmd("strip").arg("-x").arg(bundle.join("Runner")))?;
+    if !sim {
+        e.quiet(e.cmd("strip").arg("-x").arg(bundle.join("Runner")))?;
+    }
     for b in glob_dir(&products, "", ".bundle").into_iter().filter(|b| b.is_dir()) {
         cp(&["-R".as_ref(), b.as_os_str(), bundle.as_os_str()])?;
     }
@@ -365,8 +418,15 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
         let appex = bundle.join(format!("PlugIns/{}.appex", x.name));
         std::fs::create_dir_all(&appex)?;
         cp(&[ext_products.join(&x.name).as_os_str(), appex.join(&x.name).as_os_str()])?;
-        e.quiet(e.cmd("strip").arg("-x").arg(appex.join(&x.name)))?;
+        if !sim {
+            e.quiet(e.cmd("strip").arg("-x").arg(appex.join(&x.name)))?;
+        }
         cp(&[x.info_plist.as_os_str(), appex.join("Info.plist").as_os_str()])?;
+        if sim {
+            let mut d = crate::dev::ship::dict(&appex.join("Info.plist"))?;
+            d.insert("CFBundleSupportedPlatforms".into(), plist::Value::Array(vec![plist::Value::from("iPhoneSimulator")]));
+            write_binary(&appex.join("Info.plist"), d)?;
+        }
         if !x.assets.is_empty() {
             let partial = stage.join(format!("{}-assets.plist", x.name));
             e.run(&mut catalog(&x.assets, &appex, &plan.platform, &partial, false), &actool_log, true, || tail(&actool_log, 20, false))?;
@@ -409,6 +469,15 @@ pub fn build(dir: &Path, defines: &[String], install: bool, say: Say) -> Result<
         for x in &plan.exts {
             weaken(&bundle.join(format!("PlugIns/{0}.appex/{0}", x.name)), &[])?;
         }
+    }
+    if sim {
+        // as Xcode signs a simulator build: ad hoc, the configuration's entitlements on the app (the weak-linking above
+        // changed the binaries after the linker signed them)
+        let ents: Vec<(String, PathBuf)> =
+            Some(st.value("CODE_SIGN_ENTITLEMENTS")).filter(|v| !v.is_empty()).map(|v| ios.join(v)).filter(|p| p.is_file()).map(|p| ("Runner".to_string(), p)).into_iter().collect();
+        crate::devapp::sign(&bundle, &ents).map_err(|err| fail(format!("signing {}: {err:#}", bundle.display())))?;
+        say(&format!("Built {} ({bundle_id} {build_name}+{build_number}, debug, iOS Simulator {min_ios}+{})", bundle.display(), env("FLAVOR").map(|_| format!(", {configuration}")).unwrap_or_default()));
+        return Ok(bundle);
     }
     let ipa = out.join("Runner.ipa");
     zip_tree(&out, "Payload", &ipa)?;

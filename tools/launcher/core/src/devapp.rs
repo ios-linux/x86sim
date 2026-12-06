@@ -736,7 +736,20 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     if dst.join("embedded.mobileprovision").exists() {
         notes.push("embedded.mobileprovision left in place (the simulator does not read it)".into());
     }
+    if let Some(n) = flutter_release_note(&dst) {
+        notes.push(n);
+    }
     Ok(Prepared { app: dst, kind: kind.into(), converted: true, binaries: bins, notes, ..Default::default() })
+}
+
+/// A Flutter release build (Dart compiled ahead of time: no kernel snapshot in App.framework) runs on x86Sim but its
+/// engine draws nothing yet (Impeller asks for wide-gamut BGRA10_XR drawables the Metal-to-Vulkan service does not make
+/// over an IOSurface); the simulator build is what Flutter itself runs on a simulator
+fn flutter_release_note(app: &Path) -> Option<String> {
+    let fws = app.join("Frameworks");
+    (fws.join("Flutter.framework").is_dir() && fws.join("App.framework/flutter_assets").is_dir() && !fws.join("App.framework/flutter_assets/kernel_blob.bin").exists()).then(|| {
+        "a Flutter release (device) build: its screen stays black on x86Sim; build the app for the simulator instead (x86sim dev build / dev_run in the app's folder: debug, Flutter's simulator engine, as on a Mac)".into()
+    })
 }
 
 /// Rewrites the platform keys of every bundle's Info.plist (XML or binary, kept in its format). Returns how many.
@@ -777,10 +790,12 @@ fn retag_plists(app: &Path) -> Result<usize> {
     Ok(n)
 }
 
-/// rcodesign, as build/linux-bin/codesign finds it (PATH, then ~/.cargo/bin)
+/// rcodesign, as build/linux-bin/codesign finds it (PATH, then ~/.local/bin, where `x86sim dev setup` puts it, then
+/// ~/.cargo/bin)
 fn rcodesign() -> Result<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(&h).join(".local/bin"));
         dirs.push(PathBuf::from(h).join(".cargo/bin"));
     }
     dirs.into_iter().map(|d| d.join("rcodesign")).find(|p| p.is_file()).ok_or_else(|| anyhow::anyhow!("rcodesign not found (cargo install apple-codesign): needed to re-sign the converted app"))
@@ -788,7 +803,7 @@ fn rcodesign() -> Result<PathBuf> {
 
 /// Ad-hoc signs the bundle (nested bundles too, inside out, as rcodesign does) with each binary's own entitlements:
 /// the main executable's unscoped, the others scoped by their bundle-relative path.
-fn sign(app: &Path, ents: &[(String, PathBuf)]) -> Result<()> {
+pub(crate) fn sign(app: &Path, ents: &[(String, PathBuf)]) -> Result<()> {
     let main_exe = info_value(app, "CFBundleExecutable").unwrap_or_default();
     let mut cmd = Command::new(rcodesign()?);
     cmd.arg("sign");
@@ -839,6 +854,20 @@ mod tests {
         let mut tv = macho(&[cmd(&[LC_BUILD_VERSION, 24, 3, 0, 0, 0])], 0);
         retag_thin(&mut tv).unwrap();
         assert_eq!(scan_thin(&tv).unwrap().platform, 8);
+    }
+
+    #[test]
+    fn flutter_release_builds_are_named() {
+        let d = std::env::temp_dir().join(format!("x86sim-devapp-flutter-{}", std::process::id()));
+        let assets = d.join("Frameworks/App.framework/flutter_assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(d.join("Frameworks/Flutter.framework")).unwrap();
+        assert!(flutter_release_note(&d).is_some_and(|n| n.contains("x86sim dev build")));
+        // a debug build carries its kernel snapshot: it draws
+        std::fs::write(assets.join("kernel_blob.bin"), "").unwrap();
+        assert!(flutter_release_note(&d).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(flutter_release_note(&d).is_none());
     }
 
     #[test]
