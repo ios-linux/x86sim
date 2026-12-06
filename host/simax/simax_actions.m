@@ -20,7 +20,7 @@
 id simax_find_oid(NSString* oid);
 UIResponder* simax_first_responder(void);
 NSString* simax_hex(id o);
-NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy);
+NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy, const char** missOut);
 int simax_input_privacy(id e, uint64_t t);
 
 static BOOL isa_(id o, NSString* cls) {
@@ -61,12 +61,15 @@ static NSDictionary* focus_info(NSString* expected) {
 	uint64_t rt = 0;
 	@try { rt = [r accessibilityTraits]; } @catch (id ex) { rt = 0; }
 	int privacy = simax_input_privacy(r, rt);
-	NSString* binding = expected ? simax_input_binding(r, expected, &privacy) : nil;
+	const char* bindMiss = NULL;
+	NSString* binding = expected ? simax_input_binding(r, expected, &privacy, &bindMiss) : nil;
 	if (binding) {
 		input = YES;
 		d[@"text_input"] = @YES;
 		d[@"input_binding"] = binding;
 		d[@"expected_oid"] = expected;
+	} else if (bindMiss) {
+		d[@"binding_miss"] = @(bindMiss);
 	}
 	BOOL secure = (privacy == 1);
 	if ([cls containsString:@"WKContentView"]) {
