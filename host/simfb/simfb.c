@@ -123,6 +123,7 @@ struct disp {
 	size_t npresent;
 	dispatch_source_t wd_timer;
 	bool wd_armed;
+	dispatch_source_t vs_timer;
 	IOSurfaceRef vs_s;
 	SFBSwapchainRef vs_sc;
 	uint64_t vs_t0ns, vs_last_ns;
@@ -786,12 +787,16 @@ static void vsync_fire(struct disp* D) {   // on dump_q
 	pthread_mutex_lock(&gpu_lock);
 	IOSurfaceRef s = D->vs_s; SFBSwapchainRef sc = D->vs_sc; uint64_t t0ns = D->vs_t0ns; bool avoid_sync = D->vs_avoid_sync;
 	D->vs_s = NULL; D->vs_sc = NULL; D->vs_armed = false;
+	if (!s) { pthread_mutex_unlock(&gpu_lock); return; }
 	uint64_t now = now_ns();
 	// keep the slot grid while frames keep coming; start a new one after a pause
 	D->vs_last_ns = (now - D->vs_last_ns < 2 * vs_period_ns) ? D->vs_last_ns + vs_period_ns : now;
 	if (D->vs_last_ns > now) D->vs_last_ns = now;
 	pthread_mutex_unlock(&gpu_lock);
-	if (s) { dump(sc, s, t0ns, avoid_sync); CFRelease(s); CFRelease(sc); }
+	dump(sc, s, t0ns, avoid_sync); CFRelease(s); CFRelease(sc);
+}
+static void vsync_fire_cb(void* ctx) {   // on dump_q
+	vsync_fire((struct disp*)ctx);
 }
 static void present_watchdog_sync_locked(struct disp* D);
 static void present_fire_locked(struct disp* D, size_t i, bool avoid_sync) {   // gpu_lock held: copy waiting present i (and drop it from the queue)
@@ -815,8 +820,18 @@ static void present_fire_locked(struct disp* D, size_t i, bool avoid_sync) {   /
 	if (!D->vs_armed) {
 		D->vs_armed = true;
 		uint64_t now = now_ns(), next = D->vs_last_ns + vs_period_ns;
-		if (next <= now) dispatch_async(dump_q, ^{ vsync_fire(D); });
-		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dump_q, ^{ vsync_fire(D); });
+		if (next <= now) {
+			dispatch_async_f(dump_q, D, vsync_fire_cb);
+		} else {
+			if (!D->vs_timer) {
+				D->vs_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
+				dispatch_set_context(D->vs_timer, D);
+				dispatch_source_set_event_handler_f(D->vs_timer, vsync_fire_cb);
+				dispatch_resume(D->vs_timer);
+			}
+			dispatch_source_set_timer(D->vs_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)),
+				DISPATCH_TIME_FOREVER, 1 * NSEC_PER_MSEC);
+		}
 	}
 }
 static void present_fire_ready_locked(struct disp* D) {   // in order: the oldest first, stop at the first not ready

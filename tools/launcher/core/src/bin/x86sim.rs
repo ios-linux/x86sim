@@ -33,7 +33,7 @@ struct Cli {
 }
 
 // simctl-style commands (x86sim ctl simctl) and the device settings (x86sim ctl devctl): a leading <device>
-const SIMCTL: &[&str] = &["install", "uninstall", "launch", "terminate", "get_app_container", "listapps", "push", "location", "privacy", "addmedia", "log", "io", "pidof", "spawn"];
+const SIMCTL: &[&str] = &["install", "uninstall", "launch", "terminate", "get_app_container", "listapps", "push", "location", "privacy", "addmedia", "addcontact", "log", "io", "pidof", "spawn"];
 const SETTINGS: &[&str] = &["ui", "status_bar", "statusbar", "pbcopy", "pbpaste", "pbsync", "keychain", "locale", "timezone", "fidelity", "erase", "clone"];
 // input through the SimulatorHID stand-in, in device pixels (x86sim ctl simtouch)
 const SIMTOUCH: &[&str] = &["pinch", "pan2", "home", "lock", "crown", "openurl", "app", "dismiss", "raw", "button", "shake", "rotate", "orientation", "biometric", "gamepad", "memwarn", "pointer", "gesture", "appswitcher", "standby", "trackpad"];

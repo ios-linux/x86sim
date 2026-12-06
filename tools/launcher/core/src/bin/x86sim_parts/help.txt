@@ -187,6 +187,8 @@ Apps (as xcrun simctl install/uninstall/launch)
                        app permissions without a prompt (as simctl privacy): location, location-always, calendar,
                        contacts, photos, microphone, motion, reminders, siri, camera, homekit, all
   addmedia FILE...     add photos/videos to the Photos library (as simctl addmedia)
+  addcontact GIVEN [--family NAME] [--phone NUM] [--email ADDR]
+                       add a contact to the Contacts store (CNContactStore)
   log stream [--app BUNDLEID] [--process NAME] [--match TEXT]
                        os_log of an app (relaunched; libsimshim formats os_log into a file) or of a process
   pidof BUNDLEID       pid of the running app (inside Darling)
