@@ -1014,28 +1014,57 @@ static CGRect scene_frame(UIWindow* w, long* io) {
 	return r;
 }
 
+static CGRect window_screen(UIWindow* w);
+
 static CGPoint window_origin(UIWindow* w) {
 	long io = 1;
 	CGRect r = scene_frame(w, &io);
-	if (CGRectIsNull(r)) return CGPointZero;
 	CGSize sz = w.bounds.size;
-	if (fabs(r.size.width - sz.width) < 1 && fabs(r.size.height - sz.height) < 1) return r.origin;
-	// a rotated interface: the scene's frame is in the display's own (portrait) coordinates; the window's origin is
-	// the corner that is its top left in the interface's orientation
-	if (fabs(r.size.width - sz.height) < 1 && fabs(r.size.height - sz.width) < 1) {
-		// the window's own screen (a two-screen phone's inner one), else the main screen
-		id scr = w.windowScene ? [w.windowScene valueForKey:@"screen"] : nil;
-		if (!scr) scr = ((id(*)(id, SEL))objc_msgSend)(NSClassFromString(@"UIScreen"), NSSelectorFromString(@"mainScreen"));
-		CGRect d = ((CGRect(*)(id, SEL))objc_msgSend)(scr, NSSelectorFromString(@"nativeBounds"));
-		double scale = ((CGFloat(*)(id, SEL))objc_msgSend)(scr, NSSelectorFromString(@"scale"));
-		if (scale <= 0) scale = screen_scale();
-		double W = d.size.width / scale, H = d.size.height / scale;   // the display, portrait, points
-		if (io == 4)   // UIInterfaceOrientationLandscapeLeft: home button on the left; interface x = H - (y + h)
-			return CGPointMake(H - (r.origin.y + r.size.height), r.origin.x);
-		if (io == 3)   // LandscapeRight
-			return CGPointMake(r.origin.y, W - (r.origin.x + r.size.width));
+	CGPoint origin = CGPointZero;
+	BOOL matched = NO;
+	if (!CGRectIsNull(r)) {
+		if (fabs(r.size.width - sz.width) < 1 && fabs(r.size.height - sz.height) < 1) {
+			origin = r.origin;
+			matched = YES;
+		} else if (fabs(r.size.width - sz.height) < 1 && fabs(r.size.height - sz.width) < 1) {
+			// a rotated interface: the scene's frame is in the display's own (portrait) coordinates; the window's origin is
+			// the corner that is its top left in the interface's orientation
+			// the window's own screen (a two-screen phone's inner one), else the main screen
+			id scr = w.windowScene ? [w.windowScene valueForKey:@"screen"] : nil;
+			if (!scr) scr = ((id(*)(id, SEL))objc_msgSend)(NSClassFromString(@"UIScreen"), NSSelectorFromString(@"mainScreen"));
+			CGRect d = ((CGRect(*)(id, SEL))objc_msgSend)(scr, NSSelectorFromString(@"nativeBounds"));
+			double scale = ((CGFloat(*)(id, SEL))objc_msgSend)(scr, NSSelectorFromString(@"scale"));
+			if (scale <= 0) scale = screen_scale();
+			double W = d.size.width / scale, H = d.size.height / scale;   // the display, portrait, points
+			if (io == 4) {   // UIInterfaceOrientationLandscapeLeft: home button on the left; interface x = H - (y + h)
+				origin = CGPointMake(H - (r.origin.y + r.size.height), r.origin.x);
+				matched = YES;
+			} else if (io == 3) {   // LandscapeRight
+				origin = CGPointMake(r.origin.y, W - (r.origin.x + r.size.width));
+				matched = YES;
+			}
+		}
 	}
-	return CGPointZero;
+	// ExtensionKit modal sheets (_UIHostedWindowScene: PHPicker, CNContactPicker, UIDocumentPicker) report
+	// sheet-local origin (0, 0) with height < display height. Infer display origin without double-offsetting.
+	if (fabs(origin.x) < 1 && fabs(origin.y) < 1 && w.windowScene &&
+	    [NSStringFromClass([w.windowScene class]) isEqualToString:@"_UIHostedWindowScene"]) {
+		CGRect sb = window_screen(w);
+		CGRect wb = to_screen(w, w.bounds);
+		if (sb.size.width >= 1 && sb.size.height >= 1 &&
+		    fabs(wb.origin.x) < 1 && fabs(wb.origin.y) < 1 &&
+		    sz.height > 100 && sz.height < sb.size.height - 10) {
+			if (fabs(sz.width - sb.size.width) < 1.5) {
+				// Full-width iPhone page sheet (.large or .medium detent): flush with display bottom.
+				return CGPointMake(0, sb.size.height - sz.height);
+			}
+			if (sz.width > 100 && sz.width < sb.size.width - 10) {
+				// Narrower iPad form/page sheet: centered on display.
+				return CGPointMake(floor((sb.size.width - sz.width) * 0.5), floor((sb.size.height - sz.height) * 0.5));
+			}
+		}
+	}
+	return matched ? origin : CGPointZero;
 }
 
 // A window that keeps the display's portrait coordinates while the interface is landscape (SpringBoard's
