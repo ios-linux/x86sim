@@ -68,14 +68,19 @@ jobs:
           ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || (inputs.maintained_branch || 'main') }}
           persist-credentials: false
 
+      - name: Initialize metal2vulkan submodule over HTTPS
+        run: |
+          git config --global url."https://github.com/".insteadOf git@github.com:
+          git submodule update --init --depth 1 external/metal2vulkan
+
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - name: Run launcher unit tests
+      - name: Run launcher and mtlvk unit tests
         id: compat
         run: |
-          cd tools/launcher
-          cargo test --lib
+          (cd tools/launcher && cargo test --lib && cargo check --bins)
+          (cd linux/mtlvk && cargo test --bin mtlvk)
 
   report:
     needs: [sync, compatibility-check]
