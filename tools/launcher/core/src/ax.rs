@@ -1745,7 +1745,7 @@ pub fn front_space(inst: &Instance) -> Space {
     let geo = Geometry::of(inst);
     let front = last(inst).map(|s| s.front).unwrap_or_default();
     let mut best: Option<((u8, usize), Space)> = None;
-    for (_, _, r) in answers {
+    for (_, _, r, _) in answers {
         let Ok(v) = r else { continue };
         let st = v["state"].as_str().unwrap_or("");
         if !matches!(st, "active" | "inactive") || v["error"].is_string() {
