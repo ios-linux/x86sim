@@ -62,8 +62,8 @@ Devices
                        under a name, make devices from it again (--replace: back to the saved state), run x86sim test
                        on a fresh device made from it (x86sim test --from-saved NAME ...); pool up --from NAME
                        (MCP sim_saved)
-  fidelity [fast|high] fast: a 3x iPhone drawn at 2x (fewer pixels) + Reduce Transparency and Reduce Motion; high:
-                       native scale, every effect (the scale applies at the next boot)
+  fidelity [1x|fast|high] 1x: 1x scale (same points, fast CI) + reduced effects; fast: a 3x iPhone drawn at 2x +
+                       reduced effects; high: native scale, every effect (the scale applies at the next boot)
 
 Agents (read the screen as text, act on elements; same core as the MCP server's snapshot / tap / ... tools)
   [--phone NAME] <command>   any command on a device by name / folder / path (default: x86sim.env's X86SIM_DEVICE)
