@@ -1282,6 +1282,38 @@ static void h_mach_vm_region(GuestThread &t, u32 i) {
     t.set_x(0, 0);  // KERN_SUCCESS
 }
 
+// Self-task task_for_pid / task_read_for_pid / task_inspect_for_pid:
+// Darling allocates distinct port names for TASK_FLAVOR_READ/INSPECT of current_task() (unlike mach_task_self()).
+// Dyld.framework ProcessScavenger's TaskSuspender compares `task != mach_task_self()` and calls task_suspend(task),
+// which deadlocks the calling process by suspending all its own threads including the caller. Returning *task_self
+// (with +1 send ref) matches macOS self-lookup semantics and keeps TaskSuspender on its thread_suspend(other) path.
+static void h_task_for_pid(GuestThread &t, u32 i) {
+    const uint32_t target = (uint32_t)t.x(0);
+    const int32_t pid = (int32_t)t.x(1);
+    uint32_t *out = (uint32_t *)t.x(2);
+    static auto *task_self = (unsigned *)dsym("mach_task_self_");
+    static auto *dgetpid = (int (*)())dsym("getpid");
+    static auto *mod_refs = (int (*)(unsigned, unsigned, unsigned, int))dsym("mach_port_mod_refs");
+    if (out && task_self && *task_self && dgetpid && mod_refs &&
+        pid == dgetpid() && is_self_task_port(target)) {
+        if (mod_refs(*task_self, *task_self, 0 /* MACH_PORT_RIGHT_SEND */, 1) == 0) {
+            *out = *task_self;
+            t.set_x(0, 0);  // KERN_SUCCESS
+            return;
+        }
+    }
+    h_generic(t, i);
+}
+
+// Guard against self-task suspension deadlock (e.g. task_suspend on a self read/inspect/control port).
+static void h_task_suspend(GuestThread &t, u32 i) {
+    if (is_self_task_port((uint32_t)t.x(0))) {
+        t.set_x(0, 4);  // KERN_INVALID_ARGUMENT (matches XNU on non-control read ports; avoids self-deadlock)
+        return;
+    }
+    h_generic(t, i);
+}
+
 // Special handlers that don't use g_thunks[i].native (everything else does)
 bool special_needs_native(const std::string &n) {
     static const char *own[] = {"___libkernel_init", "_pthread_create_with_workgroup_np", "__simple_dprintf", "__simple_vdprintf",
@@ -1342,6 +1374,8 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
     static const std::map<std::string, Handler> special = {
         {"____chkstk_darwin", h_noop}, {"_thread_chkstk_darwin", h_noop}, {"_geteuid", h_geteuid},
         {"_task_info", h_task_info},
+        {"_task_for_pid", h_task_for_pid}, {"_task_read_for_pid", h_task_for_pid}, {"_task_inspect_for_pid", h_task_for_pid},
+        {"_task_suspend", h_task_suspend}, {"_task_suspend2", h_task_suspend},
         {"_sys_icache_invalidate", h_icache_invalidate}, {"_sys_cache_control", h_cache_control}, {"_sys_dcache_flush", h_noop},
         {"___libkernel_init", h_libkernel_init}, {"___libkernel_platform_init", h_zero}, {"___libkernel_voucher_init", h_zero},
         {"___libkernel_init_after_boot_tasks", h_zero}, {"___libplatform_init", h_zero}, {"___pthread_init", h_zero},
