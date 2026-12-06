@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <sys/uio.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -585,10 +586,51 @@ static bool remap_prot_of(u64 a, u64 len, int *prot, bool *priv) {
     *prot = common < 0 ? 0 : common;
     return covered >= a + len;
 }
+static bool is_self_task_port(uint32_t port) {
+    if (!port) return false;
+    static auto *task_self = (unsigned *)dsym("mach_task_self_");
+    if (task_self && port == *task_self) return true;
+    static auto *pft = (int (*)(unsigned, int *))dsym("pid_for_task");
+    static auto *dgetpid = (int (*)())dsym("getpid");
+    if (!pft || !dgetpid) return false;
+    int pid = -1;
+    return pft(port, &pid) == 0 && pid == dgetpid();
+}
+
 static void h_vm_remap(GuestThread &t, u32 i) {
     u64 ints[16]; load_regs(t, ints);
     u64 sp = t.sp();
     ints[8] = GuestThread::rd<u64>(sp); ints[9] = GuestThread::rd<u64>(sp + 8); ints[10] = GuestThread::rd<uint32_t>(sp + 16);
+    // Fast-path self-task copy=TRUE remaps (e.g. Dyld.framework ProcessScavenger RemoteMap) in-process
+    // via reserve_aligned_span + mmap + process_vm_readv instead of darlingserver S2C round-trips.
+    if (is_self_task_port((uint32_t)ints[0]) && is_self_task_port((uint32_t)ints[5]) &&
+        (uint32_t)ints[7] != 0 && (ints[4] & kAnywhere) && ints[1] && ints[2] &&
+        (ints[6] & 0xfff) == 0 && ints[2] <= (64ull << 20)) {
+        const size_t req_len = (size_t)ints[2];
+        const u64 len4 = (ints[2] + 0xfff) & ~0xfffull;
+        if (const u64 a = reserve_aligned_span(ints[2], ints[3], len4)) {
+            void *p = mmap((void *)a, len4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (p == (void *)a) {
+                const pid_t lpid = (pid_t)syscall(SYS_getpid);
+                size_t copied = 0;
+                while (copied < req_len) {
+                    iovec loc{(char *)a + copied, req_len - copied};
+                    iovec rem{(void *)(ints[6] + copied), req_len - copied};
+                    const ssize_t n = process_vm_readv(lpid, &loc, 1, &rem, 1, 0);
+                    if (n <= 0) break;
+                    copied += (size_t)n;
+                }
+                if (copied == req_len) {
+                    *(u64 *)ints[1] = a;
+                    if (ints[8]) *(int32_t *)ints[8] = 3;  // VM_PROT_READ | VM_PROT_WRITE
+                    if (ints[9]) *(int32_t *)ints[9] = 7;  // VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE
+                    t.set_x(0, 0);
+                    return;
+                }
+            }
+            munmap((void *)a, len4);
+        }
+    }
     static const bool freeze = [] { const char *e = getenv("X86SIM_A64_REMAP_FREEZE"); return e && *e == '1'; }();
     const u64 src = ints[6] & ~0x3fffull, len = ((ints[6] + ints[2] + 0x3fff) & ~0x3fffull) - src;
     int prot = 0; bool priv = false;
@@ -1060,12 +1102,12 @@ static void h_geteuid(GuestThread &t, u32) {
 // dyld_sim's list (host.cpp a64_all_image_infos: the main executable first, the struct's own address set), as the
 // debugger gets it. Another task's, and every other flavor, stay Darling's.
 u64 a64_all_image_infos();
+bool a64_is_guest_exec_header(u64 lo, u64 hi);
 static void h_task_info(GuestThread &t, u32 i) {
-    static auto *task_self = (unsigned *)dsym("mach_task_self_");
     const u64 flavor = t.x(1);
     u64 *out = (u64 *)t.x(2);
     uint32_t *cnt = (uint32_t *)t.x(3);
-    if (flavor == 17 /* TASK_DYLD_INFO */ && out && cnt && *cnt >= 5 && task_self && (uint32_t)t.x(0) == *task_self) {
+    if (flavor == 17 /* TASK_DYLD_INFO */ && out && cnt && *cnt >= 5 && is_self_task_port((uint32_t)t.x(0))) {
         if (const u64 a = a64_all_image_infos()) {
             out[0] = a;    // all_image_info_addr
             out[1] = 368;  // all_image_info_size (struct dyld_all_image_infos, version 17)
@@ -1076,6 +1118,168 @@ static void h_task_info(GuestThread &t, u32 i) {
         }
     }
     h_generic(t, i);
+}
+
+// Self-task mach_vm_region / vm_region / vm_region_64 (VM_REGION_BASIC_INFO[_64]):
+// Avoids darlingserver's O(V^2) /proc/<pid>/maps scans on Linux < 6.11 when CoreSymbolication / Dyld.framework
+// walks regions (ProcessScavenger), and reports VM_PROT_READ|VM_PROT_EXECUTE for the arm64 guest main
+// executable and dyld_sim __TEXT segments (mapped PROT_READ on host) so ProcessScavenger exits early (< 2 ms).
+struct SelfVma {
+    u64 lo, hi, off;
+    uint8_t perms;  // bit 0: R, bit 1: W, bit 2: X, bit 3: shared
+};
+static int self_vma_query_procmap(u64 addr, SelfVma *out) {
+    constexpr unsigned long kProcmapQuery = 0xc0686611ul;
+    static std::atomic<int> fd{-1};
+    static std::atomic<long> fd_pid{0};
+    static std::atomic<bool> unsupported{false};
+    if (unsupported.load(std::memory_order_relaxed)) return -1;
+    const long pid = syscall(SYS_getpid);
+    int f = fd.load(std::memory_order_acquire);
+    if (f < 0 || fd_pid.load(std::memory_order_acquire) != pid) {
+        int nf = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (nf < 0) return -1;
+        fd_pid.store(pid, std::memory_order_release);
+        int old = fd.exchange(nf, std::memory_order_acq_rel);
+        if (old >= 0 && old != nf) close(old);
+        f = nf;
+    }
+    a64_procmap_query q = {};
+    q.size = sizeof q;
+    q.query_flags = 0x10;  // PROCMAP_QUERY_COVERING_OR_NEXT_VMA
+    q.query_addr = addr;
+    if (ioctl(f, kProcmapQuery, &q) != 0) {
+        if (errno == ENOENT) return 1;  // no VMA at or above addr
+        if (errno == ENOTTY || errno == EINVAL) unsupported.store(true, std::memory_order_relaxed);
+        return -1;
+    }
+    if (q.vma_start >= 0x800000000000ull) return 1;  // skip [vsyscall]
+    out->lo = q.vma_start;
+    out->hi = q.vma_end;
+    out->off = q.vma_offset;
+    out->perms = (uint8_t)(q.vma_flags & 0x0f);
+    return 0;
+}
+static int self_vma_lookup(u64 addr, SelfVma *out) {
+    if (addr >= 0x800000000000ull) return 1;
+    const int pq = self_vma_query_procmap(addr, out);
+    if (pq >= 0) return pq;
+    // Linux < 6.11 fallback: O(V) cached /proc/self/maps snapshot + O(log V) binary search.
+    static std::mutex mu;
+    static std::vector<SelfVma> cache;
+    static long cache_pid = 0;
+    static u64 last_addr = 0;
+    static std::chrono::steady_clock::time_point last_refresh{};
+    std::lock_guard<std::mutex> g(mu);
+    const long pid = syscall(SYS_getpid);
+    const auto now = std::chrono::steady_clock::now();
+    const bool stale = cache.empty() || cache_pid != pid || addr == 0 || addr < last_addr ||
+                       (now - last_refresh) > std::chrono::milliseconds(50);
+    if (stale) {
+        cache.clear();
+        if (FILE *f = fopen("/proc/self/maps", "r")) {
+            char line[512];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long lo = 0, hi = 0, off = 0;
+                char p[8] = {};
+                if (sscanf(line, "%lx-%lx %7s %lx", &lo, &hi, p, &off) != 4) continue;
+                if (lo >= 0x800000000000ul) break;
+                uint8_t perms = (p[0] == 'r' ? 1 : 0) | (p[1] == 'w' ? 2 : 0) |
+                                (p[2] == 'x' ? 4 : 0) | (p[3] == 's' ? 8 : 0);
+                cache.push_back(SelfVma{(u64)lo, (u64)hi, (u64)off, perms});
+            }
+            fclose(f);
+        }
+        cache_pid = pid;
+        last_refresh = now;
+    }
+    last_addr = addr;
+    auto it = std::lower_bound(cache.begin(), cache.end(), addr,
+                               [](const SelfVma &v, u64 a) { return v.hi <= a; });
+    if (it == cache.end()) return 1;
+    *out = *it;
+    return 0;
+}
+#pragma pack(push, 4)
+struct DarwinVmRegionBasicInfo64 {
+    int32_t protection;
+    int32_t max_protection;
+    uint32_t inheritance;
+    uint32_t shared;
+    uint32_t reserved;
+    uint64_t offset;
+    int32_t behavior;
+    uint16_t user_wired_count;
+};
+struct DarwinVmRegionBasicInfo32 {
+    int32_t protection;
+    int32_t max_protection;
+    uint32_t inheritance;
+    uint32_t shared;
+    uint32_t reserved;
+    uint32_t offset;
+    int32_t behavior;
+    uint16_t user_wired_count;
+};
+#pragma pack(pop)
+static_assert(sizeof(DarwinVmRegionBasicInfo64) == 36, "VM_REGION_BASIC_INFO_COUNT_64 == 9");
+static_assert(sizeof(DarwinVmRegionBasicInfo32) == 32, "VM_REGION_BASIC_INFO_COUNT == 8");
+
+static void h_mach_vm_region(GuestThread &t, u32 i) {
+    const uint32_t task = (uint32_t)t.x(0);
+    u64 *addrp = (u64 *)t.x(1);
+    u64 *sizep = (u64 *)t.x(2);
+    const int32_t flavor = (int32_t)t.x(3);
+    void *info = (void *)t.x(4);
+    uint32_t *cntp = (uint32_t *)t.x(5);
+    uint32_t *objp = (uint32_t *)t.x(6);
+    if (!is_self_task_port(task) || (flavor != 9 /* VM_REGION_BASIC_INFO_64 */ && flavor != 10 /* VM_REGION_BASIC_INFO */)) {
+        h_generic(t, i);
+        return;
+    }
+    if (!addrp || !sizep || !info || !cntp) {
+        t.set_x(0, 4);  // KERN_INVALID_ARGUMENT
+        return;
+    }
+    const uint32_t needed = (flavor == 9) ? 9u : 8u;
+    if (*cntp < needed) {
+        t.set_x(0, 4);  // KERN_INVALID_ARGUMENT
+        return;
+    }
+    if (objp) *objp = 0;
+    SelfVma vma = {};
+    if (self_vma_lookup(*addrp, &vma) != 0) {
+        t.set_x(0, 1);  // KERN_INVALID_ADDRESS
+        return;
+    }
+    // Match darlingserver dtape_region_prot(..., lldb_hack=true), plus expose guest arm64 __TEXT headers as RX.
+    int32_t prot = (vma.perms & 1 ? 1 : 0) | (vma.perms & 2 ? 2 : 0);
+    if ((vma.perms & 4) || a64_is_guest_exec_header(vma.lo, vma.hi)) {
+        prot = 1 | 4;  // VM_PROT_READ | VM_PROT_EXECUTE
+    }
+    const uint32_t shared = (vma.perms & 8) ? 1u : 0u;
+    const uint32_t inherit = shared ? 0u : 1u;  // VM_INHERIT_SHARE : VM_INHERIT_COPY
+    if (flavor == 9) {
+        DarwinVmRegionBasicInfo64 out = {};
+        out.protection = prot;
+        out.max_protection = 7;
+        out.inheritance = inherit;
+        out.shared = shared;
+        out.offset = vma.off;
+        memcpy(info, &out, sizeof out);
+    } else {
+        DarwinVmRegionBasicInfo32 out = {};
+        out.protection = prot;
+        out.max_protection = 7;
+        out.inheritance = inherit;
+        out.shared = shared;
+        out.offset = (uint32_t)vma.off;
+        memcpy(info, &out, sizeof out);
+    }
+    *addrp = vma.lo;
+    *sizep = vma.hi - vma.lo;
+    *cntp = needed;
+    t.set_x(0, 0);  // KERN_SUCCESS
 }
 
 // Special handlers that don't use g_thunks[i].native (everything else does)
@@ -1164,6 +1368,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_madvise", h_madvise}, {"___madvise", h_madvise}, {"_mincore", h_mincore},
         {"_mach_vm_behavior_set", h_behavior_set}, {"_vm_behavior_set", h_behavior_set},
         {"_mach_vm_deallocate", h_vm_deallocate}, {"_vm_deallocate", h_vm_deallocate}, {"___mmap", h_cachelock<h_mmap>},
+        {"_mach_vm_region", h_mach_vm_region}, {"_vm_region", h_mach_vm_region}, {"_vm_region_64", h_mach_vm_region},
         {"_mprotect", h_cachelock<h_generic>}, {"___mprotect", h_cachelock<h_generic>},
         {"_mach_vm_protect", h_cachelock<h_generic>}, {"_vm_protect", h_cachelock<h_generic>},
         {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite}, {"_mach_msg", h_mach_msg},
