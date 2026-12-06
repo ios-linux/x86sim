@@ -105,16 +105,21 @@ struct Flight {
     conn: usize,
     cb: u64,
     at: Instant,
-    summary: Summary,
+    summary: Option<Summary>,
     reported: bool,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static FLIGHT: Mutex<BTreeMap<u64, Flight>> = Mutex::new(BTreeMap::new());
 static ON: AtomicBool = AtomicBool::new(false);
+static SUMMARY_ON: AtomicBool = AtomicBool::new(false);
 
 fn secs() -> f64 {
     std::env::var("MTLVK_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0)
+}
+
+fn summary_flag(env_val: Option<&str>) -> bool {
+    env_val.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Whether late-command-buffer hang capture is enabled (`MTLVK_HANG_SECS > 0`, set by [`start`]).
@@ -123,9 +128,16 @@ pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// Whether per-command hang summary capture is enabled (`MTLVK_HANG_SUMMARY=1` while [`enabled`]).
+/// Default-off on the hot path so `cb_commit` skips scanning every command unless requested.
+#[inline]
+pub fn summary_enabled() -> bool {
+    SUMMARY_ON.load(Ordering::Relaxed)
+}
+
 /// Notes a command buffer as it is committed; the token goes to [`done`] from its completed handler.
 /// Returns `0` when hang capture is off so [`done`] skips the global lock.
-pub fn committed(conn: usize, cb: u64, summary: Summary) -> u64 {
+pub fn committed(conn: usize, cb: u64, summary: Option<Summary>) -> u64 {
     if !enabled() {
         return 0;
     }
@@ -153,9 +165,15 @@ pub fn start(device: Device) {
     let limit = secs();
     let late_on = limit > 0.0;
     ON.store(late_on, Ordering::Relaxed);
+    let summary_on = late_on && summary_flag(std::env::var("MTLVK_HANG_SUMMARY").ok().as_deref());
+    SUMMARY_ON.store(summary_on, Ordering::Relaxed);
     let limit = Duration::from_secs_f64(limit.max(0.0));
     if late_on {
-        eprintln!("mtlvk: command buffers not complete {:.1} s after commit are logged (MTLVK_HANG_SECS)", limit.as_secs_f64());
+        eprintln!(
+            "mtlvk: command buffers not complete {:.1} s after commit are logged (MTLVK_HANG_SECS; per-command summary {})",
+            limit.as_secs_f64(),
+            if summary_on { "on" } else { "off, set MTLVK_HANG_SUMMARY=1 to enable" }
+        );
     }
     let _ = std::thread::Builder::new().name("hang-watch".into()).spawn(move || {
         let mut loss_logged = false;
@@ -202,7 +220,11 @@ pub fn start(device: Device) {
                 let f = flight.get_mut(t).unwrap();
                 f.reported = true;
                 if i < 6 {
-                    eprintln!("mtlvk hang:   conn{} cb {:#x}, committed {:.1} s ago: {}", f.conn, f.cb, f.at.elapsed().as_secs_f64(), f.summary.line());
+                    let detail = f
+                        .summary
+                        .as_ref()
+                        .map_or_else(|| "(summary off; set MTLVK_HANG_SUMMARY=1)".to_string(), Summary::line);
+                    eprintln!("mtlvk hang:   conn{} cb {:#x}, committed {:.1} s ago: {detail}", f.conn, f.cb, f.at.elapsed().as_secs_f64());
                 }
             }
             if late.len() > 6 {
@@ -277,7 +299,12 @@ mod tests {
     #[test]
     fn disabled_hang_tracking_skips_flight_table() {
         assert!(!enabled());
-        let token = committed(1, 0x42, Summary::default());
+        assert!(!summary_enabled());
+        assert!(!summary_flag(None));
+        assert!(!summary_flag(Some("")));
+        assert!(!summary_flag(Some("0")));
+        assert!(summary_flag(Some("1")));
+        let token = committed(1, 0x42, Some(Summary::default()));
         assert_eq!(token, 0);
         assert!(FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         done(0, true);

@@ -492,27 +492,44 @@ struct Knobs {
     skip_pso: Option<String>,
     draw_stats: bool,
     occlusion_hack: bool,
+    /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
+    /// `MTLVK_DRAW_STATS`) is enabled; lets `cb_commit`/`render_command` skip all debug TLS lookups.
+    any_render_debug: bool,
 }
 
 static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let var = |k: &str| std::env::var(k).ok();
     let set = |k: &str| std::env::var_os(k).is_some();
     let dump_dir = var("MTLVK_DUMP_PASSES");
+    let log_passes = set("MTLVK_LOG_PASSES");
+    let dump_sampled_by = var("MTLVK_DUMP_SAMPLED_BY");
+    let skip_resolve_draws = set("MTLVK_SKIP_RESOLVE_DRAWS");
+    let skip_frag = var("MTLVK_SKIP_FRAG");
+    let skip_pso = var("MTLVK_SKIP_PSO");
+    let draw_stats = set("MTLVK_DRAW_STATS");
+    let any_render_debug = log_passes
+        || dump_dir.is_some()
+        || dump_sampled_by.is_some()
+        || skip_resolve_draws
+        || skip_frag.is_some()
+        || skip_pso.is_some()
+        || draw_stats;
     Knobs {
-        log_passes: set("MTLVK_LOG_PASSES"),
+        log_passes,
         dump_compute: dump_dir.is_some() && !set("MTLVK_DUMP_IDS") && !set("MTLVK_DUMP_RESOLVES"),
         dump_dir,
         dump_ids: var("MTLVK_DUMP_IDS").map(|l| l.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()),
         dump_resolves: set("MTLVK_DUMP_RESOLVES"),
         dump_after: var("MTLVK_DUMP_AFTER").and_then(|v| v.parse().ok()),
         dump_max: var("MTLVK_DUMP_MAX").and_then(|v| v.parse().ok()).unwrap_or(60),
-        dump_sampled_by: var("MTLVK_DUMP_SAMPLED_BY"),
+        dump_sampled_by,
         dump_replace: std::env::var_os("MTLVK_DUMP_REPLACE"),
-        skip_resolve_draws: set("MTLVK_SKIP_RESOLVE_DRAWS"),
-        skip_frag: var("MTLVK_SKIP_FRAG"),
-        skip_pso: var("MTLVK_SKIP_PSO"),
-        draw_stats: set("MTLVK_DRAW_STATS"),
+        skip_resolve_draws,
+        skip_frag,
+        skip_pso,
+        draw_stats,
         occlusion_hack: set("MTLVK_OCCLUSION_HACK"),
+        any_render_debug,
     }
 });
 
@@ -872,7 +889,147 @@ struct Proxy {
 /// A VRAM render target's surface: memfd (dev, inode, offset of the plane), bytes per row, width, height, pixel format.
 type VramKey = (u64, u64, u64, u64, u64, u64, u32);
 
-pub type Sink = Arc<dyn Fn(u32, u64, Vec<u8>) + Send + Sync>;
+/// P5-1a: dirty bounding rectangle accumulated for a VRAM proxy texture during one command buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyRegion {
+    Rect { x0: u32, y0: u32, x1: u32, y1: u32 },
+    Full,
+}
+
+impl DirtyRegion {
+    /// Unions a clamped `[x0, x1) x [y0, y1)` rectangle within `[0, w) x [0, h)` into `existing`.
+    fn union_rect(
+        existing: Option<Self>,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        w: u32,
+        h: u32,
+    ) -> Option<Self> {
+        let (x0, y0) = (x0.min(w), y0.min(h));
+        let (x1, y1) = (x1.min(w), y1.min(h));
+        if x0 >= x1 || y0 >= y1 {
+            return existing;
+        }
+        match existing {
+            Some(Self::Full) => Some(Self::Full),
+            Some(Self::Rect { x0: ax0, y0: ay0, x1: ax1, y1: ay1 }) => Some(Self::Rect {
+                x0: ax0.min(x0),
+                y0: ay0.min(y0),
+                x1: ax1.max(x1),
+                y1: ay1.max(y1),
+            }),
+            None => Some(Self::Rect { x0, y0, x1, y1 }),
+        }
+    }
+}
+
+/// Computes the clamped `(origin, size, BufferLayout)` for a VRAM proxy writeback, or `None`
+/// when the dirty region is empty. Falls back to the full texture for compressed/unknown formats,
+/// unaligned row strides, or sub-rectangles whose packed span would exceed `buf_len`.
+fn clamped_proxy_copy(
+    region: DirtyRegion,
+    w: u32,
+    h: u32,
+    bpp: u64,
+    p_offset: u64,
+    p_bpr: u64,
+    buf_len: u64,
+) -> Option<([u32; 3], [u32; 3], BufferLayout)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let full = || {
+        Some((
+            [0, 0, 0],
+            [w, h, 1],
+            BufferLayout {
+                offset: p_offset,
+                bytes_per_row: p_bpr,
+                bytes_per_image: p_bpr * u64::from(h),
+            },
+        ))
+    };
+    let DirtyRegion::Rect { mut x0, y0, x1, y1 } = region else {
+        return full();
+    };
+    let (x1, y1) = (x1.min(w), y1.min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    if bpp == 0 || p_bpr % bpp != 0 {
+        return full();
+    }
+    if bpp < 4 {
+        let px_align = (4 / bpp) as u32;
+        x0 = (x0 / px_align) * px_align;
+    }
+    let dw = x1 - x0;
+    let dh = y1 - y0;
+    let row_bytes = u64::from(dw).checked_mul(bpp)?;
+    let off = p_offset
+        .checked_add(u64::from(y0).checked_mul(p_bpr)?)?
+        .checked_add(u64::from(x0).checked_mul(bpp)?)?;
+    let span = if dh == 1 {
+        row_bytes
+    } else {
+        u64::from(dh - 1).checked_mul(p_bpr)?.checked_add(row_bytes)?
+    };
+    if p_bpr < row_bytes
+        || off % bpp.max(4) != 0
+        || off.checked_add(span).is_none_or(|end| end > buf_len)
+    {
+        return full();
+    }
+    // Single-slice 2D copy: pass bytes_per_image = 0 so right/bottom sub-rects never overflow buf_len.
+    Some((
+        [x0, y0, 0],
+        [dw, dh, 1],
+        BufferLayout {
+            offset: off,
+            bytes_per_row: p_bpr,
+            bytes_per_image: 0,
+        },
+    ))
+}
+
+/// Active render pass metadata for P5-1a scissor-bounded dirty-rect tracking on `LoadAction::Load`
+/// VRAM proxy attachments.
+#[derive(Default)]
+struct ActivePass {
+    load_proxies: Vec<u64>,
+    pass_w: u32,
+    pass_h: u32,
+    scissor: Option<(u32, u32, u32, u32)>,
+    multi_scissor: bool,
+}
+
+impl ActivePass {
+    fn effective_rect(&self) -> (u32, u32, u32, u32) {
+        if self.multi_scissor {
+            return (0, 0, self.pass_w, self.pass_h);
+        }
+        match self.scissor {
+            Some((x0, y0, x1, y1)) => (x0.min(self.pass_w), y0.min(self.pass_h), x1.min(self.pass_w), y1.min(self.pass_h)),
+            None => (0, 0, self.pass_w, self.pass_h),
+        }
+    }
+}
+
+/// Stack-encodes an `EV_CB_DONE` 32-byte payload without heap allocation.
+#[inline]
+fn encode_cb_done(id: u64, status: u32, err: u32, start: f64, end: f64) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0..8].copy_from_slice(&id.to_le_bytes());
+    buf[8..12].copy_from_slice(&status.to_le_bytes());
+    buf[12..16].copy_from_slice(&err.to_le_bytes());
+    buf[16..24].copy_from_slice(&start.to_le_bytes());
+    buf[24..32].copy_from_slice(&end.to_le_bytes());
+    buf
+}
+
+pub type Sink = Arc<dyn Fn(u32, u64, &[u8]) + Send + Sync>;
 
 #[cfg(feature = "surface-diag")]
 #[derive(Default)]
@@ -1023,6 +1180,12 @@ pub struct State {
     last_helper_cb: Option<CommandBuffer>,
     /// Mirror-backed guest buffer IDs read by in-flight async `tex_new_buf` seeds (cleared when helper drains).
     helper_read_bufs: Vec<u64>,
+    /// P5-2: texture IDs (and proxy roots) written by un-awaited async helper blits.
+    helper_written_tex: Vec<u64>,
+    /// P5-2: shared VRAM keys written by un-awaited async helper blits (`tex_new_buf` seeds / `tex_replace`).
+    helper_written_vram: Vec<VramKey>,
+    /// P5-2: backing buffer IDs whose textures were written by un-awaited async helper blits.
+    helper_written_bufs: Vec<u64>,
     out: Sink,
     pub log: bool,
     /// x86Sim: library bytes (by library id) and (library id, name) by function id, kept so that a refused
@@ -1047,7 +1210,7 @@ pub struct State {
     broker_views_created: u64,
     broker_planes: IdMap<Arc<surface::BrokerPlane>>,
     buf_keys: IdMap<(u64, u64, u64)>,
-    written: RefCell<std::collections::BTreeSet<u64>>,
+    written: RefCell<std::collections::BTreeMap<u64, DirtyRegion>>,
     stats_seen: u32,
     /// x86Sim RAM 2: what each buffer/texture id is and roughly how many bytes of its own memory it holds
     /// ([`Kind`]), for the `mtlvk stats:` line.
@@ -1301,6 +1464,9 @@ impl State {
             queue_helper_epoch: IdMap::default(),
             last_helper_cb: None,
             helper_read_bufs: Vec::new(),
+            helper_written_tex: Vec::new(),
+            helper_written_vram: Vec::new(),
+            helper_written_bufs: Vec::new(),
             out,
             log: std::env::var_os("MTLVK_LOG").is_some(),
             lib_bytes: IdMap::default(),
@@ -1324,12 +1490,26 @@ impl State {
         })
     }
 
-    /// x86Sim: note that a command writes texture `id` (a proxied one is copied back at the end of the command
-    /// buffer).
+    /// x86Sim: note that a command writes texture `id` (full extent; copied back at CB end).
     fn mark(&self, id: u64) {
         let id = *self.proxy_views.get(&id).unwrap_or(&id);
         if self.proxies.contains_key(&id) {
-            self.written.borrow_mut().insert(id);
+            self.written.borrow_mut().insert(id, DirtyRegion::Full);
+        }
+    }
+
+    /// P5-1a: note that a command writes `[x0, x1) x [y0, y1)` of texture `id` (clamped to extent).
+    fn mark_rect(&self, id: u64, x0: u32, y0: u32, x1: u32, y1: u32) {
+        let id = *self.proxy_views.get(&id).unwrap_or(&id);
+        if !self.proxies.contains_key(&id) {
+            return;
+        }
+        let Ok(t) = self.tex(id) else { return };
+        let (w, h) = (t.descriptor().width, t.descriptor().height);
+        let mut written = self.written.borrow_mut();
+        let existing = written.get(&id).copied();
+        if let Some(merged) = DirtyRegion::union_rect(existing, x0, y0, x1, y1, w, h) {
+            written.insert(id, merged);
         }
     }
 
@@ -1519,9 +1699,8 @@ impl State {
                 let (queue, cb) = (r.u64(), r.u64());
                 if let Err(e) = self.cb_commit(queue, cb, &mut r) {
                     eprintln!("mtlvk: command buffer {cb:#x}: {e}");
-                    let mut ev = Wr::default();
-                    ev.u64(cb).u32(5).u32(1).f64(0.0).f64(0.0);
-                    (self.out)(EV_CB_DONE, 0, ev.0);
+                    let ev = encode_cb_done(cb, 5, 1, 0.0, 0.0);
+                    (self.out)(EV_CB_DONE, 0, &ev);
                 }
                 None
             }
@@ -2208,6 +2387,7 @@ impl State {
                         s.helper_blit_async(has_mirror.then_some(buf), |e| {
                             e.copy_from_buffer(&b, layout, [w, h, 1], &v, place(0, 0, [0; 3]))
                         })?;
+                        s.note_helper_tex_write(id, key, None);
                         Ok(v)
                     })
                 }
@@ -2283,6 +2463,11 @@ impl State {
         let root = *self.proxy_views.get(&parent).unwrap_or(&parent);
         if self.proxies.contains_key(&root) {
             self.proxy_views.insert(id, root);
+        }
+        if self.helper_written_tex.contains(&parent) || self.helper_written_tex.contains(&root) {
+            if !self.helper_written_tex.contains(&id) {
+                self.helper_written_tex.push(id);
+            }
         }
         let pf = PixelFormat::try_from(pf).map_err(err("pixel format"))?;
         let tt = TextureType::try_from(ttype).map_err(err("texture type"))?;
@@ -2515,12 +2700,56 @@ impl State {
             }
         }
         self.helper_read_bufs.clear();
+        self.helper_written_tex.clear();
+        self.helper_written_vram.clear();
+        self.helper_written_bufs.clear();
         Ok(())
     }
 
     /// Drains pending async helper blits only if `buf_id` was read by an un-awaited `tex_new_buf` seed.
     fn drain_helper_if_reading(&mut self, buf_id: u64) -> Res<()> {
         if self.helper_read_bufs.contains(&buf_id) {
+            self.drain_helper()?;
+        }
+        Ok(())
+    }
+
+    /// P5-2: notes that an un-awaited async helper blit wrote texture `id` (and any shared VRAM
+    /// key or backing buffer aliases).
+    fn note_helper_tex_write(&mut self, id: u64, vram_key: Option<VramKey>, backing_buf: Option<u64>) {
+        let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
+        if !self.helper_written_tex.contains(&id) {
+            self.helper_written_tex.push(id);
+        }
+        if proxy_id != id && !self.helper_written_tex.contains(&proxy_id) {
+            self.helper_written_tex.push(proxy_id);
+        }
+        if let Some(k) = vram_key.or_else(|| self.proxy_keys.get(&proxy_id).copied()) {
+            if !self.helper_written_vram.contains(&k) {
+                self.helper_written_vram.push(k);
+            }
+        }
+        if let Some(b) = backing_buf {
+            if !self.helper_written_bufs.contains(&b) {
+                self.helper_written_bufs.push(b);
+            }
+        }
+    }
+
+    /// P5-2: drains pending async helper blits only when texture `id` (or a proxy/view/shared-VRAM/
+    /// backing-buffer alias) has an un-awaited helper write in flight.
+    fn drain_helper_if_tex(&mut self, id: u64) -> Res<()> {
+        if self.last_helper_cb.is_none() {
+            return Ok(());
+        }
+        let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
+        let vram_hit = self.proxy_keys.get(&proxy_id).is_some_and(|k| self.helper_written_vram.contains(k));
+        let buf_hit = self.sync.backing_buf(id).is_some_and(|b| self.helper_written_bufs.contains(&b));
+        if self.helper_written_tex.contains(&id)
+            || self.helper_written_tex.contains(&proxy_id)
+            || vram_hit
+            || buf_hit
+        {
             self.drain_helper()?;
         }
         Ok(())
@@ -2566,6 +2795,9 @@ impl State {
         // FIFO on `self.helper` guarantees every earlier async helper blit has also completed.
         self.last_helper_cb = None;
         self.helper_read_bufs.clear();
+        self.helper_written_tex.clear();
+        self.helper_written_vram.clear();
+        self.helper_written_bufs.clear();
         Ok(())
     }
 
@@ -2583,7 +2815,7 @@ impl State {
         }
         let t = self.tex(id)?.clone();
         if t.descriptor().storage_mode != StorageMode::Private {
-            self.drain_helper()?;
+            self.drain_helper_if_tex(id)?;
         }
         if let Some(dir) = &KNOBS.dump_replace {
             let n = format!("{}/{id:x}-f{}-{}x{}-bpr{bpr}-l{level}.raw", dir.to_string_lossy(), t.descriptor().pixel_format.as_raw(), region.size[0], region.size[1]);
@@ -2607,7 +2839,11 @@ impl State {
                 if needs_sync {
                     self.helper_blit(|enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
                 } else {
-                    self.helper_blit_async(None, |enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
+                    let r = self.helper_blit_async(None, |enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)));
+                    if r.is_ok() {
+                        self.note_helper_tex_write(id, None, backing_buf);
+                    }
+                    r
                 }
             }
         };
@@ -2684,7 +2920,7 @@ impl State {
                 m.to_gpu();
             }
         }
-        self.drain_helper()?;
+        self.drain_helper_if_tex(id)?;
         let t = self.tex(id)?.clone();
         let mut out = vec![0u8; len as usize];
         match t.get_bytes(&mut out, bpr, bpi, region, level, slice) {
@@ -2723,11 +2959,13 @@ impl State {
         // after the pass (in this command buffer) and written to <dir> when it completes (MTLVK_DUMP_MAX command
         // buffers with render passes, default 60)
         let dump_dir = KNOBS.dump_dir.as_deref();
+        let render_debug = KNOBS.any_render_debug;
         let mut dump_targets: Vec<(Texture, u64)> = Vec::new();
         let mut dumps: Vec<(String, Buffer)> = Vec::new();
         let mut npass = 0u32;
+        let mut active_pass = ActivePass::default();
         let hang_on = crate::hang::enabled();
-        let mut sum = crate::hang::Summary::default();
+        let mut sum = crate::hang::summary_enabled().then(crate::hang::Summary::default);
         let track_mirrors = !self.mirrors.is_empty();
         if track_mirrors {
             self.cb_access.clear();
@@ -2738,8 +2976,8 @@ impl State {
             if r.short {
                 return Err("truncated command".into());
             }
-            if hang_on {
-                self.summarize(&mut sum, kind, body);
+            if let Some(s) = &mut sum {
+                self.summarize(s, kind, body);
             }
             if track_mirrors {
                 self.sync.record_command(&mut self.cb_access, kind, body);
@@ -2796,37 +3034,43 @@ impl State {
                 }
                 C_RENDER_PASS => {
                     enc.end()?;
-                    let pass = self.pass(&mut c)?;
-                    let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
-                    let wanted =
-                        KNOBS.dump_ids.as_ref().is_none_or(|ids| LAST_PASS_IDS.with(|v| v.borrow().iter().any(|t| ids.contains(t)))) && (!KNOBS.dump_resolves || resolves) && KNOBS.dump_started();
-                    if dump_dir.is_some() && wanted {
-                        dump_targets = pass
-                            .color_attachments
-                            .iter()
-                            .filter_map(|a| match &a.resolve_texture {
-                                Some(r) => Some((r.clone(), a.resolve_level as u64)),
-                                None => a.texture.clone().map(|t| (t, a.level as u64)),
-                            })
-                            .collect();
+                    let (pass, ap) = self.pass(&mut c, render_debug)?;
+                    active_pass = ap;
+                    if render_debug {
+                        let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
+                        let wanted =
+                            KNOBS.dump_ids.as_ref().is_none_or(|ids| LAST_PASS_IDS.with(|v| v.borrow().iter().any(|t| ids.contains(t)))) && (!KNOBS.dump_resolves || resolves) && KNOBS.dump_started();
+                        if dump_dir.is_some() && wanted {
+                            dump_targets = pass
+                                .color_attachments
+                                .iter()
+                                .filter_map(|a| match &a.resolve_texture {
+                                    Some(r) => Some((r.clone(), a.resolve_level as u64)),
+                                    None => a.texture.clone().map(|t| (t, a.level as u64)),
+                                })
+                                .collect();
+                        }
+                        SKIP_PASS_RESOLVES.with(|c| c.set(resolves));
+                        SKIP_PASS.with(|c| c.set(KNOBS.skip_resolve_draws && resolves));
                     }
                     self.skip_draws.set(false);
-                    SKIP_PASS_RESOLVES.with(|c| c.set(resolves));
-                    SKIP_PASS.with(|c| c.set(KNOBS.skip_resolve_draws && resolves));
                     enc = Enc::Render(Box::new(cb.render_command_encoder(&pass).map_err(err("render encoder"))?));
                 }
                 C_RE_END => {
                     enc.end()?;
-                    SAMPLED_MATCH.with(|c| c.set(false));
-                    let sampled: Vec<(Texture, u64)> = SAMPLED.with(|v| v.borrow_mut().drain(..).collect());
-                    if !sampled.is_empty() && dump_dir.is_some() && KNOBS.dump_started() {
-                        dump_targets.extend(sampled);
-                    }
-                    if let Some(dir) = dump_dir {
-                        if DUMPED.load(std::sync::atomic::Ordering::Relaxed) < KNOBS.dump_max && !dump_targets.is_empty() {
-                            self.dump_now(&cb, &mut dump_targets, &mut dumps, dir, id, npass, "p")?;
+                    active_pass.load_proxies.clear();
+                    if render_debug {
+                        SAMPLED_MATCH.with(|c| c.set(false));
+                        let sampled: Vec<(Texture, u64)> = SAMPLED.with(|v| v.borrow_mut().drain(..).collect());
+                        if !sampled.is_empty() && dump_dir.is_some() && KNOBS.dump_started() {
+                            dump_targets.extend(sampled);
                         }
-                        npass += 1;
+                        if let Some(dir) = dump_dir {
+                            if DUMPED.load(std::sync::atomic::Ordering::Relaxed) < KNOBS.dump_max && !dump_targets.is_empty() {
+                                self.dump_now(&cb, &mut dump_targets, &mut dumps, dir, id, npass, "p")?;
+                            }
+                            npass += 1;
+                        }
                     }
                 }
                 // Every render encoder command (C_RE_END, matched above, ends one), as the compute range.
@@ -2834,7 +3078,8 @@ impl State {
                     let Enc::Render(re) = &mut enc else {
                         return Err(format!("render command {kind} outside a render encoder"));
                     };
-                    self.render_command(re, kind, &mut c).map_err(|e| format!("render command {kind}: {e}"))?;
+                    self.render_command(re, kind, &mut c, &mut active_pass, render_debug)
+                        .map_err(|e| format!("render command {kind}: {e}"))?;
                 }
                 C_SIGNAL | C_WAIT => {
                     enc.end()?;
@@ -2854,14 +3099,34 @@ impl State {
         #[cfg(feature = "surface-diag")]
         let mut writebacks = self.surface_diag.as_ref().map(|_| ProxyBlits::default());
         if !written.is_empty() {
-            sum.proxy_copies = written.len();
-            let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
-            let mut r = Ok(());
-            for id in written {
+            let mut planned = Vec::with_capacity(written.len());
+            for (id, region) in written {
                 if let (Some(p), Ok(v)) = (self.proxies.get(&id), self.tex(id)) {
-                    let (w, h) = (v.descriptor().width, v.descriptor().height);
-                    let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
-                    let copy = be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back"));
+                    let desc = v.descriptor();
+                    let bpp = uncompressed_bpp(desc.pixel_format);
+                    if let Some((origin, size, layout)) = clamped_proxy_copy(
+                        region,
+                        desc.width,
+                        desc.height,
+                        bpp,
+                        p.offset,
+                        p.bpr,
+                        p.buf.length(),
+                    ) {
+                        planned.push((v, p, origin, size, layout));
+                    }
+                }
+            }
+            if !planned.is_empty() {
+                if let Some(s) = &mut sum {
+                    s.proxy_copies = planned.len();
+                }
+                let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+                let mut r = Ok(());
+                for (v, p, origin, size, layout) in planned {
+                    let copy = be
+                        .copy_from_texture_to_buffer(v, place(0, 0, origin), size, &p.buf, layout)
+                        .map_err(err("copy back"));
                     r = r.and(copy);
                     #[cfg(feature = "surface-diag")]
                     if let Some(diag) = &mut writebacks {
@@ -2869,9 +3134,9 @@ impl State {
                         diag.record(v);
                     }
                 }
+                be.end_encoding();
+                r?;
             }
-            be.end_encoding();
-            r?;
         }
         // x86Sim: selective mirror sync — copy to_gpu only for (ReadSet ∪ WriteSet ∪ exposed) and to_host
         // only for (WriteSet ∪ exposed), skipping untouched mirrors and read-only to_host copies.
@@ -2893,13 +3158,14 @@ impl State {
         let out = self.out.clone();
         let t_commit = (*TIMING).then(|| std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new()));
         let t_commit2 = t_commit.clone();
-        let token = hang_on.then(|| std::sync::Arc::new(std::sync::OnceLock::<u64>::new()));
-        let token2 = token.clone();
+        // Noted before add_completed_handler/commit: avoids per-CB Arc<OnceLock<u64>> allocation;
+        // cleaned up on error paths below if either call fails.
+        let token = if hang_on { crate::hang::committed(self.conn, id, sum) } else { 0 };
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
             drop(flight);
-            if let Some(t) = token2.as_ref().and_then(|l| l.get().copied()) {
-                crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
+            if token != 0 {
+                crate::hang::done(token, matches!(cb.status(), CommandBufferStatus::Completed));
             }
             if let Some(t_recv) = t_recv {
                 let now = std::time::Instant::now();
@@ -2917,21 +3183,22 @@ impl State {
                 m.to_host();
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
-            let mut w = Wr::default();
-            w.u64(id).u32(if ok { 4 } else { 5 }).u32(if ok { 0 } else { 1 }).f64(cb.gpu_start_time() as f64 / 1e9).f64(cb.gpu_end_time() as f64 / 1e9);
-            out(EV_CB_DONE, 0, w.0);
+            let ev = encode_cb_done(
+                id,
+                if ok { 4 } else { 5 },
+                if ok { 0 } else { 1 },
+                cb.gpu_start_time() as f64 / 1e9,
+                cb.gpu_end_time() as f64 / 1e9,
+            );
+            out(EV_CB_DONE, 0, &ev);
         })
+        .inspect_err(|_| crate::hang::done(token, false))
         .map_err(err("completed handler"))?;
         if let Some(tc) = &t_commit {
             let _ = tc.set(std::time::Instant::now());
         }
-        // noted before the commit: the completed handler can run before commit() returns
-        let t = if hang_on { crate::hang::committed(self.conn, id, sum) } else { 0 };
-        if let Some(tok) = &token {
-            let _ = tok.set(t);
-        }
         // a commit that fails runs no handler: its entry goes now
-        cb.commit().inspect_err(|_| crate::hang::done(t, false)).map_err(err("commit"))?;
+        cb.commit().inspect_err(|_| crate::hang::done(token, false)).map_err(err("commit"))?;
         #[cfg(feature = "surface-diag")]
         if let (Some(diag), Some(blits)) = (&mut self.surface_diag, writebacks) {
             diag.writeback.count += blits.count;
@@ -3088,7 +3355,11 @@ impl State {
                     eprintln!("mtlvk: blit buffer {s:#x} -> texture {d:#x} slice {slice} level {level}");
                 }
                 let origin = origin3(c.u64(), c.u64(), c.u64());
-                self.mark(d);
+                if level == 0 && slice == 0 {
+                    self.mark_rect(d, origin[0], origin[1], origin[0].saturating_add(size[0]), origin[1].saturating_add(size[1]));
+                } else {
+                    self.mark(d);
+                }
                 let layout = BufferLayout { offset: so, bytes_per_row: bpr, bytes_per_image: bpi };
                 enc.copy_from_buffer(self.buf(s)?, layout, size, self.tex(d)?, place(slice, level, origin)).map_err(err("copy buffer to texture"))?;
             }
@@ -3112,7 +3383,11 @@ impl State {
                 }
                 let (ds, dl) = (c.u32() as u64, c.u32() as u64);
                 let dor = origin3(c.u64(), c.u64(), c.u64());
-                self.mark(d);
+                if dl == 0 && ds == 0 {
+                    self.mark_rect(d, dor[0], dor[1], dor[0].saturating_add(size[0]), dor[1].saturating_add(size[1]));
+                } else {
+                    self.mark(d);
+                }
                 enc.copy_from_texture(self.tex(s)?, place(ss, sl, so), size, self.tex(d)?, place(ds, dl, dor)).map_err(err("copy texture"))?;
             }
             C_FILL => {
@@ -3248,45 +3523,58 @@ impl State {
         }
     }
 
-    fn render_command(&self, enc: &mut RenderCommandEncoder, kind: u32, c: &mut Rd) -> Res<()> {
+    fn render_command(
+        &self,
+        enc: &mut RenderCommandEncoder,
+        kind: u32,
+        c: &mut Rd,
+        active_pass: &mut ActivePass,
+        render_debug: bool,
+    ) -> Res<()> {
         let e = |e: metal2vulkan_runtime::Error| e.to_string();
         match kind {
             C_RE_PIPELINE => {
                 let id = c.u64();
                 let failed = matches!(self.objs.get(&id), Some(Obj::RpsFailed));
-                if KNOBS.log_passes {
-                    eprintln!("mtlvk:   pipeline {id:#x}{}", if failed { " (failed: draws skipped)" } else { "" });
-                }
-                if let Some(want) = &KNOBS.dump_sampled_by {
-                    let m = PIPE_NAMES.with(|p| p.borrow().get(&id).is_some_and(|n| n == want));
-                    SAMPLED_MATCH.with(|c| c.set(m));
-                }
-                let skip_named =
-                    SKIP_PASS_RESOLVES.with(|c| c.get()) && KNOBS.skip_frag.as_ref().is_some_and(|l| PIPE_NAMES.with(|p| p.borrow().get(&id).is_some_and(|n| l.split(',').any(|x| x == n))));
-                // x86Sim perf: MTLVK_SKIP_PSO=a,b skips the draws of pipelines whose name ("vertex/fragment")
-                // holds any of them (what a pipeline costs the GPU, by leaving it out); MTLVK_DRAW_STATS=1
-                // counts draws by pipeline name
-                let mut skip_pso = false;
-                if KNOBS.skip_pso.is_some() || KNOBS.draw_stats {
-                    let name: &str = self.pso_names.get(&id).map_or("?", |s| s);
-                    skip_pso = KNOBS.skip_pso.as_ref().is_some_and(|l| l.split(',').any(|x| !x.is_empty() && name.contains(x)));
-                    if KNOBS.draw_stats {
-                        CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
+                if render_debug {
+                    if KNOBS.log_passes {
+                        eprintln!("mtlvk:   pipeline {id:#x}{}", if failed { " (failed: draws skipped)" } else { "" });
                     }
+                    if let Some(want) = &KNOBS.dump_sampled_by {
+                        let m = PIPE_NAMES.with(|p| p.borrow().get(&id).is_some_and(|n| n == want));
+                        SAMPLED_MATCH.with(|c| c.set(m));
+                    }
+                    let skip_named = SKIP_PASS_RESOLVES.with(|c| c.get())
+                        && KNOBS.skip_frag.as_ref().is_some_and(|l| PIPE_NAMES.with(|p| p.borrow().get(&id).is_some_and(|n| l.split(',').any(|x| x == n))));
+                    // x86Sim perf: MTLVK_SKIP_PSO=a,b skips the draws of pipelines whose name ("vertex/fragment")
+                    // holds any of them (what a pipeline costs the GPU, by leaving it out); MTLVK_DRAW_STATS=1
+                    // counts draws by pipeline name
+                    let mut skip_pso = false;
+                    if KNOBS.skip_pso.is_some() || KNOBS.draw_stats {
+                        let name: &str = self.pso_names.get(&id).map_or("?", |s| s);
+                        skip_pso = KNOBS.skip_pso.as_ref().is_some_and(|l| l.split(',').any(|x| !x.is_empty() && name.contains(x)));
+                        if KNOBS.draw_stats {
+                            CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
+                        }
+                    }
+                    self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
+                } else {
+                    self.skip_draws.set(failed);
                 }
-                self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
                 if !failed {
                     enc.set_render_pipeline_state(self.rps(id)?).map_err(e)?;
                 }
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
-                bound_set(KNOBS.dump_sampled_by.is_some(), stage, index, b, off);
-                if KNOBS.log_passes {
-                    eprintln!("mtlvk:   buffer {b:#x} +{off} stage {stage} index {index}");
+                if render_debug {
+                    bound_set(KNOBS.dump_sampled_by.is_some(), stage, index, b, off);
+                    if KNOBS.log_passes {
+                        eprintln!("mtlvk:   buffer {b:#x} +{off} stage {stage} index {index}");
+                    }
                 }
                 let b = if b == 0 { None } else { Some(self.buf(b)?) };
-                if SAMPLED_MATCH.with(|c| c.get()) {
+                if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     if let Some(Some(p)) = b.map(|b| b.contents()) {
                         let n = 64.min(b.map(|b| b.length()).unwrap_or(0).saturating_sub(off)) as usize;
                         let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize) as *const u8, n) };
@@ -3299,33 +3587,38 @@ impl State {
             }
             C_RE_BUFFER_OFFSET => {
                 let (off, stage, index) = (c.u64(), c.u32(), c.u32());
-                bound_offset(KNOBS.dump_sampled_by.is_some(), stage, index, off);
-                if KNOBS.log_passes {
-                    eprintln!("mtlvk:   buffer offset +{off} stage {stage} index {index}");
+                if render_debug {
+                    bound_offset(KNOBS.dump_sampled_by.is_some(), stage, index, off);
+                    if KNOBS.log_passes {
+                        eprintln!("mtlvk:   buffer offset +{off} stage {stage} index {index}");
+                    }
                 }
                 if stage == 0 { enc.set_vertex_buffer_offset(off, index) } else { enc.set_fragment_buffer_offset(off, index) }.map_err(e)?;
             }
             C_RE_BYTES => {
                 let (stage, index, len, _) = (c.u32(), c.u32(), c.u32(), c.u32());
                 let bytes = c.bytes(len as usize);
-                if SAMPLED_MATCH.with(|c| c.get()) {
+                if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     eprintln!("mtlvk:   stage {stage} bytes {index}: {:02x?}", &bytes[..bytes.len().min(64)]);
                 }
                 if stage == 0 { enc.set_vertex_bytes(bytes, index) } else { enc.set_fragment_bytes(bytes, index) }.map_err(e)?;
             }
             C_RE_TEXTURE => {
-                let (t, stage, index) = (c.u64(), c.u32(), c.u32());
-                if KNOBS.log_passes {
-                    let dims = if t == 0 {
+                let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
+                if render_debug && KNOBS.log_passes {
+                    let dims = if tid == 0 {
                         String::new()
                     } else {
-                        self.tex(t).map(|x| format!(" {}x{} f{}", x.descriptor().width, x.descriptor().height, x.descriptor().pixel_format.as_raw())).unwrap_or_default()
+                        self.tex(tid).map(|x| format!(" {}x{} f{}", x.descriptor().width, x.descriptor().height, x.descriptor().pixel_format.as_raw())).unwrap_or_default()
                     };
-                    eprintln!("mtlvk:   texture {t:#x} stage {stage} index {index}{dims}");
+                    eprintln!("mtlvk:   texture {tid:#x} stage {stage} index {index}{dims}");
                 }
-                let t = if t == 0 { None } else { Some(self.tex(t)?) };
+                let t = if tid == 0 { None } else { Some(self.tex(tid)?) };
                 if let Some(t) = t {
-                    if SAMPLED_MATCH.with(|c| c.get()) {
+                    if compute_texture_is_writable(t.descriptor().usage) {
+                        self.mark(tid);
+                    }
+                    if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                         SAMPLED.with(|v| v.borrow_mut().push((t.clone(), 0)));
                     }
                 }
@@ -3348,6 +3641,12 @@ impl State {
             }
             C_RE_SCISSOR => {
                 let s = ScissorRect { x: c.u64(), y: c.u64(), width: c.u64(), height: c.u64() };
+                active_pass.multi_scissor = false;
+                let x0 = u32::try_from(s.x).unwrap_or(u32::MAX);
+                let y0 = u32::try_from(s.y).unwrap_or(u32::MAX);
+                let x1 = u32::try_from(s.x.saturating_add(s.width)).unwrap_or(u32::MAX);
+                let y1 = u32::try_from(s.y.saturating_add(s.height)).unwrap_or(u32::MAX);
+                active_pass.scissor = Some((x0, y0, x1, y1));
                 enc.set_scissor_rect(s);
             }
             C_RE_VIEWPORTS => {
@@ -3360,6 +3659,18 @@ impl State {
                 let n = c.u32() as usize;
                 c.u32();
                 let rs: Vec<ScissorRect> = (0..n.min(16)).map(|_| ScissorRect { x: c.u64(), y: c.u64(), width: c.u64(), height: c.u64() }).collect();
+                if rs.len() == 1 {
+                    let s = rs[0];
+                    active_pass.multi_scissor = false;
+                    let x0 = u32::try_from(s.x).unwrap_or(u32::MAX);
+                    let y0 = u32::try_from(s.y).unwrap_or(u32::MAX);
+                    let x1 = u32::try_from(s.x.saturating_add(s.width)).unwrap_or(u32::MAX);
+                    let y1 = u32::try_from(s.y.saturating_add(s.height)).unwrap_or(u32::MAX);
+                    active_pass.scissor = Some((x0, y0, x1, y1));
+                } else {
+                    active_pass.multi_scissor = true;
+                    active_pass.scissor = None;
+                }
                 enc.set_scissor_rects(&rs).map_err(e)?;
             }
             C_RE_CULL => enc.set_cull_mode(CullMode::try_from(c.u32()).map_err(err("cull mode"))?),
@@ -3385,35 +3696,49 @@ impl State {
             }
             C_RE_DRAW => {
                 let (p, start, count, inst, base) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
-                if KNOBS.log_passes {
-                    eprintln!("mtlvk:   draw {count} vertices x{inst}{}", if self.skip_draws.get() { " skipped" } else { "" });
-                }
-                if SAMPLED_MATCH.with(|c| c.get()) {
-                    let bound: Vec<((u32, u32), (u64, u64))> = BOUND.with(|m| m.borrow().iter().map(|(k, v)| (*k, *v)).collect());
-                    for ((stage, index), (b, off)) in bound {
-                        if let Ok(b) = self.buf(b) {
-                            if let Some(p) = b.contents() {
-                                let n = 48.min(b.length().saturating_sub(off)) as usize;
-                                let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize) as *const u8, n) };
-                                eprintln!("mtlvk:     at draw: stage {stage} buffer {index} +{off}: {:02x?}", bytes);
+                if render_debug {
+                    if KNOBS.log_passes {
+                        eprintln!("mtlvk:   draw {count} vertices x{inst}{}", if self.skip_draws.get() { " skipped" } else { "" });
+                    }
+                    if SAMPLED_MATCH.with(|c| c.get()) {
+                        let bound: Vec<((u32, u32), (u64, u64))> = BOUND.with(|m| m.borrow().iter().map(|(k, v)| (*k, *v)).collect());
+                        for ((stage, index), (b, off)) in bound {
+                            if let Ok(b) = self.buf(b) {
+                                if let Some(p) = b.contents() {
+                                    let n = 48.min(b.length().saturating_sub(off)) as usize;
+                                    let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize) as *const u8, n) };
+                                    eprintln!("mtlvk:     at draw: stage {stage} buffer {index} +{off}: {:02x?}", bytes);
+                                }
                             }
                         }
                     }
                 }
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
+                    if !active_pass.load_proxies.is_empty() {
+                        let (x0, y0, x1, y1) = active_pass.effective_rect();
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, x0, y0, x1, y1);
+                        }
+                    }
                     self.drawn(enc.draw_primitives(p, start, count, inst, base));
                 }
             }
             C_RE_DRAW_INDEXED => {
                 let (p, count, it, inst) = (c.u32(), c.u32(), c.u32(), c.u32());
-                if KNOBS.log_passes {
+                if render_debug && KNOBS.log_passes {
                     eprintln!("mtlvk:   draw indexed {count} x{inst}{}", if self.skip_draws.get() { " skipped" } else { "" });
                 }
                 let (ib, off, base_vertex, base_inst) = (c.u64(), c.u64(), c.i32(), c.u32());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
+                    if !active_pass.load_proxies.is_empty() {
+                        let (x0, y0, x1, y1) = active_pass.effective_rect();
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, x0, y0, x1, y1);
+                        }
+                    }
                     let indices = IndexBuffer { buffer: self.buf(ib)?, offset: off, index_type: it };
                     self.drawn(enc.draw_indexed_primitives(p, count, indices, inst, base_vertex, base_inst));
                 }
@@ -3422,6 +3747,12 @@ impl State {
                 let (p, _pad, ib, off) = (c.u32(), c.u32(), c.u64(), c.u64());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
+                    if !active_pass.load_proxies.is_empty() {
+                        let (x0, y0, x1, y1) = active_pass.effective_rect();
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, x0, y0, x1, y1);
+                        }
+                    }
                     self.drawn(enc.draw_primitives_indirect(p, self.buf(ib)?, off));
                 }
             }
@@ -3430,6 +3761,12 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
+                    if !active_pass.load_proxies.is_empty() {
+                        let (x0, y0, x1, y1) = active_pass.effective_rect();
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, x0, y0, x1, y1);
+                        }
+                    }
                     let indices = IndexBuffer { buffer: self.buf(xb)?, offset: xoff, index_type: it };
                     self.drawn(enc.draw_indexed_primitives_indirect(p, indices, self.buf(ib)?, off));
                 }
@@ -3445,27 +3782,70 @@ impl State {
         Ok(())
     }
 
-    fn pass(&self, c: &mut Rd) -> Res<RenderPassDescriptor> {
-        let track_ids = KNOBS.dump_ids.is_some();
+    fn pass(&self, c: &mut Rd, render_debug: bool) -> Res<(RenderPassDescriptor, ActivePass)> {
+        let track_ids = render_debug && KNOBS.dump_ids.is_some();
         last_pass_ids_clear(track_ids);
         let mut pass = RenderPassDescriptor::default();
+        let immediate_marks: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let load_proxies: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let min_dims: Cell<Option<(u32, u32)>> = Cell::new(None);
+        let note_dims = |t: &Texture, level: u32| {
+            let d = t.descriptor();
+            let w = (d.width >> level).max(1);
+            let h = (d.height >> level).max(1);
+            min_dims.set(Some(match min_dims.get() {
+                Some((mw, mh)) => (mw.min(w), mh.min(h)),
+                None => (w, h),
+            }));
+        };
         let att = |c: &mut Rd| -> Res<Att> {
             let raw = read_att(c);
             last_pass_ids_push(track_ids, raw.tex);
-            if raw.tex != 0 && KNOBS.log_passes {
+            if render_debug && raw.tex != 0 && KNOBS.log_passes {
                 eprintln!(
                     "mtlvk: pass attachment {:#x} level {} slice {} load {} store {} clear {:?} resolve {:#x}",
                     raw.tex, raw.level, raw.slice, raw.load, raw.store, raw.clear, raw.resolve_tex
                 );
             }
             if raw.tex != 0 && store_action_writes_attachment(raw.store) {
-                self.mark(raw.tex);
+                let root = *self.proxy_views.get(&raw.tex).unwrap_or(&raw.tex);
+                if self.proxies.contains_key(&root) {
+                    if raw.load == 1 {
+                        // LoadAction::Load: defer dirtying until a draw executes, bounded by scissor.
+                        let mut lp = load_proxies.borrow_mut();
+                        if !lp.contains(&root) {
+                            lp.push(root);
+                        }
+                    } else {
+                        // Clear / DontCare writes the render area even without draws.
+                        immediate_marks.borrow_mut().push(root);
+                    }
+                }
             }
             if raw.resolve_tex != 0 && store_action_writes_resolve(raw.store) {
-                self.mark(raw.resolve_tex);
+                let root = *self.proxy_views.get(&raw.resolve_tex).unwrap_or(&raw.resolve_tex);
+                if self.proxies.contains_key(&root) {
+                    immediate_marks.borrow_mut().push(root);
+                }
             }
-            let tex = if raw.tex == 0 { None } else { Some(self.tex(raw.tex)?.clone()) };
-            let resolve = (if raw.resolve_tex == 0 { None } else { Some(self.tex(raw.resolve_tex)?.clone()) }, raw.resolve_level, raw.resolve_slice);
+            let tex = if raw.tex == 0 {
+                None
+            } else {
+                let t = self.tex(raw.tex)?.clone();
+                note_dims(&t, raw.level);
+                Some(t)
+            };
+            let resolve = (
+                if raw.resolve_tex == 0 {
+                    None
+                } else {
+                    let rt = self.tex(raw.resolve_tex)?.clone();
+                    note_dims(&rt, raw.resolve_level);
+                    Some(rt)
+                },
+                raw.resolve_level,
+                raw.resolve_slice,
+            );
             Ok(Att { tex, level: raw.level, slice: raw.slice, plane: raw.plane, load: raw.load, store: raw.store, clear: raw.clear, resolve })
         };
         let colors = decode_color_atts(c, &att)?;
@@ -3511,7 +3891,22 @@ impl State {
         pass.render_target_height = h as u32;
         pass.render_target_array_length = layers as u32;
         pass.default_raster_sample_count = samples as u32;
-        Ok(pass)
+        let (min_w, min_h) = min_dims.get().unwrap_or((pass.render_target_width, pass.render_target_height));
+        let pass_w = if pass.render_target_width > 0 { pass.render_target_width.min(min_w) } else { min_w };
+        let pass_h = if pass.render_target_height > 0 { pass.render_target_height.min(min_h) } else { min_h };
+        let reach_w = pass_w.checked_next_multiple_of(32).unwrap_or(min_w).min(min_w);
+        let reach_h = pass_h.checked_next_multiple_of(32).unwrap_or(min_h).min(min_h);
+        for root in immediate_marks.into_inner() {
+            self.mark_rect(root, 0, 0, reach_w, reach_h);
+        }
+        let active_pass = ActivePass {
+            load_proxies: load_proxies.into_inner(),
+            pass_w,
+            pass_h,
+            scissor: None,
+            multi_scissor: false,
+        };
+        Ok((pass, active_pass))
     }
 }
 
@@ -3677,8 +4072,8 @@ pub fn serve(
 ) {
     let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let event_writer = writer.clone();
-    let out: Sink = Arc::new(move |op, seq, payload: Vec<u8>| {
-        let _ = write_frame(&mut *event_writer.lock().unwrap(), op, seq, &payload);
+    let out: Sink = Arc::new(move |op, seq, payload: &[u8]| {
+        let _ = write_frame(&mut *event_writer.lock().unwrap(), op, seq, payload);
     });
     let mut state = match State::new_for_gpu(device, out.clone(), is_cpu) {
         Ok(s) => s,
@@ -3736,7 +4131,7 @@ pub fn serve(
         let reply = state.handle(op, payload, passed);
         if let Some(reply) = reply {
             if seq != 0 {
-                out(op | REPLY, seq, reply);
+                out(op | REPLY, seq, &reply);
             }
         }
     }
@@ -3749,7 +4144,7 @@ pub fn selftest(device: &Device) -> Res<()> {
     let mut s = State::new(
         device.clone(),
         Arc::new(move |op, _, p| {
-            let _ = tx.lock().unwrap().send((op, p));
+            let _ = tx.lock().unwrap().send((op, p.to_vec()));
         }),
     )?;
     s.log = true;
@@ -3955,7 +4350,7 @@ pub fn selftest_compute(device: &Device, metallib: &[u8]) -> Res<()> {
     let mut s = State::new(
         device.clone(),
         Arc::new(move |op, _, p| {
-            let _ = tx.lock().unwrap().send((op, p));
+            let _ = tx.lock().unwrap().send((op, p.to_vec()));
         }),
     )?;
     s.log = true;
@@ -5035,5 +5430,81 @@ mod tests {
         // OBJ_DEL cleanup resets tracking if the queue ID is later reused.
         queue_epochs.remove(&1);
         assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 3), Some(3));
+    }
+
+    #[test]
+    fn dirty_region_clamped_proxy_copy_and_active_pass_bounds() {
+        // Union clamps to texture bounds, merges corners, ignores empty rects, preserves Full.
+        let r = DirtyRegion::union_rect(None, 10, 20, 50, 60, 100, 100);
+        assert_eq!(r, Some(DirtyRegion::Rect { x0: 10, y0: 20, x1: 50, y1: 60 }));
+        let r = DirtyRegion::union_rect(r, 40, 5, 150, 40, 100, 100);
+        assert_eq!(r, Some(DirtyRegion::Rect { x0: 10, y0: 5, x1: 100, y1: 60 }));
+        assert_eq!(DirtyRegion::union_rect(r, 80, 80, 80, 90, 100, 100), r);
+        assert_eq!(DirtyRegion::union_rect(Some(DirtyRegion::Full), 1, 1, 2, 2, 100, 100), Some(DirtyRegion::Full));
+
+        // 4B BGRA8 sub-rect uses exact offset + bytes_per_image=0 (no right-edge overflow).
+        let sub = clamped_proxy_copy(
+            DirtyRegion::Rect { x0: 10, y0: 20, x1: 100, y1: 100 },
+            100,
+            100,
+            4,
+            64,
+            400,
+            64 + 100 * 400,
+        )
+        .expect("sub-rect copy");
+        assert_eq!(sub.0, [10, 20, 0]);
+        assert_eq!(sub.1, [90, 80, 1]);
+        assert_eq!(sub.2.offset, 64 + 20 * 400 + 10 * 4);
+        assert_eq!(sub.2.bytes_per_row, 400);
+        assert_eq!(sub.2.bytes_per_image, 0);
+
+        // 1B R8 sub-rect rounds x0 down to 4-texel (4B) alignment.
+        let r8 = clamped_proxy_copy(
+            DirtyRegion::Rect { x0: 7, y0: 3, x1: 15, y1: 9 },
+            32,
+            16,
+            1,
+            0,
+            32,
+            512,
+        )
+        .expect("r8 sub-rect");
+        assert_eq!(r8.0, [4, 3, 0]);
+        assert_eq!(r8.1, [11, 6, 1]);
+        assert_eq!(r8.2.offset % 4, 0);
+
+        // Compressed/unknown bpp=0 falls back to full extent.
+        let comp = clamped_proxy_copy(
+            DirtyRegion::Rect { x0: 4, y0: 4, x1: 12, y1: 12 },
+            64,
+            64,
+            0,
+            0,
+            256,
+            64 * 256,
+        )
+        .expect("compressed full fallback");
+        assert_eq!(comp.0, [0, 0, 0]);
+        assert_eq!(comp.1, [64, 64, 1]);
+
+        // Empty dirty rect returns None (writeback skipped).
+        assert!(clamped_proxy_copy(DirtyRegion::Rect { x0: 50, y0: 10, x1: 50, y1: 20 }, 64, 64, 4, 0, 256, 64 * 256).is_none());
+
+        // ActivePass effective_rect clamps single scissor and widens multi-scissor to full pass.
+        let mut ap = ActivePass { load_proxies: vec![1], pass_w: 390, pass_h: 844, scissor: None, multi_scissor: false };
+        assert_eq!(ap.effective_rect(), (0, 0, 390, 844));
+        ap.scissor = Some((12, 24, 500, 120));
+        assert_eq!(ap.effective_rect(), (12, 24, 390, 120));
+        ap.multi_scissor = true;
+        assert_eq!(ap.effective_rect(), (0, 0, 390, 844));
+    }
+
+    #[test]
+    fn encode_cb_done_matches_wire_format() {
+        let stack = encode_cb_done(0x1122_3344_5566_7788, 4, 0, 1.25, 2.5);
+        let mut w = Wr::default();
+        w.u64(0x1122_3344_5566_7788).u32(4).u32(0).f64(1.25).f64(2.5);
+        assert_eq!(stack.as_slice(), w.0.as_slice());
     }
 }
