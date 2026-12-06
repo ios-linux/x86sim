@@ -409,12 +409,14 @@ fn rwi_socket(ring: &str, udid: &str) -> PathBuf {
 }
 
 /// Snapshot the host configuration for the boot-time host-configd store.
-fn host_network() -> Dictionary {
+fn host_network(env: &Env) -> Dictionary {
     network_keys(
         &ip_json(&["-4", "route", "show", "default"]),
         ip_json(&["addr", "show"]),
         &std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
         Value::from(format!("{:.6}", crate::services::now() - 978307200.0)),
+        env.val("X86SIM_PRIMARY_INTERFACE"),
+        env.val("X86SIM_PRIMARY_ROUTER"),
     )
 }
 
@@ -422,17 +424,31 @@ fn store_ipv4(a: &crate::host::HostAddress) -> bool {
     matches!(a.local, std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local()) && a.prefixlen <= 32
 }
 
-fn network_keys(routes: &[serde_json::Value], mut interfaces: Vec<HostInterface>, resolv: &str, now: Value) -> Dictionary {
-    use std::net::IpAddr;
+fn network_keys(
+    routes: &[serde_json::Value],
+    mut interfaces: Vec<HostInterface>,
+    resolv: &str,
+    now: Value,
+    preferred_primary: Option<&str>,
+    primary_router: Option<&str>,
+) -> Dictionary {
+    use std::net::{IpAddr, Ipv4Addr};
 
     interfaces.retain(|i| {
         i.has_flag("UP") && !i.has_flag("LOOPBACK") && i.addr_info.iter().any(|a| store_ipv4(a) && a.scope == "global")
     });
-    let route = routes
+    let default_route = routes
         .iter()
         .filter(|r| r["gateway"].is_string() && interfaces.iter().any(|i| Some(i.ifname.as_str()) == r["dev"].as_str()))
         .min_by_key(|r| r["metric"].as_u64().unwrap_or(0));
-    let primary = route.and_then(|r| r["dev"].as_str());
+    // Optional X86SIM_PRIMARY_INTERFACE promotes an active UP IPv4 interface (such as a cross-host
+    // WireGuard/gretap Ethernet link `en9`) to primary in SystemConfiguration / nwi_state without
+    // altering Linux host routes. Falls back to the lowest-metric default-route interface when
+    // unset or absent.
+    let primary = preferred_primary
+        .filter(|pref| interfaces.iter().any(|i| i.ifname == *pref))
+        .or_else(|| default_route.and_then(|r| r["dev"].as_str()));
+    let primary_router = primary_router.filter(|gw| gw.parse::<Ipv4Addr>().is_ok_and(|ip| !ip.is_unspecified()));
     interfaces.retain(|i| {
         Some(i.ifname.as_str()) == primary || !["docker", "br-", "veth", "virbr", "cni", "flannel"].into_iter().any(|prefix| i.ifname.starts_with(prefix))
     });
@@ -489,16 +505,22 @@ fn network_keys(routes: &[serde_json::Value], mut interfaces: Vec<HostInterface>
         set(format!("{svc}/IPv6"), dict([("ConfigMethod", "Automatic".into())]));
         set(format!("{svc}/DNS"), Dictionary::new());
         let mut state = dict([("Addresses", a4.clone().into()), ("SubnetMasks", m4.clone().into()), ("InterfaceName", ifv.clone())]);
-        if let Some(gateway) = route.filter(|_| Some(ifn) == primary).and_then(|r| r["gateway"].as_str()) {
-            state.insert("Router".into(), gateway.into());
-            set("State:/Network/Global/IPv4".into(), dict([("PrimaryInterface", ifv.clone()), ("PrimaryService", sid.into()), ("Router", gateway.into())]));
-            set(format!("{st}/DNS"), sdns.clone());
-        } else if let Some(gateway) = routes
+        let iface_gateway = routes
             .iter()
             .filter(|r| r["dev"].as_str() == Some(ifn) && r["gateway"].is_string())
             .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
-            .and_then(|r| r["gateway"].as_str())
-        {
+            .and_then(|r| r["gateway"].as_str());
+        if Some(ifn) == primary {
+            let gateway = primary_router
+                .map(str::to_string)
+                .or_else(|| iface_gateway.map(str::to_string))
+                .or(local_router);
+            if let Some(gateway) = gateway {
+                state.insert("Router".into(), gateway.clone().into());
+                set("State:/Network/Global/IPv4".into(), dict([("PrimaryInterface", ifv.clone()), ("PrimaryService", sid.into()), ("Router", gateway.into())]));
+            }
+            set(format!("{st}/DNS"), sdns.clone());
+        } else if let Some(gateway) = iface_gateway {
             state.insert("Router".into(), gateway.into());
         } else if is_broadcast_eth {
             // Apple's configd IPMonitor marks IPv4 services without `Router` ineligible
@@ -864,7 +886,7 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     // the host's network configuration (host_network) into that store, mirrored by SimulatorSupport (X86SIM_NETCONFIG=0: off)
     if let Some(netconfig) = c.host_path("host/netconfig/netconfig").filter(|_| !env.is("X86SIM_NETCONFIG", "0")) {
         let hostnet = data.join("var/run/x86sim-hostnet.plist");
-        let _ = write_xml(&hostnet, host_network());
+        let _ = write_xml(&hostnet, host_network(env));
         LaunchJob {
             environment_variables: strings([("X86SIM_HOST_STORE", "1"), ("OS_ACTIVITY_MODE", "disable")]),
             run_at_load: Some(true),
@@ -1141,10 +1163,14 @@ mod tests {
         .unwrap()
     }
 
-    fn store(mut others: Vec<HostInterface>) -> serde_json::Value {
+    fn store_with(mut others: Vec<HostInterface>, preferred_primary: Option<&str>, primary_router: Option<&str>) -> serde_json::Value {
         others.push(interface(8, "eth0", &["UP"], "10.0.131.250", 24));
         let routes = [serde_json::json!({"dev": "eth0", "gateway": "10.0.131.1"})];
-        serde_json::to_value(network_keys(&routes, others, "nameserver 10.0.131.1", "123".into())).unwrap()
+        serde_json::to_value(network_keys(&routes, others, "nameserver 10.0.131.1", "123".into(), preferred_primary, primary_router)).unwrap()
+    }
+
+    fn store(others: Vec<HostInterface>) -> serde_json::Value {
+        store_with(others, None, None)
     }
 
     #[test]
@@ -1199,6 +1225,34 @@ mod tests {
             keys[format!("State:/Network/Service/{mc}/IPv4")],
             json!({"InterfaceName": "ui-mc", "Router": "10.204.1.1", "Addresses": ["10.204.1.1"], "SubnetMasks": ["255.255.255.252"]})
         );
+    }
+
+    #[test]
+    fn primary_interface_override_promotes_overlay_with_dns_and_gateway() {
+        use serde_json::json;
+        let keys = store_with(
+            vec![interface(9, "en9", &["UP", "BROADCAST", "MULTICAST"], "10.204.1.1", 30)],
+            Some("en9"),
+            Some("10.204.1.2"),
+        );
+        let en9 = uuid5_url(b"x86sim-net-en9");
+        assert_eq!(keys["Setup:/Network/Global/IPv4"]["ServiceOrder"], json!([en9, ETH_SERVICE]));
+        assert_eq!(keys["State:/Network/Global/IPv4"], json!({"PrimaryInterface": "en9", "PrimaryService": en9, "Router": "10.204.1.2"}));
+        assert_eq!(
+            keys[format!("State:/Network/Service/{en9}/IPv4")],
+            json!({"InterfaceName": "en9", "Router": "10.204.1.2", "Addresses": ["10.204.1.1"], "SubnetMasks": ["255.255.255.252"]})
+        );
+        assert_eq!(keys[format!("State:/Network/Service/{en9}/DNS")], json!({"ServerAddresses": ["10.0.131.1"]}));
+        assert_eq!(
+            keys[format!("State:/Network/Service/{ETH_SERVICE}/IPv4")],
+            json!({"InterfaceName": "eth0", "Router": "10.0.131.1", "Addresses": ["10.0.131.250"], "SubnetMasks": ["255.255.255.0"]})
+        );
+        let fallback = store_with(
+            vec![interface(9, "en9", &["UP", "BROADCAST", "MULTICAST"], "10.204.1.1", 30)],
+            Some("missing0"),
+            Some("10.204.1.2"),
+        );
+        assert_eq!(fallback["State:/Network/Global/IPv4"]["PrimaryInterface"], "eth0");
     }
 
     #[test]

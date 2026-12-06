@@ -852,6 +852,15 @@ struct SurfaceDiag {
     getbytes_bytes: u64,
     broker_layout_queries: u64,
     broker_layout_hits: u64,
+    broker_layout_miss_decode: u64,
+    broker_layout_miss_no_layout: u64,
+    broker_layout_miss_driver_pitch: u64,
+    broker_layout_miss_pitch_mismatch: u64,
+    broker_layout_miss_pitch_larger: u64,
+    broker_layout_miss_pitch_align256: u64,
+    broker_layout_miss_logical_under: u64,
+    broker_layout_miss_logical_tail: u64,
+    broker_layout_miss_mapped: u64,
     broker_bind_calls: u64,
     broker_bind_hits: u64,
     broker_lookup_hits: u64,
@@ -909,6 +918,11 @@ impl SurfaceDiag {
                 "\"udmabuf_imports\":{},\"host_pointer_imports\":{},\"mirror_buffers\":{},",
                 "\"tex_getbytes_calls\":{},\"tex_getbytes_bytes\":{},",
                 "\"broker_layout_queries\":{},\"broker_layout_hits\":{},",
+                "\"broker_layout_miss_decode\":{},\"broker_layout_miss_no_layout\":{},",
+                "\"broker_layout_miss_driver_pitch\":{},\"broker_layout_miss_pitch_mismatch\":{},",
+                "\"broker_layout_miss_pitch_larger\":{},\"broker_layout_miss_pitch_align256\":{},",
+                "\"broker_layout_miss_logical_under\":{},\"broker_layout_miss_logical_tail\":{},",
+                "\"broker_layout_miss_mapped\":{},",
                 "\"broker_bind_calls\":{},\"broker_bind_hits\":{},",
                 "\"broker_lookup_hits\":{},\"broker_lookup_misses\":{},",
                 "\"broker_lookup_miss_not_found\":{},\"broker_lookup_miss_len\":{},",
@@ -930,6 +944,11 @@ impl SurfaceDiag {
             self.udmabuf_imports, self.host_pointer_imports, self.mirror_buffers,
             self.getbytes_calls, self.getbytes_bytes,
             self.broker_layout_queries, self.broker_layout_hits,
+            self.broker_layout_miss_decode, self.broker_layout_miss_no_layout,
+            self.broker_layout_miss_driver_pitch, self.broker_layout_miss_pitch_mismatch,
+            self.broker_layout_miss_pitch_larger, self.broker_layout_miss_pitch_align256,
+            self.broker_layout_miss_logical_under, self.broker_layout_miss_logical_tail,
+            self.broker_layout_miss_mapped,
             self.broker_bind_calls, self.broker_bind_hits,
             self.broker_lookup_hits, self.broker_lookup_misses,
             self.broker_lookup_miss_not_found, self.broker_lookup_miss_len,
@@ -1265,7 +1284,25 @@ impl State {
             HELLO => {
                 let (dev_name, registry) = device_identity(&self.device);
                 let name = format!("{dev_name} (Vulkan, x86Sim)");
-                w.u64(registry).u64(4 << 30).u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH).u32(self.device.has_unified_memory() as u32).u32(name.len() as u32).bytes(name.as_bytes()).u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH | CAP_BROKER_SURFACE_FD);
+                let linear_align = [
+                    PixelFormat::BGRA8Unorm,
+                    PixelFormat::RGBA8Unorm,
+                    PixelFormat::BGR10A2Unorm,
+                    PixelFormat::RGBA16Float,
+                ]
+                .into_iter()
+                .filter_map(|pf| self.device.minimum_linear_texture_alignment(pf).ok())
+                .max()
+                .unwrap_or(256)
+                .clamp(16, 4096) as u32;
+                w.u64(registry)
+                    .u64(4 << 30)
+                    .u64(metal2vulkan_runtime::MAX_BUFFER_LENGTH)
+                    .u32(self.device.has_unified_memory() as u32)
+                    .u32(name.len() as u32)
+                    .bytes(name.as_bytes())
+                    .u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH | CAP_BROKER_SURFACE_FD)
+                    .u32(linear_align);
                 Some(w.0)
             }
             BUF_NEW => {
@@ -1559,7 +1596,10 @@ impl State {
                     diag.broker_layout_queries += 1;
                 }
                 let result = if fd.is_some() {
-                    Err("surface layout query accepts no backing fd".into())
+                    Err(surface::LayoutQueryError::new(
+                        surface::LayoutMissKind::Decode,
+                        "surface layout query accepts no backing fd",
+                    ))
                 } else {
                     self.query_surface_layout(p)
                 };
@@ -1572,8 +1612,28 @@ impl State {
                         w.i32(0).u32(layout.pitch).u64(layout.logical).u64(layout.mapped);
                     }
                     Err(e) => {
+                        #[cfg(feature = "surface-diag")]
+                        if let Some(diag) = &mut self.surface_diag {
+                            match e.kind {
+                                surface::LayoutMissKind::Decode => diag.broker_layout_miss_decode += 1,
+                                surface::LayoutMissKind::NoLayout => diag.broker_layout_miss_no_layout += 1,
+                                surface::LayoutMissKind::DriverPitch => diag.broker_layout_miss_driver_pitch += 1,
+                                surface::LayoutMissKind::PitchMismatch { larger, align256 } => {
+                                    diag.broker_layout_miss_pitch_mismatch += 1;
+                                    if larger {
+                                        diag.broker_layout_miss_pitch_larger += 1;
+                                    }
+                                    if align256 {
+                                        diag.broker_layout_miss_pitch_align256 += 1;
+                                    }
+                                }
+                                surface::LayoutMissKind::LogicalUnder => diag.broker_layout_miss_logical_under += 1,
+                                surface::LayoutMissKind::LogicalTail => diag.broker_layout_miss_logical_tail += 1,
+                                surface::LayoutMissKind::Mapped => diag.broker_layout_miss_mapped += 1,
+                            }
+                        }
                         if self.log {
-                            eprintln!("mtlvk: TEX_SURFACE_LAYOUT: {e}");
+                            eprintln!("mtlvk: TEX_SURFACE_LAYOUT: {}", e.message);
                         }
                         w.i32(-1).u32(0).u64(0).u64(0);
                     }

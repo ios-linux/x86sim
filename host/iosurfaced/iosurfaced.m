@@ -177,8 +177,10 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	if (!ew) ew = 1;
 	if (!eh) eh = 1;
 	uint32_t offset = (uint32_t)num(props, "IOSurfaceOffset", 0);
-	uint32_t bpr = has(props, "IOSurfaceBytesPerRow") ? (uint32_t)num(props, "IOSurfaceBytesPerRow", 0)
-	                                                  : align_row((uint64_t)((W + ew - 1) / ew) * bpe);
+	uint32_t explicitBprVal = has(props, "IOSurfaceBytesPerRow") ? (uint32_t)num(props, "IOSurfaceBytesPerRow", 0) : 0;
+	bool hasExplicitBpr = explicitBprVal != 0;
+	uint32_t bpr = hasExplicitBpr ? explicitBprVal
+	                              : align_row((uint64_t)((W + ew - 1) / ew) * bpe);
 	s->st.width = W; s->st.height = H; s->st.bytesPerElement = bpe; s->st.elementWidth = ew; s->st.elementHeight = eh;
 	s->st.offset = offset; s->st.bytesPerRow = bpr;
 	s->st.pixelFormat = pf;
@@ -191,6 +193,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	CFArrayRef pi = CFDictionaryGetValue(props, CFSTR("IOSurfacePlaneInfo"));
 	uint32_t np = 0, next = offset;
 	bool plane0ExplicitBpr = false;
+	bool plane0ExplicitSize = false;
 	if (pi && CFGetTypeID(pi) == CFArrayGetTypeID()) {
 		np = (uint32_t)CFArrayGetCount(pi);
 		if (np > MAXPLANES) np = MAXPLANES;
@@ -210,27 +213,34 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 			if (!ps->bytesPerElement) ps->bytesPerElement = (uint16_t)planeDefaultBpe;
 			if (!ps->elementWidth) ps->elementWidth = 1;
 			if (!ps->elementHeight) ps->elementHeight = 1;
-			bool hasPlaneBpr = has(p, "IOSurfacePlaneBytesPerRow");
+			uint32_t planeBprVal = has(p, "IOSurfacePlaneBytesPerRow") ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0) : 0;
+			bool hasPlaneBpr = planeBprVal != 0;
 			if (i == 0) plane0ExplicitBpr = hasPlaneBpr;
-			ps->bytesPerRow = hasPlaneBpr ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0)
+			ps->bytesPerRow = hasPlaneBpr ? planeBprVal
 				: align_row((uint64_t)((ps->width + ps->elementWidth - 1) / ps->elementWidth) * ps->bytesPerElement);
 			ps->offset = has(p, "IOSurfacePlaneOffset") ? (uint32_t)num(p, "IOSurfacePlaneOffset", 0) : align64(next);
-			ps->size = has(p, "IOSurfacePlaneSize") ? (uint32_t)num(p, "IOSurfacePlaneSize", 0)
+			uint32_t planeSizeVal = has(p, "IOSurfacePlaneSize") ? (uint32_t)num(p, "IOSurfacePlaneSize", 0) : 0;
+			bool hasPlaneSize = planeSizeVal != 0;
+			if (i == 0) plane0ExplicitSize = hasPlaneSize;
+			ps->size = hasPlaneSize ? planeSizeVal
 				: align64((uint64_t)((ps->height + ps->elementHeight - 1) / ps->elementHeight) * ps->bytesPerRow);
 			next = ps->offset + ps->size;
 		}
 	}
 	s->st.planeCount = np;
-	uint64_t alloc = has(props, "IOSurfaceAllocSize") ? num(props, "IOSurfaceAllocSize", 0)
+	uint64_t explicitAllocVal = has(props, "IOSurfaceAllocSize") ? num(props, "IOSurfaceAllocSize", 0) : 0;
+	bool hasExplicitAlloc = explicitAllocVal != 0;
+	uint64_t alloc = hasExplicitAlloc ? explicitAllocVal
 		: np ? align64(next) : align64((uint64_t)((H + eh - 1) / eh) * bpr + offset);
 	bool invalidSize = !np && H && alloc < offset + (uint64_t)((H + eh - 1) / eh - 1) * bpr + ((W + ew - 1) / ew) * bpe;
 	if (!alloc) alloc = 1;  // zero-size surfaces exist (e.g. values-only); give them a page
 	s->st.allocSize = (uint32_t)alloc;
 	size_t pg = (size_t)getpagesize();
 	s->mapsize = (alloc + pg - 1) & ~(pg - 1);
-	bool implicitPitch = !has(props, "IOSurfaceBytesPerRow") && !(np == 1 && plane0ExplicitBpr);
+	bool implicitPitch = (np == 1) ? !plane0ExplicitBpr : !hasExplicitBpr;
+	bool fixedSize = hasExplicitAlloc || (np == 1 && plane0ExplicitSize);
 	bool brokered = !clientShmem && gPending &&
-	    allocateGPUPlane(s, alloc, implicitPitch, has(props, "IOSurfaceAllocSize"));
+	    allocateGPUPlane(s, alloc, implicitPitch, fixedSize);
 	if (!brokered && invalidSize) { free(s); return kIOReturnBadArgument; }
 	if (clientShmem) {
 		void* m = NULL;

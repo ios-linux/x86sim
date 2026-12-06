@@ -10,6 +10,12 @@
 #define broker_getpagesize() ((size_t)getpagesize())
 #endif
 
+// Caller-supplied IOSurfaceAllocSize may include multi-row tile padding beyond pitch * height
+// (e.g., 64-row alignment = 143,616 B on 804x1748@3264, or 832x1792x4 = 258,304 B). Keep the
+// page-rounding mapped tail strictly under 64 KiB while allowing up to 1 MiB of logical tail.
+#define BROKER_MAX_LOGICAL_TAIL (1024ull * 1024ull)
+#define BROKER_MAX_MAPPED_TAIL 65536ull
+
 static int gpuSocket = -1;
 static uint64_t nextGPUObject = 1;
 static bool incompatibleGPU;
@@ -291,7 +297,7 @@ static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint32_t bpp, uint32_t
 	if (!querySurfaceLayout(st, format, inBpr, logical, negotiate, fixedSize, &layout)) return false;
 	if (layout.status) {
 		uint64_t span = (uint64_t)inBpr * st->height;
-		return negotiate && logical >= span && logical - span < 65536 &&
+		return negotiate && logical >= span && logical - span < BROKER_MAX_LOGICAL_TAIL &&
 		    bindDarlingGPUPlane(s, format, bpp, inBpr, logical, false, fixedSize);
 	}
 
@@ -303,14 +309,14 @@ static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint32_t bpp, uint32_t
 	bool valid = pitch >= (uint64_t)st->width * bpp && !(pitch % bpp) &&
 	    (negotiate ? (!(pitch % 64) && (!fixedSize || outLogical == logical))
 	               : (pitch == inBpr && outLogical == logical)) &&
-	    outLogical >= rows && outLogical - rows < 65536 && outLogical <= INT32_MAX &&
+	    outLogical >= rows && outLogical - rows < BROKER_MAX_LOGICAL_TAIL && outLogical <= INT32_MAX &&
 	    layout.mapped >= outLogical && layout.mapped <= (1ull << 31) &&
 	    layout.mapped <= (1ull << 31) - (pg - 1);
 	if (!valid) return false;
 	// Round the mapping up to the guest page size (16 KiB on arm64) so Darling's
 	// Mach memory entry covers whole guest pages and keeps the same memfd inode.
 	uint64_t mapped = (layout.mapped + pg - 1) & ~(pg - 1);
-	if (mapped > (1ull << 31) || mapped - outLogical >= 65536) return false;
+	if (mapped > (1ull << 31) || mapped - outLogical >= BROKER_MAX_MAPPED_TAIL) return false;
 
 	void* map = mmap(NULL, (size_t)mapped, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 	if (map == MAP_FAILED) return false;
@@ -376,7 +382,7 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	if (!brokerPlaneSpec(s, &format, &bpp, &inBpr) || logical > UINT32_MAX || !connectGPU()) return false;
 	uint64_t span = (uint64_t)inBpr * st->height;
 	bool negotiate = implicitPitch && driverPitch;
-	if (!negotiate && (logical < span || logical - span >= 65536)) return false;
+	if (!negotiate && (logical < span || logical - span >= BROKER_MAX_LOGICAL_TAIL)) return false;
 	if (brokerSurfaceFd) return bindDarlingGPUPlane(s, format, bpp, inBpr, logical, negotiate, fixedSize);
 	// Legacy fallback for an mtlvk server without CAP_BROKER_SURFACE_FD.
 	// llvmpipe lays out an uncompressed 2D image in four-row raster blocks.
@@ -388,7 +394,7 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	uint64_t imageBytes = span + extraRows * inBpr;
 	uint64_t padded = (imageBytes + pg - 1) & ~(pg - 1);
 	// Respect the broker's maximum buffer length and mapped-tail limit.
-	if (padded > mapped && padded <= (1ull << 31) && padded - logical < 65536)
+	if (padded > mapped && padded <= (1ull << 31) && padded - logical < BROKER_MAX_MAPPED_TAIL)
 		mapped = (size_t)padded;
 	uint64_t id = nextGPUObject++;
 	broker_surface_req request =
@@ -413,8 +419,8 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 		uint64_t rows = (uint64_t)pitch * st->height;
 		if (!fixedSize) logical = rows;
 		valid = valid && pitch >= (uint64_t)st->width * bpp && !(pitch % 64) &&
-		    logical >= rows && logical - rows < 65536 && logical <= INT32_MAX && info.st_size > 0 && (uint64_t)info.st_size >= logical &&
-		    (uint64_t)info.st_size <= (1ull << 31) && (uint64_t)info.st_size - logical < 65536 &&
+		    logical >= rows && logical - rows < BROKER_MAX_LOGICAL_TAIL && logical <= INT32_MAX && info.st_size > 0 && (uint64_t)info.st_size >= logical &&
+		    (uint64_t)info.st_size <= (1ull << 31) && (uint64_t)info.st_size - logical < BROKER_MAX_MAPPED_TAIL &&
 		    !((uint64_t)info.st_size % pg);
 		if (valid) mapped = (size_t)info.st_size;
 	}

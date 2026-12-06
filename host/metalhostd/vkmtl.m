@@ -245,6 +245,7 @@ static inline MTLResourceOptions vk_tracked(MTLResourceOptions o) {
 	uint64_t _registryID, _workingSet, _maxBufferLength;
 	BOOL _unified;
 	NSUInteger _profile;
+	NSUInteger _linearAlignment;
 }
 @end
 
@@ -2447,7 +2448,11 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3;
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { (void)fs; return NO; }
-- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f { (void)f; return 256; }
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f {
+	NSUInteger a = _linearAlignment ?: 256;
+	NSUInteger bpp = vk_bytes_per_pixel(f);
+	return bpp > a ? bpp : a;
+}
 // x86Sim: MetalSerializer's validateIOSurfaceDescriptor requires bytesPerRow % this == 0 (0 fails everything);
 // mtlvk's runtime takes any row pitch (it copies where Vulkan's linear images can't alias the rows)
 - (NSUInteger)iosurfaceTextureAlignmentBytes { return 16; }
@@ -2893,6 +2898,12 @@ static void vk_make_device(void) {
 	uint32_t unified, nl; memcpy(&unified, r + 24, 4); memcpy(&nl, r + 28, 4);
 	d->_unified = unified != 0;
 	d->_name = [[NSString alloc] initWithBytes:r + 32 length:MIN(nl, rs - 32) encoding:NSUTF8StringEncoding];
+	d->_linearAlignment = 256;
+	if (rs >= 40 && nl <= rs - 40) {
+		uint32_t align = 0;
+		memcpy(&align, r + 36 + nl, 4);
+		if (align >= 16 && align <= 4096 && (align & (align - 1)) == 0) d->_linearAlignment = align;
+	}
 	free(r);
 	// MTLDeviceFeatureProfile: 10001 = Mac2 + Common3 (a non-Apple GPU Mac: no tile shaders/imageblocks).
 	// The client derives its GPU families and limits from this value alone (PROTOCOL.md section 1).
@@ -2900,7 +2911,7 @@ static void vk_make_device(void) {
 	d->_profile = prof ? strtoul(prof, NULL, 0) : 10001;
 	d->_vkid = vk_new_id();
 	g_device = d;
-	VKLOG("device \"%s\" registryID %#llx featureProfile %lu", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile);
+	VKLOG("device \"%s\" registryID %#llx featureProfile %lu linearAlign %lu", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile, (unsigned long)d->_linearAlignment);
 }
 
 id<MTLDevice> VKMTLCreateSystemDefaultDevice(void) {

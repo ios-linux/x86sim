@@ -1731,12 +1731,40 @@ static id input_target(UIResponder* r, NSString* oid) {
 			node = parent;
 		}
 	}
-	if (!scope || ![(UIView*)r isDescendantOfView:scope]) return nil;
+	if (!scope) return nil;
+	if (![(UIView*)r isDescendantOfView:scope]) {
+		// Compose Multiplatform hosts CMPTextInputView as a sibling of SkikoUIView under
+		// the same hosting controller view; walk up to the lowest common ancestor only when
+		// r has no conflicting identifier and remains the sole UIKeyInput view there.
+		UIView* common = scope.superview;
+		while (common && ![(UIView*)r isDescendantOfView:common]) common = common.superview;
+		if (!common || ((UIView*)r).accessibilityIdentifier.length || !unique_editor(common, r, nil, nil)) return nil;
+		scope = common;
+	}
 	NSString* ident = nil;
 	if (scope != target && scope != r) {
-		// Sibling proxies sharing a hosting view need a field-specific identity.
+		// Sibling proxies sharing a hosting view need either matching field identifiers,
+		// or a unique unnamed UIKeyInput responder (e.g. Compose CMPTextInputView) bound
+		// to an actively editing (kTraitIsEditing) or frame-matched (>60% IoU) proxy.
+		NSString* rIdent = ((UIView*)r).accessibilityIdentifier;
 		ident = [target respondsToSelector:@selector(accessibilityIdentifier)] ? [target accessibilityIdentifier] : nil;
-		if (!ident.length || ![ident isEqual:((UIView*)r).accessibilityIdentifier]) return nil;
+		if (rIdent.length) {
+			if (!ident.length || ![ident isEqual:rIdent]) return nil;
+		} else {
+			ident = nil;
+			if (!unique_editor(scope, r, nil, nil)) return nil;
+			BOOL editing = (traits & kTraitIsEditing) != 0;
+			BOOL frameMatch = NO;
+			if (!editing && [target respondsToSelector:@selector(accessibilityFrame)] && ((UIView*)r).window) {
+				CGRect tf = [target accessibilityFrame];
+				CGRect rf = to_screen((UIView*)r, ((UIView*)r).bounds);
+				CGRect inter = CGRectIntersection(tf, rf);
+				double ai = CGRectIsNull(inter) ? 0.0 : (double)inter.size.width * (double)inter.size.height;
+				double au = (double)tf.size.width * (double)tf.size.height + (double)rf.size.width * (double)rf.size.height - ai;
+				frameMatch = au > 0.0 && ai / au > 0.6;
+			}
+			if (!editing && !frameMatch) return nil;
+		}
 	}
 	return unique_editor(scope, r, ident, nil) ? target : nil;
 }
@@ -1860,11 +1888,21 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		return;
 	}
 	if ([req[@"clear"] boolValue]) {
-		if (![writer conformsToProtocol:@protocol(UITextInput)]) { reply(rejected()); return; }
-		id<UITextInput> input = (id<UITextInput>)writer;
-		UITextRange* all = [input textRangeFromPosition:input.beginningOfDocument toPosition:input.endOfDocument];
-		if (!all || !valid()) { reply(rejected()); return; }
-		[input replaceRange:all withText:text];
+		if (!valid()) { reply(rejected()); return; }
+		UITextRange* all = nil;
+		if ([writer conformsToProtocol:@protocol(UITextInput)]) {
+			id<UITextInput> input = (id<UITextInput>)writer;
+			UITextPosition* start = input.beginningOfDocument;
+			UITextPosition* end = input.endOfDocument;
+			if (start && end) all = [input textRangeFromPosition:start toPosition:end];
+		}
+		if (all) {
+			[(id<UITextInput>)writer replaceRange:all withText:text];
+		} else {
+			if ([writer respondsToSelector:@selector(selectAll:)]) [writer selectAll:nil];
+			[(id<UIKeyInput>)writer deleteBackward];
+			if (text.length) [(id<UIKeyInput>)writer insertText:text];
+		}
 	} else {
 		[(id<UIKeyInput>)writer insertText:text];
 	}
