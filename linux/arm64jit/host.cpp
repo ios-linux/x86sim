@@ -461,6 +461,10 @@ u64 a64_all_image_infos() {
     return (u64)p;
 }
 u64 a64_main_header() { return g_main_mh; }
+bool a64_is_guest_exec_header(u64 lo, u64 hi) {
+    return (g_main_mh && lo <= g_main_mh && g_main_mh < hi)
+        || (g_dyld_mh && lo <= g_dyld_mh && g_dyld_mh < hi);
+}
 // x86sim profile (prof.cpp): the loaded images (mach header, Darwin path), the main executable first
 void a64_image_list(std::vector<std::pair<u64, std::string>> &out) {
     auto rd = [](u64 a, void *to, size_t n) {
