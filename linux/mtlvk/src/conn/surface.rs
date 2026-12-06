@@ -1401,7 +1401,8 @@ mod tests {
 
     #[test]
     fn only_a_success_reply_publishes_an_fd() {
-        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        let mut rbuf = RecvBuf::new(rx.as_raw_fd());
         for success in [false, true] {
             let result = if success {
                 Ok((42, File::open("/dev/null").unwrap(), 3264))
@@ -1409,8 +1410,7 @@ mod tests {
                 Err("unsupported".into())
             };
             send_reply(&mut tx, 9, result).unwrap();
-            let (header, fd) = recv_header(rx.as_raw_fd()).unwrap();
-            let fd = fd.map(|raw| unsafe { OwnedFd::from_raw_fd(raw) });
+            let (header, fd) = rbuf.recv_header().unwrap();
             assert_eq!(fd.is_some(), success);
             let mut h = Rd::new(&header);
             assert_eq!(
@@ -1418,7 +1418,7 @@ mod tests {
                 (TEX_ALLOC_SURFACE | REPLY, 16, 9)
             );
             let mut body = [0; 16];
-            rx.read_exact(&mut body).unwrap();
+            rbuf.read_exact(&mut body).unwrap();
             let mut b = Rd::new(&body);
             assert_eq!(
                 (b.i32(), b.u32(), b.u64()),
