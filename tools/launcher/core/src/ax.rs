@@ -3529,6 +3529,7 @@ mod tests {
         let slow_fg = dir.join("x86sim-ax-fixture-slowfg-200.fg");
         std::fs::write(&slow_fg, "com.example.slow\n").unwrap();
         let listener = UnixListener::bind(&slow_sock).unwrap();
+        let (first_done_tx, first_done_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             for (idx, stream) in listener.incoming().take(2).enumerate() {
                 let mut stream = stream.unwrap();
@@ -3536,11 +3537,12 @@ mod tests {
                 let _ = BufReader::new(&stream).read_line(&mut line);
                 if idx == 0 {
                     // Exceeds snapshot #1 timeout (350 ms) to simulate slow cold launch.
-                    std::thread::sleep(Duration::from_millis(550));
+                    std::thread::sleep(Duration::from_millis(450));
+                    let _ = first_done_tx.send(());
                     continue;
                 }
                 // Exceeds old 80 ms stuck timeout, well below 350 ms snapshot #2 timeout.
-                std::thread::sleep(Duration::from_millis(140));
+                std::thread::sleep(Duration::from_millis(160));
                 let reply = json!({
                     "pid": 200,
                     "bundle": "com.example.slow",
@@ -3559,8 +3561,9 @@ mod tests {
         let s1 = snapshot_once_with_guest_states(&inst, opts, Some(states.clone())).unwrap();
         assert!(s1.foreground_incomplete);
         assert_eq!(s1.incomplete_reason.as_deref(), Some("fg_timeout"));
+        first_done_rx.recv().unwrap();
 
-        // Snapshot #2 must NOT be trapped at 80 ms; the 140 ms healthy reply must succeed.
+        // Snapshot #2 must NOT be trapped at 80 ms; the 160 ms healthy reply must succeed.
         let s2 = snapshot_once_with_guest_states(&inst, opts, Some(states)).unwrap();
         assert!(!s2.foreground_incomplete);
         assert!(s2.front.contains(&"com.example.slow".to_string()));
