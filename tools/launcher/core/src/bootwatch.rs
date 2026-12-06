@@ -79,13 +79,16 @@ pub enum Verdict {
 }
 
 /// What the stall rules make of one moment of a boot: `uptime` s since launchd_sim started, a lit frame seen this boot,
-/// `idle_for` s without CPU in a row
-fn judge(uptime: f64, framed: bool, idle_for: f64, no_frame_s: f64, idle_s: f64) -> Option<String> {
+/// `idle_for` s without CPU in a row, and optional `home_s` (> 0) overall deadline before home/liveness is reached.
+fn judge(uptime: f64, framed: bool, idle_for: f64, no_frame_s: f64, idle_s: f64, home_s: f64) -> Option<String> {
     if !framed && uptime >= no_frame_s {
         return Some(format!("no frame {uptime:.0} s into the boot"));
     }
     if uptime >= GRACE_S && idle_for >= idle_s {
         return Some(format!("no CPU for {idle_for:.0} s, {uptime:.0} s into the boot, before its home screen"));
+    }
+    if home_s > 0.0 && uptime >= home_s {
+        return Some(format!("stuck before home (boot logo) {uptime:.0} s into the boot"));
     }
     None
 }
@@ -100,7 +103,12 @@ fn home_input(inst: &Instance) -> Verdict {
 
 /// Watches a boot until it reaches home, stops, or stalls. `test` (A64_STALL_TEST=1): home never counts.
 pub fn watch(inst: &Instance, test: bool) -> Verdict {
-    let (no_frame_s, idle_s, idle_cpu) = (env_s("A64_STALL_NOFRAME", 180.0), env_s("A64_STALL_IDLE", 30.0), env_s("A64_STALL_IDLE_CPU", IDLE_CPU));
+    let (no_frame_s, idle_s, idle_cpu, home_s) = (
+        env_s("A64_STALL_NOFRAME", 180.0),
+        env_s("A64_STALL_IDLE", 30.0),
+        env_s("A64_STALL_IDLE_CPU", IDLE_CPU),
+        env_s("A64_STALL_HOME", 420.0),
+    );
     let mut mon = instance::Monitor::default();
     let t0 = Instant::now();
     let (mut framed, mut idle_since): (bool, Option<Instant>) = (false, None);
@@ -128,7 +136,7 @@ pub fn watch(inst: &Instance, test: bool) -> Verdict {
                 idle_since = None;
             }
             let idle_for = idle_since.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
-            if let Some(why) = judge(up, framed, idle_for, no_frame_s, idle_s) {
+            if let Some(why) = judge(up, framed, idle_for, no_frame_s, idle_s, home_s) {
                 // a shell that answers its reader is up: its home frame is only not recognised
                 if !test && crate::liveness::check(inst, b).responsive == Some(true) {
                     return home_input(inst);
@@ -225,15 +233,18 @@ mod tests {
 
     #[test]
     fn stall_rules() {
-        // a busy boot with frames: never
-        assert_eq!(judge(400.0, true, 0.0, 180.0, 30.0), None);
+        // a busy boot with frames below home_s (or with home_s disabled): never
+        assert_eq!(judge(400.0, true, 0.0, 180.0, 30.0, 0.0), None);
+        assert_eq!(judge(400.0, true, 0.0, 180.0, 30.0, 420.0), None);
+        // Apple boot-logo stall (framed=true, active CPU, never reaches home): caught at home_s
+        assert!(judge(420.0, true, 0.0, 180.0, 30.0, 420.0).unwrap().contains("before home"));
         // no frame: only after the limit
-        assert_eq!(judge(170.0, false, 0.0, 180.0, 30.0), None);
-        assert!(judge(181.0, false, 0.0, 180.0, 30.0).unwrap().starts_with("no frame"));
+        assert_eq!(judge(170.0, false, 0.0, 180.0, 30.0, 420.0), None);
+        assert!(judge(181.0, false, 0.0, 180.0, 30.0, 420.0).unwrap().starts_with("no frame"));
         // idle: 30 s in a row, after the grace
-        assert_eq!(judge(40.0, true, 29.0, 180.0, 30.0), None);
-        assert!(judge(40.0, true, 30.0, 180.0, 30.0).unwrap().starts_with("no CPU for 30 s"));
-        assert_eq!(judge(15.0, true, 30.0, 180.0, 30.0), None);
+        assert_eq!(judge(40.0, true, 29.0, 180.0, 30.0, 420.0), None);
+        assert!(judge(40.0, true, 30.0, 180.0, 30.0, 420.0).unwrap().starts_with("no CPU for 30 s"));
+        assert_eq!(judge(15.0, true, 30.0, 180.0, 30.0, 420.0), None);
         let d = std::env::temp_dir().join(format!("bootwatch-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         assert!(!restarted_recently(&d));
