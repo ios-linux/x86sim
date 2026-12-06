@@ -257,6 +257,16 @@ fn release_unused_index(class: IndexClass, index: u32) {
     indices().release_unused_index(class, index);
 }
 
+/// Refcounted ownership of a set-1 descriptor index; returns the slot to the retirement queue
+/// only after the last texture/view/plane handle referencing it drops.
+struct HeldIndex(IndexClass, u32);
+
+impl Drop for HeldIndex {
+    fn drop(&mut self) {
+        release_index(self.0, self.1);
+    }
+}
+
 /// A pipeline's numbered samplers: a constexpr sampler takes the index its state words took first; a texture read's
 /// or write's sampler takes nothing at its index (0).
 fn sampler_ids(samplers: &[NumberedSampler]) -> Result<Vec<u32>, metal2vulkan_runtime::Error> {
@@ -991,8 +1001,8 @@ pub struct State {
     /// views of a proxied texture count as it (`proxy_views`).
     vram_targets: bool,
     proxies: IdMap<Proxy>,
-    /// the set-1 index each texture or sampler object holds (given back at OBJ_DEL and when the connection ends)
-    idx: IdMap<(IndexClass, u32)>,
+    /// the set-1 index each texture or sampler object holds (given back when the last handle referencing it drops)
+    idx: IdMap<Arc<HeldIndex>>,
     proxy_views: IdMap<u64>,
     shared_vram: HashMap<VramKey, Texture>,
     /// x86Sim RAM 2: the `shared_vram` key of each proxied texture: the VRAM texture goes with the last proxy of its
@@ -1055,9 +1065,7 @@ impl Drop for State {
             diag.report(self.conn, true);
         }
         self.objs.clear();
-        for (_, (class, i)) in self.idx.drain() {
-            release_index(class, i);
-        }
+        self.idx.clear();
     }
 }
 
@@ -1184,6 +1192,36 @@ fn should_reuse_broker_root(root: &TextureDescriptor, desc: &TextureDescriptor) 
         && desc.swizzle == root.swizzle
         && root.mipmap_level_count == 1
         && root.array_length == 1
+}
+
+/// Returns true when a `newTextureViewWithPixelFormat:...` call requests an exact identity view
+/// over `parent` (same pixel format, texture type, full mip/slice range, and identity/no swizzle).
+#[allow(clippy::too_many_arguments)]
+fn is_identity_texture_view(
+    parent: &TextureDescriptor,
+    pf: PixelFormat,
+    tt: TextureType,
+    l0: u64,
+    ln: u64,
+    s0: u64,
+    sn: u64,
+    swz: Option<TextureSwizzleChannels>,
+) -> bool {
+    let total_slices = match parent.texture_type {
+        TextureType::Cube | TextureType::CubeArray => u64::from(parent.array_length) * 6,
+        _ => u64::from(parent.array_length),
+    };
+    let swz_ok = match swz {
+        None => true,
+        Some(s) => s == TextureSwizzleChannels::DEFAULT,
+    };
+    pf == parent.pixel_format
+        && tt == parent.texture_type
+        && l0 == 0
+        && ln == u64::from(parent.mipmap_level_count)
+        && s0 == 0
+        && sn == total_slices
+        && swz_ok
 }
 
 impl State {
@@ -1360,7 +1398,7 @@ impl State {
                         // the shared VRAM texture lives on in another proxy: its index goes with it
                         Some(other) => {
                             if let Some(h) = held.take() {
-                                self.hold_index(other, h.0, Some(h.1));
+                                self.idx.entry(other).or_insert(h);
                             }
                         }
                         None => {
@@ -1368,9 +1406,7 @@ impl State {
                         }
                     }
                 }
-                if let Some((class, i)) = held {
-                    release_index(class, i);
-                }
+                drop(held);
                 None
             }
             TEX_NEW => {
@@ -1929,14 +1965,15 @@ impl State {
         Ok(rid)
     }
 
-    /// Notes the index object `id` holds now (an earlier one of the same id goes back).
+    /// Notes the index object `id` holds now (an earlier one of the same id goes back when its last owner drops).
     fn hold_index(&mut self, id: u64, class: IndexClass, index: Option<u32>) {
-        let old = match index {
-            Some(i) => self.idx.insert(id, (class, i)),
-            None => self.idx.remove(&id),
-        };
-        if let Some((c, i)) = old {
-            release_index(c, i);
+        match index {
+            Some(i) => {
+                self.idx.insert(id, Arc::new(HeldIndex(class, i)));
+            }
+            None => {
+                self.idx.remove(&id);
+            }
         }
     }
 
@@ -2004,12 +2041,20 @@ impl State {
                 if offset == 0 && r.rest() == 1u32.to_le_bytes() {
                     if let Some(root) = plane.view_source(desc, bpr) {
                         let view = if should_reuse_broker_root(root.descriptor(), &desc) {
+                            self.idx.remove(&id);
                             Ok(root.clone())
                         } else {
-                            self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
-                                root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
-                                    .map_err(err("broker surface view"))
-                            })
+                            match plane.cached_derived_view(desc) {
+                                Ok(Some(cached)) => {
+                                    self.idx.remove(&id);
+                                    Ok(cached)
+                                }
+                                Ok(None) => self.indexed(id, desc.pixel_format, root.descriptor().usage, |_, index| {
+                                    root.new_texture_view_with_swizzle(desc.pixel_format, desc.texture_type, 0..1, 0..1, desc.swizzle, index)
+                                        .map_err(err("broker surface view"))
+                                }),
+                                Err(e) => Err(e),
+                            }
                         };
                         if let Ok(t) = view {
                             let rid = t.gpu_resource_id().to_bits();
@@ -2180,16 +2225,48 @@ impl State {
         let tt = TextureType::try_from(ttype).map_err(err("texture type"))?;
         let (levels, slices) = (l0 as u32..(l0 + ln) as u32, s0 as u32..(s0 + sn) as u32);
         let swz = if has_swizzle != 0 { Some(swizzle_channels(sw)?) } else { None };
-        let usage = t.descriptor().usage;
-        let v = self.indexed(id, pf, usage, |_, i| match swz {
-            Some(swz) => t.new_texture_view_with_swizzle(pf, tt, levels, slices, swz, i).map_err(err("new_texture_view_with_swizzle")),
-            None => t.new_texture_view(pf, tt, levels, slices, i).map_err(err("new_texture_view")),
-        })?;
+        let parent_plane = self.broker_planes.get(&parent).cloned();
+        let v = if is_identity_texture_view(t.descriptor(), pf, tt, l0, ln, s0, sn, swz) {
+            if let Some(held) = self.idx.get(&parent).cloned() {
+                self.idx.insert(id, held);
+            } else {
+                self.idx.remove(&id);
+            }
+            t.clone()
+        } else if let Some(plane) = parent_plane.as_ref().filter(|p| {
+            l0 == 0 && ln == 1 && s0 == 0 && sn == 1 && t.descriptor() == p.root_descriptor()
+        }) {
+            let mut derived_desc = *t.descriptor();
+            derived_desc.pixel_format = pf;
+            derived_desc.texture_type = tt;
+            if let Some(s) = swz {
+                derived_desc.swizzle = s;
+            }
+            match plane.cached_derived_view(derived_desc)? {
+                Some(cached) => {
+                    self.idx.remove(&id);
+                    cached
+                }
+                None => {
+                    let usage = t.descriptor().usage;
+                    self.indexed(id, pf, usage, |_, i| match swz {
+                        Some(swz) => t.new_texture_view_with_swizzle(pf, tt, levels, slices, swz, i).map_err(err("new_texture_view_with_swizzle")),
+                        None => t.new_texture_view(pf, tt, levels, slices, i).map_err(err("new_texture_view")),
+                    })?
+                }
+            }
+        } else {
+            let usage = t.descriptor().usage;
+            self.indexed(id, pf, usage, |_, i| match swz {
+                Some(swz) => t.new_texture_view_with_swizzle(pf, tt, levels, slices, swz, i).map_err(err("new_texture_view_with_swizzle")),
+                None => t.new_texture_view(pf, tt, levels, slices, i).map_err(err("new_texture_view")),
+            })?
+        };
         if self.log {
             eprintln!("mtlvk: texture view {id:#x} of {parent:#x}: {pf:?} {tt:?} levels {l0}+{ln} slices {s0}+{sn}");
         }
         let rid = v.gpu_resource_id().to_bits();
-        if let Some(plane) = self.broker_planes.get(&parent).cloned() {
+        if let Some(plane) = parent_plane {
             self.broker_planes.insert(id, plane);
         }
         self.objs.insert(id, Obj::Tex(v));
@@ -4665,5 +4742,50 @@ mod tests {
         let mut mipped = root;
         mipped.mipmap_level_count = 2;
         assert!(!should_reuse_broker_root(&mipped, &exact));
+    }
+
+    #[test]
+    fn identity_texture_view_detects_exact_match_and_rejects_mismatches() {
+        let mut parent = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 1206, 2622);
+        parent.mipmap_level_count = 1;
+        parent.array_length = 1;
+
+        assert!(is_identity_texture_view(&parent, PixelFormat::BGRA8Unorm, TextureType::Type2D, 0, 1, 0, 1, None));
+        assert!(is_identity_texture_view(
+            &parent,
+            PixelFormat::BGRA8Unorm,
+            TextureType::Type2D,
+            0,
+            1,
+            0,
+            1,
+            Some(TextureSwizzleChannels::DEFAULT),
+        ));
+        // Format mismatch (sRGB view over UNORM root) is NOT identity.
+        assert!(!is_identity_texture_view(&parent, PixelFormat::BGRA8UnormSRGB, TextureType::Type2D, 0, 1, 0, 1, None));
+        // Non-identity swizzle is NOT identity.
+        let swz = TextureSwizzleChannels::new(
+            TextureSwizzle::Blue,
+            TextureSwizzle::Green,
+            TextureSwizzle::Red,
+            TextureSwizzle::Alpha,
+        );
+        assert!(!is_identity_texture_view(&parent, PixelFormat::BGRA8Unorm, TextureType::Type2D, 0, 1, 0, 1, Some(swz)));
+        // Type mismatch (2DArray over 2D) is NOT identity.
+        assert!(!is_identity_texture_view(&parent, PixelFormat::BGRA8Unorm, TextureType::Type2DArray, 0, 1, 0, 1, None));
+
+        // Multi-mip / multi-slice parent: only full range is identity.
+        let mut mipped = TextureDescriptor::new(TextureType::Type2DArray, PixelFormat::RGBA8Unorm, 64, 64);
+        mipped.mipmap_level_count = 3;
+        mipped.array_length = 4;
+        assert!(is_identity_texture_view(&mipped, PixelFormat::RGBA8Unorm, TextureType::Type2DArray, 0, 3, 0, 4, None));
+        assert!(!is_identity_texture_view(&mipped, PixelFormat::RGBA8Unorm, TextureType::Type2DArray, 1, 2, 0, 4, None));
+        assert!(!is_identity_texture_view(&mipped, PixelFormat::RGBA8Unorm, TextureType::Type2DArray, 0, 3, 0, 1, None));
+
+        // Cube textures have 6 slices per array_length.
+        let mut cube = TextureDescriptor::new(TextureType::Cube, PixelFormat::RGBA8Unorm, 32, 32);
+        cube.array_length = 1;
+        assert!(is_identity_texture_view(&cube, PixelFormat::RGBA8Unorm, TextureType::Cube, 0, 1, 0, 6, None));
+        assert!(!is_identity_texture_view(&cube, PixelFormat::RGBA8Unorm, TextureType::Cube, 0, 1, 0, 1, None));
     }
 }
