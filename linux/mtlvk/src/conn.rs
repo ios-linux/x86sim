@@ -1171,8 +1171,11 @@ fn timing_add(enc: f64, done: f64, gpu: f64) {
     t.clear();
 }
 
-fn vram_targets_for(is_cpu: bool, env_val: Option<&str>) -> bool {
-    env_val.map(|v| v != "0").unwrap_or(!is_cpu)
+fn vram_targets_for(_is_cpu: bool, env_val: Option<&str>) -> bool {
+    // Keep VRAM render-target proxies enabled by default on Lavapipe too: disabling them
+    // routes non-broker HostMemory IOSurfaces through OverCause::HostMemory OverCopy
+    // (9,192 buffer<->image copies / 51.67 GB per 150s ABBA v8 leg).
+    env_val.map(|v| v != "0").unwrap_or(true)
 }
 
 fn should_reuse_broker_root(root: &TextureDescriptor, desc: &TextureDescriptor) -> bool {
@@ -4632,10 +4635,11 @@ mod tests {
     }
 
     #[test]
-    fn vram_targets_defaults_off_for_cpu_and_honors_env_override() {
-        assert!(!vram_targets_for(true, None));
+    fn vram_targets_defaults_on_and_honors_env_override() {
+        assert!(vram_targets_for(true, None));
         assert!(vram_targets_for(false, None));
         assert!(vram_targets_for(true, Some("1")));
+        assert!(!vram_targets_for(true, Some("0")));
         assert!(!vram_targets_for(false, Some("0")));
     }
 
