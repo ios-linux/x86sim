@@ -220,10 +220,10 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub busy: Vec<String>,
     /// At least one foreground tree was unavailable or partial during this collection.
-    #[serde(skip_serializing_if = "is_false", default)]
+    #[serde(skip)]
     pub foreground_incomplete: bool,
     /// Constant ASCII diagnostic code naming the first condition that marked `foreground_incomplete`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(skip)]
     pub incomplete_reason: Option<String>,
     /// the front app's interface orientation as a turn of the panel (0 portrait, 90, 180, 270): `screen` and points
     /// given to tap / swipe are in it
@@ -2993,20 +2993,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collection_completeness_omitted_when_complete_and_emitted_when_incomplete() {
-        let complete = Snapshot::default();
-        let complete_val = serde_json::to_value(complete).unwrap();
-        assert!(complete_val.get("foreground_incomplete").is_none());
-        assert!(complete_val.get("incomplete_reason").is_none());
-
-        let incomplete = Snapshot {
-            foreground_incomplete: true,
-            incomplete_reason: Some("budget".into()),
-            ..Default::default()
-        };
-        let incomplete_val = serde_json::to_value(incomplete).unwrap();
-        assert_eq!(incomplete_val.get("foreground_incomplete"), Some(&json!(true)));
-        assert_eq!(incomplete_val.get("incomplete_reason"), Some(&json!("budget")));
+    fn collection_completeness_is_private() {
+        let scene = Snapshot { foreground_incomplete: true, ..Default::default() };
+        assert!(serde_json::to_value(scene).unwrap().get("foreground_incomplete").is_none());
     }
 
     #[test]
