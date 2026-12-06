@@ -16,8 +16,8 @@ use metal2vulkan::pipeline::{
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
     BlitCommandEncoder, Buffer, BufferLayout, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, DepthStencilState, Device, DispatchType,
-    HostBytes, IndexBuffer, IndexClass, LoadAction, MemoryClass, NumberedSampler, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerState,
-    ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
+    Event, HostBytes, IndexBuffer, IndexClass, LoadAction, MemoryClass, NumberedSampler, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, Resource, ResourceUsage,
+    SamplerState, ScissorRect, SharedEvent, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, Viewport,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -1016,6 +1016,13 @@ pub struct State {
     sync: BufferSyncTracker,
     cb_access: CbBufferAccess,
     helper: CommandQueue,
+    /// P4-4a: orders guest queues after async write-only helper blits without CPU wait_until_completed() stalls.
+    helper_event: Event,
+    helper_epoch: u64,
+    queue_helper_epoch: IdMap<u64>,
+    last_helper_cb: Option<CommandBuffer>,
+    /// Mirror-backed guest buffer IDs read by in-flight async `tex_new_buf` seeds (cleared when helper drains).
+    helper_read_bufs: Vec<u64>,
     out: Sink,
     pub log: bool,
     /// x86Sim: library bytes (by library id) and (library id, name) by function id, kept so that a refused
@@ -1253,6 +1260,20 @@ fn is_identity_texture_view(
         && swz_ok
 }
 
+/// Returns `Some(helper_epoch)` when `queue` has not yet waited on the latest async helper blit epoch,
+/// recording the updated epoch for `queue` so subsequent commits on the same queue skip redundant waits.
+fn helper_wait_epoch(queue_epochs: &mut IdMap<u64>, queue: u64, helper_epoch: u64) -> Option<u64> {
+    if helper_epoch == 0 {
+        return None;
+    }
+    if queue_epochs.get(&queue).copied().unwrap_or(0) < helper_epoch {
+        queue_epochs.insert(queue, helper_epoch);
+        Some(helper_epoch)
+    } else {
+        None
+    }
+}
+
 impl State {
     pub fn new(device: Device, out: Sink) -> Res<State> {
         Self::new_for_gpu(device, out, false)
@@ -1260,6 +1281,7 @@ impl State {
 
     pub fn new_for_gpu(device: Device, out: Sink, is_cpu: bool) -> Res<State> {
         let helper = device.new_command_queue(64).map_err(err("helper queue"))?;
+        let helper_event = device.new_event().map_err(err("helper event"))?;
         let vram_targets = vram_targets_for(is_cpu, std::env::var("MTLVK_VRAM_TARGETS").ok().as_deref());
         if vram_targets {
             eprintln!("mtlvk: render targets over IOSurfaces are drawn in VRAM (MTLVK_VRAM_TARGETS)");
@@ -1274,6 +1296,11 @@ impl State {
             sync: BufferSyncTracker::default(),
             cb_access: CbBufferAccess::default(),
             helper,
+            helper_event,
+            helper_epoch: 0,
+            queue_helper_epoch: IdMap::default(),
+            last_helper_cb: None,
+            helper_read_bufs: Vec::new(),
             out,
             log: std::env::var_os("MTLVK_LOG").is_some(),
             lib_bytes: IdMap::default(),
@@ -1410,6 +1437,7 @@ impl State {
             OBJ_DEL => {
                 let id = r.u64();
                 self.objs.remove(&id);
+                self.queue_helper_epoch.remove(&id);
                 self.mirrors.remove(&id);
                 self.proxies.remove(&id);
                 self.proxy_views.remove(&id);
@@ -2008,7 +2036,7 @@ impl State {
 
     /// Makes a texture through `make` with an index taken where shaders reach a texture of `pf` and `usage`; the
     /// index goes back if the make fails.
-    fn indexed<T>(&mut self, id: u64, pf: PixelFormat, usage: TextureUsage, make: impl FnOnce(&Self, Option<u32>) -> Res<T>) -> Res<T> {
+    fn indexed<T>(&mut self, id: u64, pf: PixelFormat, usage: TextureUsage, make: impl FnOnce(&mut Self, Option<u32>) -> Res<T>) -> Res<T> {
         let index = if texture_reached(pf, usage) { Some(take_index(IndexClass::Texture)?) } else { None };
         match make(self, index) {
             Ok(t) => {
@@ -2169,11 +2197,17 @@ impl State {
                     let (w, h) = (desc.width, desc.height);
                     self.indexed(id, desc.pixel_format, d2.usage, |s, i| {
                         let v = s.device.new_texture(&d2, i).map_err(err("new_texture"))?;
-                        if let Some(m) = s.mirrors.get(&buf) {
-                            m.to_gpu();
+                        let has_mirror = s.mirrors.contains_key(&buf);
+                        if has_mirror {
+                            s.drain_helper_if_reading(buf)?;
+                            if let Some(m) = s.mirrors.get(&buf) {
+                                m.to_gpu();
+                            }
                         }
                         let layout = BufferLayout { offset, bytes_per_row: bpr, bytes_per_image: bpr * h as u64 };
-                        s.helper_blit(|e| e.copy_from_buffer(&b, layout, [w, h, 1], &v, place(0, 0, [0; 3])))?;
+                        s.helper_blit_async(has_mirror.then_some(buf), |e| {
+                            e.copy_from_buffer(&b, layout, [w, h, 1], &v, place(0, 0, [0; 3]))
+                        })?;
                         Ok(v)
                     })
                 }
@@ -2473,8 +2507,54 @@ impl State {
         Region { origin: origin3(x, y, z), size: origin3(w, h, d) }
     }
 
-    /// Runs one blit on the helper queue and waits (CPU-side texture access to non-shared storage).
-    fn helper_blit(&self, f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>) -> Res<()> {
+    /// Drains any pending async helper blit so direct CPU texture/mirror reads or writes see completed GPU work.
+    fn drain_helper(&mut self) -> Res<()> {
+        if let Some(cb) = self.last_helper_cb.take() {
+            if !matches!(cb.status(), CommandBufferStatus::Completed) {
+                cb.wait_until_completed().map_err(err("helper wait"))?;
+            }
+        }
+        self.helper_read_bufs.clear();
+        Ok(())
+    }
+
+    /// Drains pending async helper blits only if `buf_id` was read by an un-awaited `tex_new_buf` seed.
+    fn drain_helper_if_reading(&mut self, buf_id: u64) -> Res<()> {
+        if self.helper_read_bufs.contains(&buf_id) {
+            self.drain_helper()?;
+        }
+        Ok(())
+    }
+
+    /// Runs one write-only blit on the helper queue asynchronously, signaling `helper_event` so
+    /// subsequent guest-queue `cb_commit`s wait in GPU order without blocking the IPC thread.
+    fn helper_blit_async(
+        &mut self,
+        read_buf: Option<u64>,
+        f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>,
+    ) -> Res<()> {
+        let flight = begin_flight();
+        let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
+        let mut enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+        let r = f(&mut enc).map_err(err("blit"));
+        enc.end_encoding();
+        r?;
+        let next_epoch = self.helper_epoch + 1;
+        cb.encode_signal_event(&self.helper_event, next_epoch).map_err(err("helper signal"))?;
+        cb.add_completed_handler(move |_| drop(flight));
+        cb.commit().map_err(err("commit"))?;
+        self.helper_epoch = next_epoch;
+        self.last_helper_cb = Some(cb);
+        if let Some(b) = read_buf {
+            if !self.helper_read_bufs.contains(&b) {
+                self.helper_read_bufs.push(b);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one blit on the helper queue and waits (CPU-side texture readback or synchronous mirror update).
+    fn helper_blit(&mut self, f: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), metal2vulkan_runtime::Error>) -> Res<()> {
         let _flight = begin_flight();
         let cb = self.helper.command_buffer().map_err(err("command buffer"))?;
         let mut enc = cb.blit_command_encoder().map_err(err("blit encoder"))?;
@@ -2483,6 +2563,9 @@ impl State {
         r?;
         cb.commit().map_err(err("commit"))?;
         cb.wait_until_completed().map_err(err("wait"))?;
+        // FIFO on `self.helper` guarantees every earlier async helper blit has also completed.
+        self.last_helper_cb = None;
+        self.helper_read_bufs.clear();
         Ok(())
     }
 
@@ -2492,15 +2575,22 @@ impl State {
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let data = r.bytes(len as usize);
-        let backed_mirror = self.sync.backing_buf(id).and_then(|b| self.mirrors.get(&b)).cloned();
-        if let Some(m) = &backed_mirror {
+        let backing_buf = self.sync.backing_buf(id);
+        let backed_mirror = backing_buf.and_then(|b| self.mirrors.get(&b)).cloned();
+        if let (Some(b), Some(m)) = (backing_buf, &backed_mirror) {
+            self.drain_helper_if_reading(b)?;
             m.to_gpu();
         }
         let t = self.tex(id)?.clone();
+        if t.descriptor().storage_mode != StorageMode::Private {
+            self.drain_helper()?;
+        }
         if let Some(dir) = &KNOBS.dump_replace {
             let n = format!("{}/{id:x}-f{}-{}x{}-bpr{bpr}-l{level}.raw", dir.to_string_lossy(), t.descriptor().pixel_format.as_raw(), region.size[0], region.size[1]);
             let _ = std::fs::write(n, data);
         }
+        let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
+        let needs_sync = backed_mirror.is_some() && !self.proxies.contains_key(&proxy_id);
         let res = match t.replace_region(region, level, slice, HostBytes::from(data), bpr, bpi) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -2514,11 +2604,14 @@ impl State {
                 }
                 let bpi = if bpi == 0 { bpr * region.size[1] as u64 } else { bpi };
                 let layout = BufferLayout { offset: 0, bytes_per_row: bpr, bytes_per_image: bpi };
-                self.helper_blit(|enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
+                if needs_sync {
+                    self.helper_blit(|enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
+                } else {
+                    self.helper_blit_async(None, |enc| enc.copy_from_buffer(&staging, layout, region.size, &t, place(slice as u64, level as u64, region.origin)))
+                }
             }
         };
         if res.is_ok() {
-            let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
             if let Some(p) = self.proxies.get(&proxy_id) {
                 let mut copied_direct = false;
                 let bpp = uncompressed_bpp(t.descriptor().pixel_format);
@@ -2585,9 +2678,13 @@ impl State {
         let region = Self::region(r);
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
-        if let Some(m) = self.sync.backing_buf(id).and_then(|b| self.mirrors.get(&b)) {
-            m.to_gpu();
+        if let Some(b) = self.sync.backing_buf(id) {
+            self.drain_helper_if_reading(b)?;
+            if let Some(m) = self.mirrors.get(&b) {
+                m.to_gpu();
+            }
         }
+        self.drain_helper()?;
         let t = self.tex(id)?.clone();
         let mut out = vec![0u8; len as usize];
         match t.get_bytes(&mut out, bpr, bpi, region, level, slice) {
@@ -2618,6 +2715,9 @@ impl State {
         let count = r.u32();
         r.u32();
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
+        if let Some(wait_epoch) = helper_wait_epoch(&mut self.queue_helper_epoch, queue, self.helper_epoch) {
+            cb.encode_wait_for_event(&self.helper_event, wait_epoch).map_err(err("helper wait"))?;
+        }
         let mut enc = Enc::None;
         // x86Sim: diagnostics, MTLVK_DUMP_PASSES=<dir>: every render pass's colour attachments are copied out
         // after the pass (in this command buffer) and written to <dir> when it completes (MTLVK_DUMP_MAX command
@@ -2778,6 +2878,7 @@ impl State {
         let to_host_mirrors: Vec<Mirror> = if track_mirrors {
             let (to_gpu_ids, to_host_ids) = self.sync.select_sync_ids(&self.cb_access, &self.mirrors);
             for mid in to_gpu_ids {
+                self.drain_helper_if_reading(mid)?;
                 if let Some(m) = self.mirrors.get(&mid) {
                     m.to_gpu();
                 }
@@ -4909,5 +5010,30 @@ mod tests {
         assert_eq!(uncompressed_bpp(PixelFormat::R8Unorm), 1);
         assert_eq!(uncompressed_bpp(PixelFormat::RGBA16Float), 8);
         assert_eq!(uncompressed_bpp(PixelFormat::RGBA32Float), 16);
+    }
+
+    #[test]
+    fn helper_queue_epoch_tracks_per_queue_and_cleans_up_on_del() {
+        let mut queue_epochs = IdMap::default();
+        // No async helper blits yet -> no wait encoded.
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 0), None);
+        assert!(queue_epochs.is_empty());
+
+        // First commit on queue 1 waits on epoch 2; second commit at same epoch skips wait.
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 2), Some(2));
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 2), None);
+
+        // Independent queue 2 still waits once on epoch 2.
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 2, 2), Some(2));
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 2, 2), None);
+
+        // New async helper blit advances epoch to 3 -> both queues wait once more.
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 3), Some(3));
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 3), None);
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 2, 3), Some(3));
+
+        // OBJ_DEL cleanup resets tracking if the queue ID is later reused.
+        queue_epochs.remove(&1);
+        assert_eq!(helper_wait_epoch(&mut queue_epochs, 1, 3), Some(3));
     }
 }
