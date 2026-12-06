@@ -188,7 +188,8 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
     let waited = t0.elapsed().as_secs_f64();
     match observed.or(last) {
         Some(f) if f["text_input"].as_bool() == Some(true) => {
-            bail!("could not confirm focus on {what} after {waited:.1} s; observed {}{} in pid {}", f["class"].as_str().unwrap_or("?"), frame_of(&f), f["pid"])
+            let miss = f["binding_miss"].as_str().map(|m| format!(" miss={m}")).unwrap_or_default();
+            bail!("could not confirm focus on {what} after {waited:.1} s; observed {}{} in pid {}{miss}", f["class"].as_str().unwrap_or("?"), frame_of(&f), f["pid"])
         }
         _ => bail!("tapped {what}, but no text field took the focus within {waited:.1} s (is it a text field? disabled?)"),
     }

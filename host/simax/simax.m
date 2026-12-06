@@ -394,8 +394,9 @@ static NSArray* children_of(id o, BOOL* from_subviews, BOOL* partial) {
 	return @[];
 }
 
-// Objects from the latest tree. Looking up an OID never dereferences a stale address.
-static NSMapTable<NSString*, id>* snapshot_objects;
+// Objects from the latest tree (strong for one snapshot cycle so ephemeral autoreleased
+// accessibility proxies such as Compose CMPAccessibilityElement remain valid for focus/insert_bound).
+static NSMutableDictionary<NSString*, id>* snapshot_objects;
 
 static void emit(Walk* w, id e, int depth, NSString* container) {
 	CGRect f = CGRectZero;
@@ -1466,7 +1467,7 @@ static CGRect focus_frame_of(id item) {
 	return ff;
 }
 
-static id input_target(UIResponder* responder, NSString* oid);
+static id input_target(UIResponder* responder, NSString* oid, const char** missOut);
 static UIResponder* native_writer(UIResponder* responder, id target);
 static void tree(NSDictionary* req, void (^reply)(NSDictionary*));
 
@@ -1528,7 +1529,7 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	w.all = [req[@"all"] boolValue];
 	w.focus = first_responder();
 	w.budget = 20000;
-	snapshot_objects = [NSMapTable strongToWeakObjectsMapTable];
+	snapshot_objects = [NSMutableDictionary dictionary];
 	w.pixels = [NSMutableArray array];
 	if ([req[@"full"] boolValue]) {
 		w.full = YES;
@@ -1583,7 +1584,7 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 			BOOL editor = [@[@"textfield", @"securefield", @"searchfield", @"textview", @"textbox", @"searchbox"] containsObject:row[@"role"]];
 			if (treeResponder && editor && ![row[@"web"] boolValue] && ![row[@"engine"] length]) {
 				@try {
-					id boundTarget = input_target(treeResponder, row[@"oid"]);
+					id boundTarget = input_target(treeResponder, row[@"oid"], NULL);
 					if (boundTarget) {
 						row[@"focused"] = @YES;
 						UIResponder* writer = native_writer(treeResponder, boundTarget);
@@ -1691,6 +1692,7 @@ static BOOL unique_editor(UIView* root, UIResponder* responder, NSString* ident,
 	NSMutableArray<UIView*>* pending = [NSMutableArray arrayWithObject:root];
 	BOOL found = NO;
 	NSUInteger visits = 0;
+	BOOL customResponder = ![responder isKindOfClass:UITextField.class] && ![responder isKindOfClass:UITextView.class];
 	while (pending.count) {
 		if (++visits > 2048) return NO;
 		UIView* v = pending.lastObject;
@@ -1698,7 +1700,15 @@ static BOOL unique_editor(UIView* root, UIResponder* responder, NSString* ident,
 		BOOL matches = coordinator ? ([v isKindOfClass:UITextField.class] && [(UITextField*)v delegate] == coordinator)
 			: ([v conformsToProtocol:@protocol(UIKeyInput)] && (!ident || [ident isEqual:v.accessibilityIdentifier]));
 		if (matches) {
-			if (v != responder) return NO;
+			if (v != responder) {
+				// Ignore unfocused non-UIKit auxiliary UIKeyInput views (e.g. Compose keyboard event views)
+				// when binding a custom UIKeyInput first responder such as CMPTextInputView.
+				if (customResponder && ![v isKindOfClass:UITextField.class] && ![v isKindOfClass:UITextView.class] && !v.isFirstResponder) {
+					[pending addObjectsFromArray:v.subviews];
+					continue;
+				}
+				return NO;
+			}
 			found = YES;
 		}
 		[pending addObjectsFromArray:v.subviews];
@@ -1706,23 +1716,26 @@ static BOOL unique_editor(UIView* root, UIResponder* responder, NSString* ident,
 	return found;
 }
 
-static id input_target(UIResponder* r, NSString* oid) {
-	if (![oid isKindOfClass:NSString.class] || !oid.length) return nil;
+static id input_target(UIResponder* r, NSString* oid, const char** missOut) {
+#define BIND_MISS(reason) do { if (missOut) *missOut = (reason); return nil; } while (0)
+	if (![oid isKindOfClass:NSString.class] || !oid.length) BIND_MISS("no_oid");
 #if SIMAX_WEB
 	if ([NSStringFromClass(r.class) containsString:@"WKContentView"] && [r isKindOfClass:UIView.class]) {
 		for (UIView* v = (UIView*)r; v; v = v.superview) {
 			if (![v isKindOfClass:WKWebView.class]) continue;
 			NSDictionary* frames = objc_getAssociatedObject(v, &web_frame_map_key);
-			return frames[oid] && [oid hasPrefix:[hex(v) stringByAppendingString:@"#dom:"]] ? v : nil;
+			if (frames[oid] && [oid hasPrefix:[hex(v) stringByAppendingString:@"#dom:"]]) return v;
+			BIND_MISS("web_no_frame");
 		}
-		return nil;
+		BIND_MISS("web_no_view");
 	}
 #endif
 	id target = [snapshot_objects objectForKey:oid];
-	if (!target) return nil;
+	if (!target) BIND_MISS("no_target");
+	if ([target isKindOfClass:UIView.class] && !((UIView*)target).window) BIND_MISS("target_no_window");
 	uint64_t traits = [target accessibilityTraits];
 	if (!(traits & (kTraitTextEntry | UIAccessibilityTraitSearchField)) &&
-		![target isKindOfClass:UITextField.class] && ![target isKindOfClass:UITextView.class]) return nil;
+		![target isKindOfClass:UITextField.class] && ![target isKindOfClass:UITextView.class]) BIND_MISS("no_traits");
 	if (target == r) return target;
 	// A shared text-field delegate cannot identify one SwiftUI editor.
 	UITextField* field = nil;
@@ -1734,9 +1747,14 @@ static id input_target(UIResponder* r, NSString* oid) {
 		field = target;
 		coordinator = r;
 	}
-	if (field) return field.window && unique_editor(field.window, field, nil, coordinator) ? target : nil;
+	if (field) {
+		if (field.window && unique_editor(field.window, field, nil, coordinator)) return target;
+		BIND_MISS("delegate_not_unique");
+	}
 	if (ancestor(r, target)) return target;
-	if (![r isKindOfClass:UIView.class]) return nil;
+	if (![r isKindOfClass:UIView.class]) BIND_MISS("r_not_view");
+	UIView* rv = (UIView*)r;
+	if (!rv.window) BIND_MISS("r_no_window");
 	UIView* scope = nil;
 	if ([target isKindOfClass:UIView.class]) scope = target;
 	else if ([target respondsToSelector:@selector(accessibilityContainer)]) {
@@ -1748,42 +1766,50 @@ static id input_target(UIResponder* r, NSString* oid) {
 			node = parent;
 		}
 	}
-	if (!scope) return nil;
-	if (![(UIView*)r isDescendantOfView:scope]) {
+	if (!scope || scope.window != rv.window) BIND_MISS("no_scope");
+	if (![rv isDescendantOfView:scope]) {
 		// Compose Multiplatform hosts CMPTextInputView as a sibling of SkikoUIView under
 		// the same hosting controller view; walk up to the lowest common ancestor only when
-		// r has no conflicting identifier and remains the sole UIKeyInput view there.
+		// r has no conflicting identifier and remains the sole active UIKeyInput view there.
 		UIView* common = scope.superview;
-		while (common && ![(UIView*)r isDescendantOfView:common]) common = common.superview;
-		if (!common || ((UIView*)r).accessibilityIdentifier.length || !unique_editor(common, r, nil, nil)) return nil;
+		while (common && ![rv isDescendantOfView:common]) common = common.superview;
+		if (!common) BIND_MISS("no_common");
+		if (rv.accessibilityIdentifier.length) BIND_MISS("r_has_id");
+		if (!unique_editor(common, r, nil, nil)) BIND_MISS("not_unique_common");
 		scope = common;
 	}
 	NSString* ident = nil;
 	if (scope != target && scope != r) {
 		// Sibling proxies sharing a hosting view need either matching field identifiers,
 		// or a unique unnamed UIKeyInput responder (e.g. Compose CMPTextInputView) bound
-		// to an actively editing (kTraitIsEditing) or frame-matched (>60% IoU) proxy.
-		NSString* rIdent = ((UIView*)r).accessibilityIdentifier;
+		// to an actively editing (kTraitIsEditing) or frame-matched proxy.
+		NSString* rIdent = rv.accessibilityIdentifier;
 		ident = [target respondsToSelector:@selector(accessibilityIdentifier)] ? [target accessibilityIdentifier] : nil;
 		if (rIdent.length) {
-			if (!ident.length || ![ident isEqual:rIdent]) return nil;
+			if (!ident.length || ![ident isEqual:rIdent]) BIND_MISS("id_mismatch");
 		} else {
 			ident = nil;
-			if (!unique_editor(scope, r, nil, nil)) return nil;
+			if (!unique_editor(scope, r, nil, nil)) BIND_MISS("not_unique_scope");
 			BOOL editing = (traits & kTraitIsEditing) != 0;
 			BOOL frameMatch = NO;
-			if (!editing && [target respondsToSelector:@selector(accessibilityFrame)] && ((UIView*)r).window) {
+			if (!editing && [target respondsToSelector:@selector(accessibilityFrame)]) {
 				CGRect tf = [target accessibilityFrame];
-				CGRect rf = to_screen((UIView*)r, ((UIView*)r).bounds);
+				CGRect rf = to_screen(rv, rv.bounds);
 				CGRect inter = CGRectIntersection(tf, rf);
 				double ai = CGRectIsNull(inter) ? 0.0 : (double)inter.size.width * (double)inter.size.height;
 				double au = (double)tf.size.width * (double)tf.size.height + (double)rf.size.width * (double)rf.size.height - ai;
-				frameMatch = au > 0.0 && ai / au > 0.6;
+				BOOL iouMatch = au > 0.0 && ai / au > 0.6;
+				BOOL centerInside = rf.size.width > 0.0 && rf.size.height > 0.0 &&
+					rf.size.width <= tf.size.width + 8.0 && rf.size.height <= tf.size.height + 8.0 &&
+					CGRectContainsPoint(CGRectInset(tf, -2.0, -2.0), CGPointMake(CGRectGetMidX(rf), CGRectGetMidY(rf)));
+				frameMatch = iouMatch || centerInside;
 			}
-			if (!editing && !frameMatch) return nil;
+			if (!editing && !frameMatch) BIND_MISS("not_editing_or_frame");
 		}
 	}
-	return unique_editor(scope, r, ident, nil) ? target : nil;
+	if (!unique_editor(scope, r, ident, nil)) BIND_MISS("not_unique_final");
+	return target;
+#undef BIND_MISS
 }
 
 // A SwiftUI coordinator can own first-responder status while its associated
@@ -1799,23 +1825,32 @@ static BOOL active_input(UIResponder* r) {
 		r && r == first_responder() && r.isFirstResponder;
 }
 
-NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy) {
+NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivacy, const char** missOut) {
 	input_token = nil;
-	if (!active_input(r)) return nil;
-	id target = input_target(r, oid);
+	if (!active_input(r)) { if (missOut) *missOut = "no_active"; return nil; }
+	id target = input_target(r, oid, missOut);
 	if (!target) return nil;
 #if SIMAX_WEB
 	if ([target isKindOfClass:WKWebView.class]) {
-		if (![r conformsToProtocol:@protocol(UIKeyInput)] || obj_secure_signal(r) == 1) return nil;
+		if (![r conformsToProtocol:@protocol(UIKeyInput)] || obj_secure_signal(r) == 1) {
+			if (missOut) *missOut = "web_secure_or_non_input";
+			return nil;
+		}
 	} else
 #endif
 	{
 		UIResponder* writer = native_writer(r, target);
-		if (![writer conformsToProtocol:@protocol(UIKeyInput)] || ![writer respondsToSelector:@selector(isSecureTextEntry)]) return nil;
+		if (![writer conformsToProtocol:@protocol(UIKeyInput)] || ![writer respondsToSelector:@selector(isSecureTextEntry)]) {
+			if (missOut) *missOut = "no_writer_sel";
+			return nil;
+		}
 		BOOL secure = [(id<UITextInputTraits>)writer isSecureTextEntry];
 		// Reject plain binding on any positive secure signal; a virtual proxy (e.g. Compose CMPAccessibilityElement)
 		// without its own isSecureTextEntry selector returns unknownInput (2) and relies on the live bound writer.
-		if (!secure && (obj_secure_signal(r) == 1 || simax_input_privacy(target, [target accessibilityTraits]) == 1)) return nil;
+		if (!secure && (obj_secure_signal(r) == 1 || simax_input_privacy(target, [target accessibilityTraits]) == 1)) {
+			if (missOut) *missOut = "secure_mismatch";
+			return nil;
+		}
 		*verifiedPrivacy = secure ? 1 : 0;
 	}
 	bound_responder = r;
@@ -1845,7 +1880,7 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	input_token = nil;
 	NSString* text = req[@"text"];
 	if (![text isKindOfClass:NSString.class] || !active_input(r) || ![req[@"oid"] isEqual:hex(r)] ||
-		!target || target != input_target(r, oid)) { reply(rejected()); return; }
+		!target || target != input_target(r, oid, NULL)) { reply(rejected()); return; }
 	NSDictionary* ack = @{ @"inserted": @YES, @"pid": @(getpid()), @"oid": hex(r), @"expected_oid": oid };
 #if SIMAX_WEB
 	if ([target isKindOfClass:WKWebView.class]) {
@@ -1892,7 +1927,7 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	if ([req[@"submit"] boolValue] || (!secure && ![req[@"mode"] isEqual:@"plain"])) { reply(rejected()); return; }
 	UIResponder* writer = native_writer(r, target);
 	BOOL (^valid)(void) = ^BOOL{
-		if (!active_input(r) || target != input_target(r, oid) ||
+		if (!active_input(r) || target != input_target(r, oid, NULL) ||
 			native_writer(r, target) != writer || ![writer conformsToProtocol:@protocol(UIKeyInput)] ||
 			![writer respondsToSelector:@selector(isSecureTextEntry)] || [(id<UITextInputTraits>)writer isSecureTextEntry] != secure) return NO;
 		return secure || (obj_secure_signal(r) != 1 && simax_input_privacy(target, [target accessibilityTraits]) != 1);
