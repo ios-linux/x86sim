@@ -331,6 +331,33 @@ fn store_action(raw: u32) -> Res<StoreAction> {
     })
 }
 
+/// Whether `raw` (`MTLStoreAction`) preserves/stores rendered data in the primary attachment.
+/// `DontCare` (0) and `MultisampleResolve` (2) discard the primary attachment.
+fn store_action_writes_attachment(raw: u32) -> bool {
+    matches!(raw, 1 | 3 | 4 | 5)
+}
+
+/// Whether `raw` (`MTLStoreAction`) writes into `resolve_tex`.
+fn store_action_writes_resolve(raw: u32) -> bool {
+    matches!(raw, 2 | 3 | 4)
+}
+
+/// Whether a compute shader binding can write to a texture (`MTLTextureUsageShaderWrite`).
+fn compute_texture_is_writable(usage: TextureUsage) -> bool {
+    usage.contains(TextureUsage::SHADER_WRITE)
+}
+
+fn uncompressed_bpp(pixel_format: PixelFormat) -> u64 {
+    match pixel_format.as_raw() {
+        10 | 13 => 1,
+        25 | 30 => 2,
+        53 | 54 | 55 | 65 | 70 | 71 | 80 | 81 | 90 | 92 | 93 | 94 => 4,
+        105 | 115 => 8,
+        125 => 16,
+        _ => 0,
+    }
+}
+
 fn viewport(c: &mut Rd) -> Viewport {
     Viewport { origin_x: c.f64(), origin_y: c.f64(), width: c.f64(), height: c.f64(), znear: c.f64(), zfar: c.f64() }
 }
@@ -719,9 +746,11 @@ impl BufferSyncTracker {
                     let raw = read_att(&mut c);
                     if raw.tex != 0 {
                         self.note_tex_read(access, raw.tex);
-                        self.note_tex_write(access, raw.tex);
+                        if store_action_writes_attachment(raw.store) {
+                            self.note_tex_write(access, raw.tex);
+                        }
                     }
-                    if raw.resolve_tex != 0 {
+                    if raw.resolve_tex != 0 && store_action_writes_resolve(raw.store) {
                         self.note_tex_write(access, raw.resolve_tex);
                     }
                 }
@@ -2463,7 +2492,6 @@ impl State {
         let (level, slice) = (r.u32(), r.u32());
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let data = r.bytes(len as usize);
-        self.mark(id);
         let backed_mirror = self.sync.backing_buf(id).and_then(|b| self.mirrors.get(&b)).cloned();
         if let Some(m) = &backed_mirror {
             m.to_gpu();
@@ -2490,6 +2518,61 @@ impl State {
             }
         };
         if res.is_ok() {
+            let proxy_id = *self.proxy_views.get(&id).unwrap_or(&id);
+            if let Some(p) = self.proxies.get(&proxy_id) {
+                let mut copied_direct = false;
+                let bpp = uncompressed_bpp(t.descriptor().pixel_format);
+                if level == 0
+                    && slice == 0
+                    && region.origin[2] == 0
+                    && region.size[2] == 1
+                    && bpp > 0
+                {
+                    if let Some(dst_ptr) = p.buf.contents() {
+                        let w = u64::from(region.size[0]);
+                        let h = u64::from(region.size[1]);
+                        let ox = u64::from(region.origin[0]);
+                        let oy = u64::from(region.origin[1]);
+                        let row_bytes = w.saturating_mul(bpp);
+                        let src_bpr = if bpr == 0 { row_bytes } else { bpr };
+                        let src_needed = if h == 0 {
+                            0
+                        } else {
+                            (h - 1).saturating_mul(src_bpr).saturating_add(row_bytes)
+                        };
+                        let dst_row_end = ox.saturating_mul(bpp).saturating_add(row_bytes);
+                        let dst_end = if h == 0 {
+                            p.offset
+                        } else {
+                            p.offset
+                                .saturating_add((oy + h - 1).saturating_mul(p.bpr))
+                                .saturating_add(dst_row_end)
+                        };
+                        if src_bpr >= row_bytes
+                            && p.bpr >= dst_row_end
+                            && src_needed <= data.len() as u64
+                            && dst_end <= p.buf.length()
+                        {
+                            for row in 0..h {
+                                let src_off = (row * src_bpr) as usize;
+                                let dst_off = (p.offset + (oy + row) * p.bpr + ox * bpp) as usize;
+                                // SAFETY: bounds checked above against `data.len()` and `p.buf.length()`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        data.as_ptr().add(src_off),
+                                        dst_ptr.as_ptr().add(dst_off),
+                                        row_bytes as usize,
+                                    );
+                                }
+                            }
+                            copied_direct = true;
+                        }
+                    }
+                }
+                if !copied_direct {
+                    self.mark(id);
+                }
+            }
             if let Some(m) = &backed_mirror {
                 m.to_host();
             }
@@ -2980,9 +3063,11 @@ impl State {
                 if KNOBS.log_passes {
                     eprintln!("mtlvk: compute texture {t:#x} index {index}");
                 }
-                self.mark(t);
-                let t = if t == 0 { None } else { Some(self.tex(t)?) };
-                enc.set_texture(t, index).map_err(e)?;
+                let tex = if t == 0 { None } else { Some(self.tex(t)?) };
+                if tex.is_some_and(|tex| compute_texture_is_writable(tex.descriptor().usage)) {
+                    self.mark(t);
+                }
+                enc.set_texture(tex, index).map_err(e)?;
             }
             C_CS_SAMPLER => {
                 let (s, index, has_lod, lmin, lmax) = (c.u64(), c.u32(), c.u32(), c.f32(), c.f32());
@@ -3272,8 +3357,12 @@ impl State {
                     raw.tex, raw.level, raw.slice, raw.load, raw.store, raw.clear, raw.resolve_tex
                 );
             }
-            self.mark(raw.tex);
-            self.mark(raw.resolve_tex);
+            if raw.tex != 0 && store_action_writes_attachment(raw.store) {
+                self.mark(raw.tex);
+            }
+            if raw.resolve_tex != 0 && store_action_writes_resolve(raw.store) {
+                self.mark(raw.resolve_tex);
+            }
             let tex = if raw.tex == 0 { None } else { Some(self.tex(raw.tex)?.clone()) };
             let resolve = (if raw.resolve_tex == 0 { None } else { Some(self.tex(raw.resolve_tex)?.clone()) }, raw.resolve_level, raw.resolve_slice);
             Ok(Att { tex, level: raw.level, slice: raw.slice, plane: raw.plane, load: raw.load, store: raw.store, clear: raw.clear, resolve })
@@ -4787,5 +4876,37 @@ mod tests {
         cube.array_length = 1;
         assert!(is_identity_texture_view(&cube, PixelFormat::RGBA8Unorm, TextureType::Cube, 0, 1, 0, 6, None));
         assert!(!is_identity_texture_view(&cube, PixelFormat::RGBA8Unorm, TextureType::Cube, 0, 1, 0, 1, None));
+    }
+
+    #[test]
+    fn vram_proxy_writeback_gating_respects_store_action_and_compute_usage() {
+        // StoreAction: 0=DontCare, 1=Store, 2=MultisampleResolve, 3=StoreAndMultisampleResolve,
+        // 4=Unknown, 5=CustomSampleDepthStore.
+        assert!(!store_action_writes_attachment(0));
+        assert!(store_action_writes_attachment(1));
+        assert!(!store_action_writes_attachment(2));
+        assert!(store_action_writes_attachment(3));
+        assert!(store_action_writes_attachment(4));
+        assert!(store_action_writes_attachment(5));
+
+        assert!(!store_action_writes_resolve(0));
+        assert!(!store_action_writes_resolve(1));
+        assert!(store_action_writes_resolve(2));
+        assert!(store_action_writes_resolve(3));
+        assert!(store_action_writes_resolve(4));
+        assert!(!store_action_writes_resolve(5));
+
+        // Compute texture binding marks writeback only when SHADER_WRITE is declared.
+        assert!(!compute_texture_is_writable(TextureUsage::SHADER_READ));
+        assert!(!compute_texture_is_writable(TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET));
+        assert!(compute_texture_is_writable(TextureUsage::SHADER_WRITE));
+        assert!(compute_texture_is_writable(TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE));
+
+        // Uncompressed bytes-per-texel lookup used for direct proxy tex_replace writeback.
+        assert_eq!(uncompressed_bpp(PixelFormat::BGRA8Unorm), 4);
+        assert_eq!(uncompressed_bpp(PixelFormat::RGBA8Unorm), 4);
+        assert_eq!(uncompressed_bpp(PixelFormat::R8Unorm), 1);
+        assert_eq!(uncompressed_bpp(PixelFormat::RGBA16Float), 8);
+        assert_eq!(uncompressed_bpp(PixelFormat::RGBA32Float), 16);
     }
 }
