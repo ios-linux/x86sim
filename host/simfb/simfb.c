@@ -376,19 +376,20 @@ EXPORT uint32_t SFBSwapchainGetMaxSurfacesPerOperation(SFBSwapchainRef sc) { ret
 EXPORT bool SFBSwapchainAcquireSurfaceFence(SFBSwapchainRef sc, IOSurfaceRef s, void* a, void* b) { return true; }
 
 static void gpu_hook(void);
-// x86Sim: backpressure. A swap begins only once fewer than SIMFB_MAX_INFLIGHT (default 1) of this display's presents
-// still wait for the GPU, as on Apple's simulator, where the render server cannot start a frame before a swapchain
-// surface is free. Without it the render server encoded frames as fast as the CPU went: on a slow GPU (a 2-CU iGPU
-// drawing an iPad) the GPU queue grew to ~0.5 s of work, which was the lag, and most of those frames were drawn only to
-// be dropped (superseded) once two waited. The wait is cut at SIMFB_BEGIN_WAIT_MS (default 100) so a GPU that stalls
-// never freezes the UI longer than that; 0 in either turns the wait off.
+// x86Sim: backpressure. A swap begins only once fewer than SIMFB_MAX_INFLIGHT (default 2, matching PRESENT_QUEUE) of
+// this display's presents still wait for the GPU, overlapping backboardd CPU encode with Lavapipe execution while
+// staying bounded by CA's 3-surface swapchain rotation. Without it the render server encoded frames as fast as the CPU
+// went: on a slow GPU (a 2-CU iGPU drawing an iPad) the GPU queue grew to ~0.5 s of work, which was the lag, and most
+// of those frames were drawn only to be dropped (superseded) once two waited. The wait is cut at SIMFB_BEGIN_WAIT_MS
+// (default 100) so a GPU that stalls never freezes the UI longer than that; 0 in either turns the wait off.
 static uint64_t now_ns(void);
 static long max_inflight = -1, begin_wait_ms;
 static uint64_t st_begin_waits, st_begin_wait_ns, st_begin_timeouts;
 static void begin_backpressure(struct disp* D) {
 	if (max_inflight < 0) {
 		const char* v = getenv("SIMFB_MAX_INFLIGHT");
-		max_inflight = v ? atol(v) : 1;
+		max_inflight = v ? atol(v) : PRESENT_QUEUE;
+		if (max_inflight > PRESENT_QUEUE) max_inflight = PRESENT_QUEUE;
 		v = getenv("SIMFB_BEGIN_WAIT_MS");
 		begin_wait_ms = v ? atol(v) : 100;
 	}

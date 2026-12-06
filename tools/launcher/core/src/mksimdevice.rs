@@ -762,7 +762,7 @@ fn runtime_job(c: &Ctx, flags: &mut Flags, job: &str, angels: &Path, udid: &str,
         let nodt = c.env.list("X86SIM_NODT", ',');
         if nodt.contains(&format!("-{job}").as_str()) || (!nodt.contains(&job) && !nodt.contains(&"all")) {
             envs.push(("OS_ACTIVITY_DT_MODE".into(), "1".into()));
-        } else if c.env.is("X86SIM_OS_LOG", "off") {
+        } else if matches!(c.env.get("X86SIM_OS_LOG"), Some("off" | "none")) {
             envs.push(("OS_ACTIVITY_MODE".into(), "disable".into()));
         }
     }

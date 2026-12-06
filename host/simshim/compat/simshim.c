@@ -1161,11 +1161,15 @@ static void shim_quiet_os_log(void)
 	// extensions: data/Containers/Bundle/Application/...). libtrace reads OS_ACTIVITY_MODE at its first log call,
 	// after this constructor. (Before logd and diagnosticd were jobs, each message of a process with os_log on looked
 	// up com.apple.diagnosticd: ~45,000 failed lookups in a few minutes, the reason for the quiet mode.)
-	if (access("/private/var/tmp/x86sim-os-log-off", F_OK) != 0)
+	// X86SIM_OS_LOG=off (writes /private/var/tmp/x86sim-os-log-off) silences system daemons while keeping os_log on in
+	// installed apps (for OSLogStore tests). X86SIM_OS_LOG=none (writes /private/var/tmp/x86sim-os-log-none) silences
+	// os_log in installed apps too (eliminating UIKit/RemoteTextInput firehose churn in headless/CI benchmarks).
+	int quiet_all = access("/private/var/tmp/x86sim-os-log-none", F_OK) == 0;
+	if (!quiet_all && access("/private/var/tmp/x86sim-os-log-off", F_OK) != 0)
 		return;
 	char exe[1024];
 	uint32_t exelen = sizeof exe;
-	if (_NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/"))
+	if (!quiet_all && _NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/"))
 		return;
 	if (!getenv("OS_ACTIVITY_MODE") && !getenv("OS_ACTIVITY_DT_MODE"))
 		setenv("OS_ACTIVITY_MODE", "disable", 1);

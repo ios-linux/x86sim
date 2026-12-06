@@ -1181,6 +1181,27 @@ fn is_linear_unorm8_rgba_or_bgra(pf: PixelFormat) -> bool {
     matches!(pf, PixelFormat::BGRA8Unorm | PixelFormat::RGBA8Unorm)
 }
 
+fn format_reflection_bindings(bindings: &[metal2vulkan::reflection::Binding]) -> String {
+    let mut parts = Vec::with_capacity(bindings.len());
+    for b in bindings {
+        let mut s = format!("{:?}[{}] name={:?} used={}", b.binding_type(), b.index(), b.name(), b.is_used());
+        if let Some(bb) = b.buffer() {
+            s.push_str(&format!(" size={} type={:?}", bb.buffer_data_size(), bb.buffer_data_type()));
+            if let Some(st) = bb.buffer_struct_type() {
+                let members: Vec<String> = st
+                    .members()
+                    .iter()
+                    .take(16)
+                    .map(|m| format!("{}@{}:{:?}", m.name(), m.offset(), m.data_type()))
+                    .collect();
+                s.push_str(&format!(" members=[{}]", members.join(", ")));
+            }
+        }
+        parts.push(s);
+    }
+    parts.join("; ")
+}
+
 /// Static shader reflection guard executed once at `rps_new` for QuartzCore `Vfx/Xc` and
 /// `VfxU10/TimgXc_Isrc` pipelines. Verifies that no unexpected fragment buffer/texture bindings
 /// (such as QuartzCore's stale ring-buffer prologue slots `s1[1]`/`s1[2]`) are actually used.
@@ -1212,9 +1233,10 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
         QuadFastKind::VfxXc => {
             if let Some(b) = refl.fragment_bindings().iter().find(|b| b.is_used()) {
                 return Err(format!(
-                    "unexpected used fragment binding {:?}[{}]",
+                    "unexpected used fragment binding {:?}[{}] (frag_bindings: {})",
                     b.binding_type(),
-                    b.index()
+                    b.index(),
+                    format_reflection_bindings(refl.fragment_bindings()),
                 ));
             }
             Ok(())
@@ -1226,7 +1248,10 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
                     (BindingType::Texture, 3) => saw_tex3 = true,
                     (BindingType::Sampler, _) => {}
                     (ty, idx) => {
-                        return Err(format!("unexpected used fragment binding {ty:?}[{idx}]"));
+                        return Err(format!(
+                            "unexpected used fragment binding {ty:?}[{idx}] (frag_bindings: {})",
+                            format_reflection_bindings(refl.fragment_bindings()),
+                        ));
                     }
                 }
             }
@@ -2411,8 +2436,9 @@ impl State {
     }
 
     /// One-shot diagnostic for `MTLVK_QUAD_DIAG=1`: logs when a draw in a large BrokerPlane pass
-    /// flips `pass_opaque_alpha` from `true` to `false` (capped at 6 total lines).
-    fn quad_diag_log_alpha_flip(&self, active_pass: &ActivePass, pso_id: u64) {
+    /// flips `pass_opaque_alpha` from `true` to `false` (capped at 6 total lines), including scissor,
+    /// viewport, draw shape, and stage-0 vertex/uniform bytes to lock down Stage C cutout extraction.
+    fn quad_diag_log_alpha_flip(&self, active_pass: &ActivePass, pso_id: u64, draw_desc: &str) {
         static FLIPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let Some(diag) = active_pass.diag.as_deref() else { return };
         if !diag.color0_is_broker || active_pass.pass_w < 400 {
@@ -2424,9 +2450,35 @@ impl State {
         let name = self.pso_names.get(&pso_id).map_or("?", |s| s.as_ref());
         let meta = self.rps_meta.get(&pso_id);
         eprintln!(
-            "mtlvk quad_diag alpha_flip: conn{} color0={:#x} {}x{} load0={} clear0_a={:.3} pso={:#x} ({name}) meta={meta:?}",
-            self.conn, active_pass.color0_id, active_pass.pass_w, active_pass.pass_h, diag.pass_load0, diag.pass_clear0_a, pso_id
+            "mtlvk quad_diag alpha_flip: conn{} color0={:#x} {}x{} load0={} clear0_a={:.3} pso={:#x} ({name}) meta={meta:?} vp={:?} sc={:?} multi_sc={} eff={:?} {draw_desc}",
+            self.conn,
+            active_pass.color0_id,
+            active_pass.pass_w,
+            active_pass.pass_h,
+            diag.pass_load0,
+            diag.pass_clear0_a,
+            pso_id,
+            diag.viewport,
+            active_pass.scissor,
+            active_pass.multi_scissor,
+            active_pass.effective_rect(),
         );
+        for index in 0..3usize {
+            let (bid, off) = diag.bufs[index];
+            if bid == 0 {
+                continue;
+            }
+            if let Ok(b) = self.buf(bid) {
+                if let Some(p) = b.contents() {
+                    let n = 64usize.min(b.length().saturating_sub(off) as usize);
+                    // SAFETY: `n` is clamped within `b.length() - off`.
+                    let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize), n) };
+                    let u32s: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let f32s: Vec<String> = u32s.iter().map(|&w| format!("{:.3}", f32::from_bits(w))).collect();
+                    eprintln!("mtlvk quad_diag   alpha_flip s0[{index}] buf={bid:#x}+{off}: f32=[{}]", f32s.join(", "));
+                }
+            }
+        }
     }
 
     /// One-shot diagnostic for `MTLVK_QUAD_DIAG=1`: dumps exact geometry/viewport/scissor/index
@@ -2552,6 +2604,27 @@ impl State {
                             hexs.join(" "),
                             f32s.join(", ")
                         );
+                        if stage == 1 && index == 1 {
+                            let full_n = 512usize.min(b.length().saturating_sub(off) as usize);
+                            if full_n > 64 {
+                                // SAFETY: `full_n` is clamped within `b.length() - off`.
+                                let full_bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize), full_n) };
+                                let nz: Vec<String> = full_bytes[64..]
+                                    .chunks_exact(4)
+                                    .enumerate()
+                                    .filter_map(|(i, c)| {
+                                        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                        (w != 0).then(|| format!("+{}={w:08x}({:.4})", 64 + i * 4, f32::from_bits(w)))
+                                    })
+                                    .take(32)
+                                    .collect();
+                                eprintln!(
+                                    "mtlvk quad_diag   s1[1] tail[64..{full_n}] nonzero({}): [{}]",
+                                    nz.len(),
+                                    nz.join(", ")
+                                );
+                            }
+                        }
                     } else {
                         eprintln!("mtlvk quad_diag   s{stage}[{index}] buf={bid:#x}+{off}: not host-visible");
                     }
@@ -5503,7 +5576,11 @@ impl State {
                     {
                         active_pass.pass_opaque_alpha = false;
                         if active_pass.diag.is_some() {
-                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                            self.quad_diag_log_alpha_flip(
+                                active_pass,
+                                active_pass.cur_rps,
+                                &format!("draw prim={p:?} start={start} count={count} inst={inst} base={base}"),
+                            );
                         }
                     }
                     if active_pass.diag.is_some() {
@@ -5541,7 +5618,11 @@ impl State {
                     {
                         active_pass.pass_opaque_alpha = false;
                         if active_pass.diag.is_some() {
-                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                            self.quad_diag_log_alpha_flip(
+                                active_pass,
+                                active_pass.cur_rps,
+                                &format!("draw_indexed prim={p:?} count={count} it={it:?} inst={inst} bv={base_vertex} bi={base_inst}"),
+                            );
                         }
                     }
                     if active_pass.diag.is_some() {
@@ -5577,7 +5658,11 @@ impl State {
                     {
                         active_pass.pass_opaque_alpha = false;
                         if active_pass.diag.is_some() {
-                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                            self.quad_diag_log_alpha_flip(
+                                active_pass,
+                                active_pass.cur_rps,
+                                &format!("draw_indirect prim={p:?} ib={ib:#x}+{off}"),
+                            );
                         }
                     }
                     if !active_pass.load_proxies.is_empty() {
@@ -5599,7 +5684,11 @@ impl State {
                     {
                         active_pass.pass_opaque_alpha = false;
                         if active_pass.diag.is_some() {
-                            self.quad_diag_log_alpha_flip(active_pass, active_pass.cur_rps);
+                            self.quad_diag_log_alpha_flip(
+                                active_pass,
+                                active_pass.cur_rps,
+                                &format!("draw_indexed_indirect prim={p:?} it={it:?}"),
+                            );
                         }
                     }
                     if !active_pass.load_proxies.is_empty() {
