@@ -4031,6 +4031,7 @@ mod tests {
             serve(
                 0,
                 device,
+                false,
                 server,
                 #[cfg(feature = "surface-diag")]
                 false,
