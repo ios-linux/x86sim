@@ -57,7 +57,9 @@ const BACKGROUND_CPU: &[&str] = &[
     "assetsubscriptiond", "assetsubscripti", "localspeechrecognition", "assistant_cdmd", "siriknowledged",
     "siriactionsd", "siriinferenced", "sirittsd", "corespeechd", "biomed", "passd", "financed", "assetsd",
     "medialibraryd", "itunescloudd",
-    "diagnosticd", "kbd", "mediaremoted", "iconservicesagent", "cloudd",
+    // Keep `kbd` (foreground synchronous XPC typing responder) and `diagnosticd` (blocks os_log senders
+    // when stalled) at normal SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
+    "mediaremoted", "iconservicesagent", "cloudd",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
 /// MachServices): paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once idle, because SCHED_IDLE
@@ -1242,10 +1244,14 @@ mod tests {
         let (back_65, _) = j.app_view(&row, false, None, Some(&front), 100.0, 165.0);
         assert!(back_65.iter().any(|s| s == "no visible scene"));
 
-        // diagnosticd and kbd are demoted to SCHED_IDLE (bg_cpu) but never SIGSTOP-paused.
-        assert!(is_background_cpu("/usr/libexec/diagnosticd"));
-        assert!(is_background_cpu("/System/Library/TextInput/kbd"));
+        // diagnosticd and kbd stay at normal SCHED_OTHER priority (never SCHED_IDLE or SIGSTOP-paused)
+        // because kbd is a synchronous foreground typing responder and stalled diagnosticd blocks os_log senders.
+        assert!(!is_background_cpu("/usr/libexec/diagnosticd"));
+        assert!(!is_background_cpu("/System/Library/TextInput/kbd"));
         assert!(!is_extraction_helper("/usr/libexec/diagnosticd"));
         assert!(!is_extraction_helper("/System/Library/TextInput/kbd"));
+        // Pure background housekeeping daemons still get SCHED_IDLE without SIGSTOP.
+        assert!(is_background_cpu("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
+        assert!(!is_extraction_helper("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
     }
 }

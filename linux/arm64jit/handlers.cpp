@@ -711,6 +711,15 @@ static void h_mach_msg(GuestThread &t, u32 i) {
     h_generic(t, i);
     if ((u32)t.x(0) == 0 && (opt & 2 /* MACH_RCV_MSG */) && msg) record_ool((const uint8_t *)msg);
 }
+// mach_msg2_trap(data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
+//                msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size_and_priority, timeout)
+static void h_mach_msg2_trap(GuestThread &t, u32 i) {
+    const u64 data = t.x(0), opt = t.x(1);
+    h_generic(t, i);
+    // Bit 1 (0x2) is MACH_RCV_MSG; bit 32 (0x100000000) is MACH64_MSG_VECTOR (data is vector array, not header).
+    if ((u32)t.x(0) == 0 && (opt & 2 /* MACH_RCV_MSG */) && !(opt & (1ull << 32)) && data)
+        record_ool((const uint8_t *)data);
+}
 
 // Generic >8-argument functions: the 9th+ arguments are packed by natural size/alignment on the Apple arm64 stack
 // (each 8-byte slot on SysV). Sizes are given for each stack argument (manyargs audit).
@@ -1405,7 +1414,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_mach_vm_region", h_mach_vm_region}, {"_vm_region", h_mach_vm_region}, {"_vm_region_64", h_mach_vm_region},
         {"_mprotect", h_cachelock<h_generic>}, {"___mprotect", h_cachelock<h_generic>},
         {"_mach_vm_protect", h_cachelock<h_generic>}, {"_vm_protect", h_cachelock<h_generic>},
-        {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite}, {"_mach_msg", h_mach_msg},
+        {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite}, {"_mach_msg", h_mach_msg}, {"_mach_msg2_trap", h_mach_msg2_trap},
         {"__exit", h_exit}, {"___exit", h_exit}, {"_abort_with_payload", h_abort_with}, {"_abort_with_reason", h_abort_with}, {"_pthread_exit", h_pthread_exit}, {"___pthread_kill", h_kill_like}, {"_pthread_kill", h_kill_like},
         {"___kill", h_kill_like}, {"_kill", h_kill_like},
         {"_thread_get_state", h_thread_get_state}, {"_thread_set_state", h_thread_set_state}, {"_thread_get_register_pointer_values", h_thread_get_register_pointer_values},
