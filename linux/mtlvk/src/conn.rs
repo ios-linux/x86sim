@@ -1417,10 +1417,18 @@ impl State {
 
 const PAGE: u64 = 4096;
 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// x86Sim: smallest render target (in pixels) drawn in VRAM (MTLVK_VRAM_MIN_PIXELS, default 1,000,000: the screen
-/// and the compositor's full-size passes). Smaller surfaces stay in their host pages: iconservicesagent's icons
-/// (CPU-written surfaces it later draws into) came out gray when proxied, as the proxy missed the CPU's writes.
-static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("MTLVK_VRAM_MIN_PIXELS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000));
+/// x86Sim: smallest render target (in pixels) drawn in VRAM (MTLVK_VRAM_MIN_PIXELS, default 200,000: covers
+/// 1x/2x/3x iPhone & iPad full-screen surfaces and compositor passes including 1x 402x874 = 351,348 px).
+/// Smaller surfaces stay in their host pages: iconservicesagent's icons (<= 192x192 = 36,864 px, CPU-written
+/// surfaces it later draws into) came out gray when proxied, as the proxy missed the CPU's writes.
+const DEFAULT_VRAM_MIN_PIXELS: u64 = 200_000;
+
+fn vram_min_pixels_for(env_val: Option<&str>) -> u64 {
+    env_val.and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_VRAM_MIN_PIXELS)
+}
+
+static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| vram_min_pixels_for(std::env::var("MTLVK_VRAM_MIN_PIXELS").ok().as_deref()));
 
 /// x86Sim: MTLVK_TIMING=1: per command buffer, the time to encode it (CB_COMMIT received -> committed), from commit
 /// to the completed handler, and the GPU's own time; a summary (avg/p50/p95/max in ms) every 300 command buffers.
@@ -3096,6 +3104,7 @@ impl State {
         let mut dump_targets: Vec<(Texture, u64)> = Vec::new();
         let mut dumps: Vec<(String, Buffer)> = Vec::new();
         let mut npass = 0u32;
+        let mut rp_count = 0u64;
         let mut active_pass = ActivePass::default();
         let hang_on = crate::hang::enabled();
         let mut sum = crate::hang::summary_enabled().then(crate::hang::Summary::default);
@@ -3167,6 +3176,7 @@ impl State {
                 }
                 C_RENDER_PASS => {
                     enc.end()?;
+                    rp_count += 1;
                     let (pass, ap) = self.pass(&mut c, render_debug)?;
                     active_pass = ap;
                     if render_debug {
@@ -3300,7 +3310,7 @@ impl State {
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
             drop(flight);
             qstat.cbs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            qstat.passes.fetch_add(npass as u64, std::sync::atomic::Ordering::Relaxed);
+            qstat.passes.fetch_add(rp_count, std::sync::atomic::Ordering::Relaxed);
             qstat.wall_ns.fetch_add(qstat_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if token != 0 {
                 crate::hang::done(token, matches!(cb.status(), CommandBufferStatus::Completed));
@@ -5533,6 +5543,17 @@ mod tests {
         assert!(vram_targets_for(true, Some("1")));
         assert!(!vram_targets_for(true, Some("0")));
         assert!(!vram_targets_for(false, Some("0")));
+    }
+
+    #[test]
+    fn vram_min_pixels_covers_1x_full_screen_and_excludes_app_icons() {
+        let def = vram_min_pixels_for(None);
+        assert_eq!(def, 200_000);
+        assert!(402 * 874 >= def, "1x iPhone 17 Pro surface must qualify for VRAM proxy");
+        assert!(375 * 667 >= def, "1x iPhone SE surface must qualify for VRAM proxy");
+        assert!(192 * 192 < def, "iconservicesagent 192x192 icons must stay in host pages");
+        assert_eq!(vram_min_pixels_for(Some("1000000")), 1_000_000);
+        assert_eq!(vram_min_pixels_for(Some("invalid")), def);
     }
 
     #[test]
