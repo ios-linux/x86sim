@@ -221,6 +221,9 @@ pub struct Snapshot {
     /// At least one foreground tree was unavailable or partial during this collection.
     #[serde(skip)]
     pub foreground_incomplete: bool,
+    /// Constant ASCII diagnostic code naming the first condition that marked `foreground_incomplete`.
+    #[serde(skip)]
+    pub incomplete_reason: Option<String>,
     /// the front app's interface orientation as a turn of the panel (0 portrait, 90, 180, 270): `screen` and points
     /// given to tap / swipe are in it
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -514,12 +517,17 @@ fn connect_nb(sock: &Path) -> std::io::Result<UnixStream> {
     }
 }
 
-/// One request to one process; Ok(None): the socket was unavailable or the peer closed without replying
-pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<Value>> {
+enum AskReply {
+    Value(Value),
+    ConnectUnavailable,
+    ClosedEmpty,
+}
+
+fn ask_reply(sock: &Path, req: &Value, timeout: Duration) -> Result<AskReply> {
     let mut s = match connect_nb(sock) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
-            return Ok(None);
+            return Ok(AskReply::ConnectUnavailable);
         }
         Err(e) => return Err(e.into()),
     };
@@ -532,9 +540,17 @@ pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).context("no answer")?;
     if line.is_empty() {
-        return Ok(None);
+        return Ok(AskReply::ClosedEmpty);
     }
-    Ok(Some(serde_json::from_str(&line)?))
+    Ok(AskReply::Value(serde_json::from_str(&line)?))
+}
+
+/// One request to one process; Ok(None): the socket was unavailable or the peer closed without replying
+pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<Value>> {
+    match ask_reply(sock, req, timeout)? {
+        AskReply::Value(v) => Ok(Some(v)),
+        AskReply::ConnectUnavailable | AskReply::ClosedEmpty => Ok(None),
+    }
 }
 
 // Enumerate the markers themselves, so a missing socket cannot hide an owner.
@@ -561,7 +577,7 @@ fn foreground_sockets(inst: &Instance) -> Result<HashSet<PathBuf>> {
 /// phone's first snapshot take 6 s. SpringBoard's answer lists those processes (`suspended`): once it has come, the
 /// ones in that list are not waited for. Their requests finish on their own in the background.
 /// The guest retains ownership of the marker across probes.
-fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Result<Vec<(PathBuf, u64, Result<Value>)>> {
+fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>) -> Result<Vec<(PathBuf, u64, Result<Value>, bool)>> {
     let sockets = foreground_sockets(inst)?;
     let t_start = Instant::now();
     let deadline = t_start + timeout + Duration::from_millis(250);
@@ -573,32 +589,33 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
         pending.insert(sock.clone());
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let r = ask(&sock, &req, t);
+            let r = ask_reply(&sock, &req, t);
             let _ = tx.send((sock, t0.elapsed().as_millis() as u64, r));
         });
     }
     drop(tx);
     let mut out = Vec::new();
     let mut suspended: Option<HashSet<u32>> = None;
-    let mut handle = |p: PathBuf, ms: u64, r: Result<Option<Value>>, pending: &mut HashSet<PathBuf>, suspended: &mut Option<HashSet<u32>>, out: &mut Vec<(PathBuf, u64, Result<Value>)>| {
+    let mut handle = |p: PathBuf, ms: u64, r: Result<AskReply>, pending: &mut HashSet<PathBuf>, suspended: &mut Option<HashSet<u32>>, out: &mut Vec<(PathBuf, u64, Result<Value>, bool)>| {
         pending.remove(&p);
         match r {
-            Ok(None) => out.push((p, ms, Err(anyhow!("missing foreground reply")))),
-            Ok(Some(v)) => {
+            Ok(AskReply::ConnectUnavailable) => out.push((p, ms, Err(anyhow!("missing foreground reply")), true)),
+            Ok(AskReply::ClosedEmpty) => out.push((p, ms, Err(anyhow!("missing foreground reply")), false)),
+            Ok(AskReply::Value(v)) => {
                 if v["bundle"] == SPRINGBOARD && v["pid"].as_u64() == Some(u64::from(pid_of_sock(&p))) {
                     if let Some(a) = v["suspended"].as_array() {
                         *suspended = Some(a.iter().filter_map(Value::as_u64).map(|p| p as u32).collect());
                     }
                 }
-                out.push((p, ms, Ok(v)));
+                out.push((p, ms, Ok(v), false));
             }
-            Err(e) => out.push((p, ms, Err(e))),
+            Err(e) => out.push((p, ms, Err(e), false)),
         }
     };
     while !pending.is_empty() {
         if let Some(sus) = &suspended {
             if pending.iter().all(|p| sus.contains(&pid_of_sock(p))) {
-                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("suspended foreground process")))));
+                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("suspended foreground process")), false)));
                 break;
             }
         }
@@ -616,12 +633,12 @@ fn ask_fg(inst: &Instance, req: &Value, timeout: Duration, stuck: &HashSet<u32>)
                 }
                 let elapsed_ms = t_start.elapsed().as_millis() as u64;
                 for p in pending.drain() {
-                    out.push((p, elapsed_ms, Err(anyhow!("overall ask_fg deadline exceeded"))));
+                    out.push((p, elapsed_ms, Err(anyhow!("overall ask_fg deadline exceeded")), false));
                 }
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("missing foreground worker")))));
+                out.extend(pending.drain().map(|p| (p, 0, Err(anyhow!("missing foreground worker")), false)));
                 break;
             }
         }
@@ -1014,11 +1031,44 @@ pub fn snapshot(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         // once): a fresh phone's first snapshot then listed no home-screen icons. Once more after they load.
         settle(inst, Duration::from_millis(300), Duration::from_secs(2));
         let incomplete = s.foreground_incomplete;
+        let reason = s.incomplete_reason.clone();
         s = snapshot_once(inst, opt)?;
-        s.foreground_incomplete |= incomplete;
+        if incomplete {
+            s.foreground_incomplete = true;
+            if s.incomplete_reason.is_none() {
+                s.incomplete_reason = reason;
+            }
+        }
     }
     s.finish();
     Ok(s)
+}
+
+fn sanitized_partial_reason(v: &Value) -> &'static str {
+    match v["partial_reason"].as_str() {
+        Some("budget") => "budget",
+        Some("depth") => "depth",
+        Some("elements_ex") => "elements_ex",
+        Some("count_ex") => "count_ex",
+        Some("count_max") => "count_max",
+        Some("elem_ex") => "elem_ex",
+        Some("elem_nil") => "elem_nil",
+        Some("frame_ex") => "frame_ex",
+        Some("attr_ex") => "attr_ex",
+        Some("leaf_ex") => "leaf_ex",
+        Some("modal_ex") => "modal_ex",
+        Some("editor_ex") => "editor_ex",
+        Some("no_editor") => "no_editor",
+        Some("walk") => "walk",
+        _ => "other",
+    }
+}
+
+fn mark_incomplete(snap: &mut Snapshot, reason: impl Into<String>) {
+    snap.foreground_incomplete = true;
+    if snap.incomplete_reason.is_none() {
+        snap.incomplete_reason = Some(reason.into());
+    }
 }
 
 fn valid_receiver_elements(v: &Value) -> bool {
@@ -1030,7 +1080,54 @@ fn valid_receiver_elements(v: &Value) -> bool {
     }))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UnresponsiveFg {
+    Suspended,
+    Dead { unlink: bool },
+    LiveIncomplete,
+}
+
+fn live_guest_states(inst: &Instance) -> HashMap<u32, char> {
+    let procs = crate::appstate::scan();
+    let mut states = HashMap::new();
+    for host_pid in crate::appstate::phone_pids(inst, &procs) {
+        if let Some(row) = procs.get(&host_pid) {
+            states.insert(crate::appstate::ns_pid(host_pid), row.state);
+        }
+    }
+    states
+}
+
+fn classify_unresponsive_fg(
+    pid: u32,
+    bundle: &str,
+    connect_unavailable: bool,
+    suspended: &HashSet<u32>,
+    live_guest: &HashMap<u32, char>,
+) -> UnresponsiveFg {
+    if suspended.contains(&pid) {
+        return UnresponsiveFg::Suspended;
+    }
+    // Fail closed when the kernel process table for this simulator instance is unavailable.
+    if live_guest.is_empty() {
+        return UnresponsiveFg::LiveIncomplete;
+    }
+    match live_guest.get(&pid).copied() {
+        None | Some('Z') => UnresponsiveFg::Dead { unlink: connect_unavailable },
+        Some('T' | 't') if is_wallpaper(bundle) => UnresponsiveFg::Suspended,
+        _ => UnresponsiveFg::LiveIncomplete,
+    }
+}
+
 fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
+    snapshot_once_with_guest_states(inst, opt, None)
+}
+
+fn snapshot_once_with_guest_states(
+    inst: &Instance,
+    opt: SnapOpts,
+    mut live_guest: Option<HashMap<u32, char>>,
+) -> Result<Snapshot> {
     let t0 = Instant::now();
     let req = json!({"op": "tree", "fg": true, "all": opt.all, "full": opt.full});
     let timeout = Duration::from_millis(if opt.timeout_ms > 0 { opt.timeout_ms } else { 6000 });
@@ -1043,7 +1140,9 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let mut ep_timings: Vec<String> = Vec::new();
     let was_stuck = std::mem::take(&mut st.stuck);
     let mut snap = Snapshot { phone: inst.name.clone(), platform: inst.platform.clone(), ..Default::default() };
-    snap.foreground_incomplete = !foreground_sockets(inst)?.is_subset(&answered);
+    if !foreground_sockets(inst)?.is_subset(&answered) {
+        mark_incomplete(&mut snap, "fg_missing");
+    }
     let mut fronts: Vec<(u32, String, bool)> = Vec::new();
     // each app's main window on the display (simax offsets an iPadOS window by its scene's place)
     let mut app_rects: HashMap<String, [f64; 4]> = HashMap::new();
@@ -1056,10 +1155,10 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let mut pixels: Vec<crate::ocr::Region> = Vec::new();
     let n_answers = answers.len();
     // SpringBoard's word on the device: locked, and the processes FrontBoard suspended
-    let sb = answers.iter().find_map(|(sock, _, result)| result.as_ref().ok().filter(|v| v["bundle"] == SPRINGBOARD && v["pid"].as_u64() == Some(u64::from(pid_of_sock(sock)))));
+    let sb = answers.iter().find_map(|(sock, _, result, _)| result.as_ref().ok().filter(|v| v["bundle"] == SPRINGBOARD && v["pid"].as_u64() == Some(u64::from(pid_of_sock(sock)))));
     snap.locked = sb.and_then(|v| v["locked"].as_bool()).unwrap_or(false);
     let suspended: HashSet<u32> = sb.and_then(|v| v["suspended"].as_array()).into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as u32).collect();
-    for (sock, ep_ms, r) in answers {
+    for (sock, ep_ms, r, connect_unavailable) in answers {
         let v = match r {
             Ok(v) => {
                 if timing_on {
@@ -1071,20 +1170,33 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
             }
             Err(e) => {
                 let pid = pid_of_sock(&sock);
+                let fg_b = fg_bundle(&sock);
                 if timing_on {
-                    ep_timings.push(format!("{}({pid})=ERR({ep_ms}ms)", fg_bundle(&sock)));
+                    ep_timings.push(format!("{fg_b}({pid})=ERR({ep_ms}ms)"));
                 }
-                if suspended.contains(&pid) {
-                    // suspended (a view service such as SafariViewService after its app closed it keeps a foreground
-                    // scene): exclude it from this collection. The guest owns the marker.
-                    continue;
+                let class = if suspended.contains(&pid) {
+                    UnresponsiveFg::Suspended
+                } else {
+                    let live = live_guest.get_or_insert_with(|| live_guest_states(inst));
+                    classify_unresponsive_fg(pid, &fg_b, connect_unavailable, &suspended, live)
+                };
+                match class {
+                    UnresponsiveFg::Suspended => continue,
+                    UnresponsiveFg::Dead { unlink } => {
+                        if unlink {
+                            let _ = std::fs::remove_file(&sock);
+                            let _ = std::fs::remove_file(sock.with_extension("fg"));
+                        }
+                        continue;
+                    }
+                    UnresponsiveFg::LiveIncomplete => {}
                 }
                 // no answer at all: hung, or suspended (an extension RunningBoard suspended keeps its .fg: it draws
                 // nothing either). Said once (the first time), then it gets a short timeout until it answers again.
-                snap.foreground_incomplete = true;
+                mark_incomplete(&mut snap, "fg_timeout");
                 st.stuck.insert(pid);
                 let who =
-                    format!("{} (pid {pid}: {})", fg_bundle(&sock), if was_stuck.contains(&pid) { "still no answer".to_string() } else { format!("no answer in {:.1} s", timeout.as_secs_f64()) });
+                    format!("{fg_b} (pid {pid}: {})", if was_stuck.contains(&pid) { "still no answer".to_string() } else { format!("no answer in {:.1} s", timeout.as_secs_f64()) });
                 if std::env::var_os("X86SIM_AX_DEBUG").is_some() {
                     eprintln!("ax: {who}: {e:#}");
                 }
@@ -1097,12 +1209,14 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         };
         let bundle = v["bundle"].as_str().unwrap_or("").to_string();
         if let Some(e) = v["error"].as_str() {
-            snap.foreground_incomplete = true;
+            mark_incomplete(&mut snap, "fg_error");
             snap.busy.push(format!("{bundle} (pid {}: {e})", v["pid"].as_u64().unwrap_or(0)));
             continue;
         }
         if let Some(n) = v["web_pending"].as_u64() {
-            snap.foreground_incomplete |= n != 0;
+            if n != 0 {
+                mark_incomplete(&mut snap, "fg_web_pending");
+            }
             snap.busy.push(format!("{bundle} web content ({n} frame(s) did not answer in time; their elements are missing)"));
         }
         if v["animating"].as_bool().unwrap_or(false) {
@@ -1111,15 +1225,25 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         if v["ax_fresh"].as_bool().unwrap_or(false) {
             snap.ax_fresh = true;
         }
-        snap.foreground_incomplete |= bundle.is_empty() || v["pid"].as_u64() != Some(u64::from(pid_of_sock(&sock)));
+        if bundle.is_empty() || v["pid"].as_u64() != Some(u64::from(pid_of_sock(&sock))) {
+            mark_incomplete(&mut snap, "fg_pid");
+        }
         let state = v["state"].as_str().unwrap_or("");
         if state != "active" && state != "inactive" {
-            snap.foreground_incomplete |= !matches!(state, "background" | "none");
+            if !matches!(state, "background" | "none") {
+                mark_incomplete(&mut snap, "fg_state");
+            }
             continue;
         }
-        snap.foreground_incomplete |= !valid_receiver_elements(&v["elements"])
-            || v["partial"].as_bool() != Some(false)
-            || v.get("web_pending").is_some_and(|n| n.as_u64() != Some(0));
+        if !valid_receiver_elements(&v["elements"]) {
+            mark_incomplete(&mut snap, "fg_invalid_els");
+        }
+        if v["partial"].as_bool() != Some(false) {
+            mark_incomplete(&mut snap, format!("fg_partial_{}", sanitized_partial_reason(&v)));
+        }
+        if v.get("web_pending").is_some_and(|n| n.as_u64() != Some(0)) {
+            mark_incomplete(&mut snap, "fg_web_pending");
+        }
         let proc_space = geo.space(&v);
         let pid = v["pid"].as_u64().unwrap_or(0) as u32;
         // the focus (tvOS): the active process's focused item
@@ -1621,7 +1745,7 @@ pub fn front_space(inst: &Instance) -> Space {
     let geo = Geometry::of(inst);
     let front = last(inst).map(|s| s.front).unwrap_or_default();
     let mut best: Option<((u8, usize), Space)> = None;
-    for (_, _, r) in answers {
+    for (_, _, r, _) in answers {
         let Ok(v) = r else { continue };
         let st = v["state"].as_str().unwrap_or("");
         if !matches!(st, "active" | "inactive") || v["error"].is_string() {
@@ -3215,5 +3339,112 @@ mod tests {
         assert_eq!(type_steps("", false, true), vec![Return]);
         assert_eq!(type_steps("", false, false), vec![Text { text: "", clear: false }]);
         assert_eq!(type_steps("a\n\nb", false, false), vec![Text { text: "a", clear: false }, Return, Return, Text { text: "b", clear: false }]);
+    }
+
+    #[test]
+    fn unresponsive_fg_classification_preserves_fail_closed_security() {
+        let empty_sus = HashSet::new();
+        let sus_99 = HashSet::from([99u32]);
+        let empty_live = HashMap::new();
+        let live = HashMap::from([(100u32, 'S'), (101u32, 'Z'), (102u32, 'T'), (103u32, 'R')]);
+
+        // SpringBoard suspended always wins.
+        assert_eq!(classify_unresponsive_fg(99, "com.example.app", true, &sus_99, &empty_live), UnresponsiveFg::Suspended);
+        // Empty kernel process table must fail closed.
+        assert_eq!(classify_unresponsive_fg(99, "com.example.app", true, &empty_sus, &empty_live), UnresponsiveFg::LiveIncomplete);
+        // Dead / zombie guest PID is ignored and eligible for stale-socket unlink only on connect refusal.
+        assert_eq!(classify_unresponsive_fg(99, "com.example.app", true, &empty_sus, &live), UnresponsiveFg::Dead { unlink: true });
+        assert_eq!(classify_unresponsive_fg(99, "com.example.app", false, &empty_sus, &live), UnresponsiveFg::Dead { unlink: false });
+        assert_eq!(classify_unresponsive_fg(101, "com.example.app", true, &empty_sus, &live), UnresponsiveFg::Dead { unlink: true });
+        // Stopped wallpaper poster is excluded; stopped non-wallpaper app fails closed.
+        assert_eq!(classify_unresponsive_fg(102, "com.apple.MercuryPoster", true, &empty_sus, &live), UnresponsiveFg::Suspended);
+        assert_eq!(classify_unresponsive_fg(102, "com.example.app", true, &empty_sus, &live), UnresponsiveFg::LiveIncomplete);
+        // Live sleeping/running PIDs fail closed regardless of bundle.
+        assert_eq!(classify_unresponsive_fg(100, "com.apple.MercuryPoster", true, &empty_sus, &live), UnresponsiveFg::LiveIncomplete);
+        assert_eq!(classify_unresponsive_fg(103, "com.example.app", true, &empty_sus, &live), UnresponsiveFg::LiveIncomplete);
+    }
+
+    #[test]
+    fn dead_fg_marker_is_ignored_and_unlinked_while_live_stays_fail_closed() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("x86sim-ax-dead-fg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = Instance {
+            id: "fixture-deadfg".into(),
+            dir: dir.clone(),
+            name: "test".into(),
+            model: String::new(),
+            model_id: String::new(),
+            runtime_dir: String::new(),
+            runtime_root: dir.clone(),
+            runtime_present: true,
+            unavailable: None,
+            ios: String::new(),
+            platform: "ios".into(),
+            build: String::new(),
+            screen: (390, 844),
+            scale: 3.0,
+            corner: 0.0,
+            ring: dir.join("simfb.ring"),
+            inner: None,
+            sock: dir.join("simhid.sock"),
+            state_dir: dir.clone(),
+            prefix: dir.clone(),
+            log_dir: dir.clone(),
+            is_default: false,
+            udid: "fixture-deadfg".into(),
+            created: 0,
+        };
+
+        let live_sock = dir.join("x86sim-ax-fixture-deadfg-100.sock");
+        let live_fg = dir.join("x86sim-ax-fixture-deadfg-100.fg");
+        std::fs::write(&live_fg, "com.example.live\n").unwrap();
+        let listener = UnixListener::bind(&live_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                let reply = json!({
+                    "pid": 100,
+                    "bundle": "com.example.live",
+                    "state": "active",
+                    "partial": false,
+                    "screen": [390.0, 844.0, 3.0],
+                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
+                    "elements": [{"oid": "0x1", "role": "textfield", "focused": true, "enabled": true, "frame": [10.0, 20.0, 200.0, 40.0]}]
+                });
+                let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+
+        let dead_sock = dir.join("x86sim-ax-fixture-deadfg-99.sock");
+        let dead_fg = dir.join("x86sim-ax-fixture-deadfg-99.fg");
+        let stale = UnixListener::bind(&dead_sock).unwrap();
+        drop(stale); // leaves dead socket file returning ECONNREFUSED
+        std::fs::write(&dead_fg, "com.example.dead\n").unwrap();
+
+        // 1. Live PID in kernel table -> fails closed, preserves files.
+        let s_live = snapshot_once_with_guest_states(&inst, SnapOpts { no_ocr: true, ..Default::default() }, Some(HashMap::from([(99, 'S'), (100, 'S')]))).unwrap();
+        assert!(s_live.foreground_incomplete);
+        assert_eq!(s_live.incomplete_reason.as_deref(), Some("fg_timeout"));
+        assert!(dead_fg.exists() && dead_sock.exists());
+
+        // 2. Stopped wallpaper poster -> excluded cleanly.
+        std::fs::write(&dead_fg, "com.apple.MercuryPoster\n").unwrap();
+        let s_poster = snapshot_once_with_guest_states(&inst, SnapOpts { no_ocr: true, ..Default::default() }, Some(HashMap::from([(99, 'T'), (100, 'S')]))).unwrap();
+        assert!(!s_poster.foreground_incomplete);
+        assert!(dead_fg.exists());
+
+        // 3. Dead PID absent from kernel table -> ignored and stale .sock/.fg unlinked.
+        std::fs::write(&dead_fg, "com.example.dead\n").unwrap();
+        let s_dead = snapshot_once_with_guest_states(&inst, SnapOpts { no_ocr: true, ..Default::default() }, Some(HashMap::from([(100, 'S')]))).unwrap();
+        assert!(!s_dead.foreground_incomplete);
+        assert!(!dead_fg.exists() && !dead_sock.exists());
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

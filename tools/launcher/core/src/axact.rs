@@ -316,6 +316,43 @@ fn deliver_plain(mode: &str, text: &str, clear: bool, submit: bool, keys: bool,
     Ok(redact)
 }
 
+/// Map a `tap_focus` error to a safe constant ASCII token (no element text, labels, values, or class names).
+fn tap_focus_reason(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if let Some(rest) = msg.strip_prefix("incomplete foreground tree (") {
+        let code = rest.trim_end_matches(')');
+        if !code.is_empty() && code.len() <= 32 && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return code.to_string();
+        }
+        return "incomplete_tree".into();
+    }
+    if msg.starts_with("incomplete foreground tree") {
+        return "incomplete_tree".into();
+    }
+    if msg.starts_with("no element ") {
+        return "ref_missing".into();
+    }
+    if msg == "target is not a focusable editor" {
+        return "not_editor".into();
+    }
+    if msg == "target changed" {
+        return "target_changed".into();
+    }
+    if msg.contains("no text field took the focus") {
+        return "no_responder".into();
+    }
+    if let Some((_, tail)) = msg.rsplit_once(" miss=") {
+        let code = tail.split_whitespace().next().unwrap_or("");
+        if !code.is_empty() && code.len() <= 24 && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return format!("miss_{code}");
+        }
+    }
+    if msg.starts_with("could not confirm focus on ") {
+        return "mismatch".into();
+    }
+    "other".into()
+}
+
 fn type_result(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<(Outcome, bool)> {
     let write = |e: &El, f: &Value| {
         let sock = ax::foreground_socket(inst, e.pid).ok_or_else(|| anyhow::anyhow!("missing foreground endpoint"))?;
@@ -370,7 +407,7 @@ fn type_result(inst: &Instance, target: Option<&str>, text: &str, clear: bool, s
         Ok((ax::outcome(inst, did, ax::last(inst), after), false))
     };
     if let Some(t) = target.filter(|t| !t.trim().is_empty()) {
-        let (e, _) = tap_focus(inst, t).map_err(|_| anyhow::anyhow!("could not confirm focus on target"))?;
+        let (e, _) = tap_focus(inst, t).map_err(|err| anyhow::anyhow!("could not confirm focus on target reason={}", tap_focus_reason(&err)))?;
         let snap = ax::snapshot(inst, SnapOpts::default()).map_err(|_| anyhow::anyhow!("foreground snapshot unavailable"))?;
         let current = snap.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid && x.key == e.key && x.role == e.role && x.web == e.web
             && x.enabled && !x.covered && !x.offscreen).ok_or_else(|| anyhow::anyhow!("target changed"))?;
@@ -443,7 +480,7 @@ pub fn find_field(snap: &Snapshot, target: &str) -> Result<El> {
 /// The field for a target on screen now; one scrolled out of view (`snapshot all`) is scrolled into view first
 pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     let snap = ax::snapshot(inst, SnapOpts::default())?;
-    anyhow::ensure!(!snap.foreground_incomplete, "incomplete foreground tree");
+    anyhow::ensure!(!snap.foreground_incomplete, "incomplete foreground tree ({})", snap.incomplete_reason.as_deref().unwrap_or("unknown"));
     let here = find_field(&snap, target);
     if here.as_ref().is_ok_and(is_field) || !matches!(ax::parse_target(target), Target::Text(_)) {
         return here;
@@ -451,7 +488,7 @@ pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     // no field on screen matches: a field scrolled out of view does (also over a text on screen that only contains
     // the words, as a form's summary line does)
     let all = ax::snapshot(inst, SnapOpts { all: true, ..Default::default() })?;
-    anyhow::ensure!(!all.foreground_incomplete, "incomplete foreground tree");
+    anyhow::ensure!(!all.foreground_incomplete, "incomplete foreground tree ({})", all.incomplete_reason.as_deref().unwrap_or("unknown"));
     let e = match find_field(&all, target) {
         Ok(e) if is_field(&e) => e,
         _ => return here,
@@ -461,7 +498,7 @@ pub fn field_el(inst: &Instance, target: &str) -> Result<El> {
     }
     ax::bring_into_view(inst, &e)?;
     let now = ax::snapshot(inst, SnapOpts::default())?;
-    anyhow::ensure!(!now.foreground_incomplete, "incomplete foreground tree");
+    anyhow::ensure!(!now.foreground_incomplete, "incomplete foreground tree ({})", now.incomplete_reason.as_deref().unwrap_or("unknown"));
     now.get(&e.r).filter(|x| x.pid == e.pid && x.oid == e.oid).cloned().ok_or_else(|| anyhow::anyhow!("{target:?} scrolled into view, then not found"))
 }
 
@@ -1443,5 +1480,17 @@ mod tests {
     fn returns_are_kept() {
         assert_eq!(returns("typed \"x\" into UITextField, Return pressed"), ", Return pressed");
         assert_eq!(returns("typed \"x\" into UITextField"), "");
+    }
+
+    #[test]
+    fn tap_focus_reason_keeps_constant_codes_and_redacts_text() {
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("incomplete foreground tree (fg_partial_elem_nil)")), "fg_partial_elem_nil");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("incomplete foreground tree (SECRET VALUE)")), "incomplete_tree");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("no element @e9 on screen now")), "ref_missing");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("target is not a focusable editor")), "not_editor");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("target changed")), "target_changed");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("tapped textfield \"SecretLabel\", but no text field took the focus within 8.0 s")), "no_responder");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("could not confirm focus on textfield \"SecretLabel\" after 2.0 s; observed CMPTextInputView in pid 99 miss=not_unique_common")), "miss_not_unique_common");
+        assert_eq!(tap_focus_reason(&anyhow::anyhow!("could not confirm focus on textfield \"SecretLabel\" after 2.0 s; observed CMPTextInputView in pid 99")), "mismatch");
     }
 }

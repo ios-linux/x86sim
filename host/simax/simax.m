@@ -310,6 +310,7 @@ typedef struct {
 	id focus_item;               // the focus engine's focused item (tvOS: what the remote's select acts on; iPad: keyboard focus)
 	CGRect focus_frame;          // its rect on the screen (CGRectNull: none or unknown)
 	BOOL partial;
+	const char* partial_reason;
 	int budget;                  // max nodes visited
 	// full (the inspector): the containers above the element being walked, the views inside an element (covered) or
 	// holding one (holds): what is left of the interactive views is out of VoiceOver's reach
@@ -367,22 +368,27 @@ static BOOL view_hidden(UIView* v) {
 	return v.hidden || v.alpha < 0.01 || v.accessibilityElementsHidden;
 }
 
-static NSArray* children_of(id o, BOOL* from_subviews, BOOL* partial) {
+static void mark_partial(Walk* w, const char* reason) {
+	w->partial = YES;
+	if (!w->partial_reason) w->partial_reason = reason;
+}
+
+static NSArray* children_of(id o, BOOL* from_subviews, BOOL* partial, const char** reason) {
 	if (from_subviews) *from_subviews = NO;
 	if ([o respondsToSelector:@selector(accessibilityElements)]) {
 		NSArray* a = nil;
-		@try { a = [o accessibilityElements]; } @catch (id ex) { *partial = YES; }
+		@try { a = [o accessibilityElements]; } @catch (id ex) { *partial = YES; if (reason && !*reason) *reason = "elements_ex"; }
 		if (a.count) return a;
 	}
 	NSInteger n = 0;
-	@try { if ([o respondsToSelector:@selector(accessibilityElementCount)]) n = [o accessibilityElementCount]; } @catch (id ex) { *partial = YES; }
+	@try { if ([o respondsToSelector:@selector(accessibilityElementCount)]) n = [o accessibilityElementCount]; } @catch (id ex) { *partial = YES; if (reason && !*reason) *reason = "count_ex"; }
 	if (n > 0 && n != NSNotFound) {
-		if (n > 2000) *partial = YES;
+		if (n > 2000) { *partial = YES; if (reason && !*reason) *reason = "count_max"; }
 		NSMutableArray* a = [NSMutableArray arrayWithCapacity:MIN(n, 2000)];
 		for (NSInteger i = 0; i < n && i < 2000; i++) {
 			id c = nil;
-			@try { c = [o accessibilityElementAtIndex:i]; } @catch (id ex) { *partial = YES; }
-			if (c) [a addObject:c]; else *partial = YES;
+			@try { c = [o accessibilityElementAtIndex:i]; } @catch (id ex) { *partial = YES; if (reason && !*reason) *reason = "elem_ex"; }
+			if (c) [a addObject:c]; else { *partial = YES; if (reason && !*reason) *reason = "elem_nil"; }
 		}
 		return a;
 	}
@@ -400,7 +406,7 @@ static NSMutableDictionary<NSString*, id>* snapshot_objects;
 
 static void emit(Walk* w, id e, int depth, NSString* container) {
 	CGRect f = CGRectZero;
-	@try { f = [e accessibilityFrame]; } @catch (id ex) { w->partial = YES; return; }
+	@try { f = [e accessibilityFrame]; } @catch (id ex) { mark_partial(w, "frame_ex"); return; }
 	if (CGRectIsNull(f) || CGRectIsInfinite(f)) return;
 	f = place(w, f);
 	BOOL on = CGRectIntersectsRect(f, w->clip) && f.size.width > 0.5 && f.size.height > 0.5;
@@ -416,7 +422,7 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 		hint = str([e accessibilityHint]);
 		if ([e respondsToSelector:@selector(accessibilityIdentifier)]) ident = str([e accessibilityIdentifier]);
 	} @catch (id ex) {
-		w->partial = YES;
+		mark_partial(w, "attr_ex");
 		return;
 	}
 	// the status bar's time as drawn: its label is the wall clock, also while a status bar override (simctl
@@ -536,7 +542,7 @@ static void walk(Walk* w, id o, int depth, NSString* container) {
 
 static void walk_in(Walk* w, id o, int depth, NSString* container) {
 	if (!o) return;
-	if (depth > 80 || --w->budget < 0) { w->partial = YES; return; }
+	if (depth > 80 || --w->budget < 0) { mark_partial(w, depth > 80 ? "depth" : "budget"); return; }
 	if ([w->seen containsObject:[NSValue valueWithPointer:(__bridge void*)o]]) return;
 	[w->seen addObject:[NSValue valueWithPointer:(__bridge void*)o]];
 	if ([o isKindOfClass:[UIView class]]) {
@@ -562,7 +568,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		return;
 	}
 	BOOL leaf = NO;
-	@try { leaf = [o isAccessibilityElement]; } @catch (id ex) { w->partial = YES; leaf = NO; }
+	@try { leaf = [o isAccessibilityElement]; } @catch (id ex) { mark_partial(w, "leaf_ex"); leaf = NO; }
 	if (leaf) {
 		emit(w, o, depth, container);
 		// UIKit leaves can still host editable / web content deeper (a cell with a text field): look inside views
@@ -573,7 +579,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		if (!deeper) return;
 	}
 	BOOL from_subviews = NO;
-	NSArray* kids = children_of(o, &from_subviews, &w->partial);
+	NSArray* kids = children_of(o, &from_subviews, &w->partial, &w->partial_reason);
 	// a modal child hides its siblings (VoiceOver's rule). For physical UIView subviews
 	// (ordered back-to-front), find the frontmost visible modal subview and keep it along
 	// with any siblings stacked in front of it (e.g. UIDropShadowView above UIDimmingView
@@ -588,7 +594,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 					break;
 				}
 			} @catch (id ex) {
-				w->partial = YES;
+				mark_partial(w, "modal_ex");
 			}
 		}
 	} else {
@@ -600,7 +606,7 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 					break;
 				}
 			} @catch (id ex) {
-				w->partial = YES;
+				mark_partial(w, "modal_ex");
 			}
 		}
 	}
@@ -1550,7 +1556,9 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		w.clip = CGRectIntersection(w.screen, place(&w, to_screen(wins[i], [wins[i] bounds])));
 		walk(&w, wins[i], 0, nil);
 	}
-	d[@"partial"] = (w.budget < 0 || w.partial) ? @YES : @NO;
+	BOOL isPartial = (w.budget < 0 || w.partial);
+	d[@"partial"] = isPartial ? @YES : @NO;
+	if (isPartial) d[@"partial_reason"] = @(w.partial_reason ?: (w.budget < 0 ? "budget" : "walk"));
 	if (w.focus) d[@"focus"] = hex(w.focus);
 	if (w.pixels.count) d[@"pixels"] = w.pixels;
 	if (w.focus_item) {
@@ -1602,13 +1610,13 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 							}
 						}
 					}
-				} @catch (id ex) { d[@"partial"] = @YES; }
+				} @catch (id ex) { d[@"partial"] = @YES; if (!d[@"partial_reason"]) d[@"partial_reason"] = @"editor_ex"; }
 			}
 			if (!row[@"focused"]) row[@"focused"] = @NO;
 			if (editor && [row[@"focused"] boolValue]) sawEditor = YES;
 			[rows addObject:row];
 		}
-		if (needsEditor && !sawEditor) d[@"partial"] = @YES;
+		if (needsEditor && !sawEditor) { d[@"partial"] = @YES; if (!d[@"partial_reason"]) d[@"partial_reason"] = @"no_editor"; }
 		d[@"elements"] = rows;
 		reply(d);
 	};
