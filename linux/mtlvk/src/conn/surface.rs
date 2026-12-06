@@ -123,12 +123,14 @@ impl LayoutQueryError {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct SurfaceLayout {
     pub(super) pitch: u32,
     pub(super) logical: u64,
     pub(super) mapped: u64,
 }
 
+#[derive(Debug)]
 struct LayoutQuery {
     desc: TextureDescriptor,
     pitch: u64,
