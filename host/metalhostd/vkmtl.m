@@ -14,6 +14,7 @@
 // encoders (state, bindings, draws), textures over buffers and IOSurfaces (the surface's pages from
 // iosurfaced, imported without copies). Anything else is logged ("vkmtl: unimplemented") and answers zero/nil.
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
@@ -72,14 +73,72 @@ static int read_all(int fd, void* p, size_t n) {
 	return 0;
 }
 
+enum { VK_DEL_BATCH_MAX = 32 };
+static uint64_t g_del_batch[VK_DEL_BATCH_MAX];
+static uint32_t g_del_count;
+static dispatch_source_t g_del_timer;
+static int g_del_timer_armed;
+
+static int vk_flush_del_locked(int sock) {
+	if (!g_del_count) return 0;
+	uint32_t n = g_del_count;
+	g_del_count = 0;
+	if (g_del_timer_armed && g_del_timer) {
+		dispatch_source_set_timer(g_del_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		g_del_timer_armed = 0;
+	}
+	if (sock < 0) return 0;
+	return vk_write_frame(sock, VKMTL_OBJ_DEL, 0, g_del_batch, n * (uint32_t)sizeof(uint64_t), NULL, 0, -1);
+}
+
+static void vk_del_flush_timer_cb(void) {
+	pthread_mutex_lock(&g_send_lock);
+	int sock = g_sock;
+	if (vk_flush_del_locked(sock) < 0 && sock >= 0) {
+		VKLOG("send op %u: %s", VKMTL_OBJ_DEL, strerror(errno));
+		shutdown(sock, SHUT_RDWR);
+	}
+	pthread_mutex_unlock(&g_send_lock);
+}
+
 static void vk_send_parts(uint32_t op, uint64_t seq, const void* prefix, uint32_t prefix_size,
 	const void* body, size_t body_size, int fd) {
 	pthread_mutex_lock(&g_send_lock);
 	int sock = g_sock;
-	if (sock >= 0 && vk_write_frame(sock, op, seq, prefix, prefix_size, body, body_size, fd) < 0) {
-		VKLOG("send op %u: %s", op, strerror(errno));
-		// A partial frame cannot be resumed by another sender. Wake the connection-loss reader.
-		shutdown(sock, SHUT_RDWR);
+	if (op == VKMTL_OBJ_DEL && seq == 0 && prefix_size == sizeof(uint64_t) && body_size == 0 && fd < 0) {
+		if (sock >= 0) {
+			uint64_t id;
+			memcpy(&id, prefix, sizeof(id));
+			g_del_batch[g_del_count++] = id;
+			if (g_del_count >= VK_DEL_BATCH_MAX) {
+				if (vk_flush_del_locked(sock) < 0) {
+					VKLOG("send op %u: %s", op, strerror(errno));
+					shutdown(sock, SHUT_RDWR);
+				}
+			} else if (!g_del_timer_armed) {
+				if (!g_del_timer) {
+					g_del_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+						dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+					dispatch_source_set_event_handler(g_del_timer, ^{ vk_del_flush_timer_cb(); });
+					dispatch_resume(g_del_timer);
+				}
+				dispatch_source_set_timer(g_del_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+					DISPATCH_TIME_FOREVER, 20 * NSEC_PER_MSEC);
+				g_del_timer_armed = 1;
+			}
+		}
+		pthread_mutex_unlock(&g_send_lock);
+		return;
+	}
+	if (sock >= 0) {
+		if (vk_flush_del_locked(sock) < 0) {
+			VKLOG("send op %u: %s", VKMTL_OBJ_DEL, strerror(errno));
+			shutdown(sock, SHUT_RDWR);
+		} else if (vk_write_frame(sock, op, seq, prefix, prefix_size, body, body_size, fd) < 0) {
+			VKLOG("send op %u: %s", op, strerror(errno));
+			// A partial frame cannot be resumed by another sender. Wake the connection-loss reader.
+			shutdown(sock, SHUT_RDWR);
+		}
 	}
 	pthread_mutex_unlock(&g_send_lock);
 }
