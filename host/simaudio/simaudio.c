@@ -301,6 +301,9 @@ static void stamp(struct dev* d, double sample, AudioTimeStamp* t) {
 	t->mFlags = TS_SAMPLE | TS_HOST | TS_RATE;
 }
 
+static void audio_lock_acquire(struct dev* d);
+static void audio_lock_release(struct dev* d);
+
 static void* iothread(void* arg) {
 	struct dev* d = arg;
 	pthread_setname_np(d->input ? "com.x86sim.simaudio.input" : "com.x86sim.simaudio.output");
@@ -309,6 +312,7 @@ static void* iothread(void* arg) {
 	UInt32 ch = d->channels;
 	float *mix = NULL, *buf = NULL, *in = NULL, *din = NULL; size_t cap = 0, dcap = 0;
 	uint64_t n = 0;
+	uint64_t silent_frames = 0;
 	while (d->threadrun) {
 		UInt32 frames = d->frames; double rate = d->rate;
 		size_t need = (size_t)frames * ch;
@@ -348,6 +352,26 @@ static void* iothread(void* arg) {
 			if (!d->input) for (size_t k = 0; k < need; k++) mix[k] += buf[k];
 		}
 		if (!d->input) {
+			// CoreAudio's in-process AQMEIO_HAL keeps the output IOProc pumping all-zero PCM
+			// across AVAudioEngine.stop()/reset()/AVAudioSession.setActive(false). Release the
+			// RunningBoard active-audio flock after 2.0s of pure silence and re-acquire immediately
+			// when non-zero audio resumes, so paused background-audio apps suspend cleanly.
+			int active_pcm = 0;
+			for (size_t k = 0; k < need; k++) {
+				float v = mix[k];
+				if (v > 1e-6f || v < -1e-6f) { active_pcm = 1; break; }
+			}
+			if (active_pcm) {
+				silent_frames = 0;
+				if (d->active_lock_fd < 0) audio_lock_acquire(d);
+			} else {
+				silent_frames += frames;
+				uint64_t silence_limit = (uint64_t)(2.0 * rate);
+				if (silence_limit < (uint64_t)frames) silence_limit = (uint64_t)frames;
+				if (silent_frames >= silence_limit && d->active_lock_fd >= 0) {
+					audio_lock_release(d);
+				}
+			}
 			if (d->sock < 0) d->sock = connect_linux(d);
 			if (d->sock >= 0) {
 				float g = d->mute || d->appmute ? 0 : d->volume * d->appvol;
