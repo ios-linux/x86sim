@@ -40,6 +40,14 @@ const QUIET_LAUNCH_EVENTS: [&str; 24] = [
     "com.apple.UsageTrackingAgent", "com.apple.WebBookmarks.webbookmarksd", "com.apple.contactsd",
 ];
 
+/// Background MobileAsset daemons whose on-demand MachServices startup triggers ~870 MB of unsolicited Apple CDN
+/// downloads and arm64-JIT streaming extractions (`STExtractionService`: ~80-174% CPU for 100+ s, halving
+/// `simfb_hz` on 2-core/4-SMT hosts even under `SCHED_IDLE`). Omitting them from `LaunchDaemons` matches
+/// `A64_JOBS=slim` (zero Mach retry spins; built-in fonts, voices, keyboard, UIKit/SwiftUI/Compose, URLSession,
+/// Keychain, CoreAudio, and MultipeerConnectivity all work without them). Set `X86SIM_MOBILEASSET=1`,
+/// `X86SIM_EAGER=1`, or list a job in `X86SIM_EAGER_JOBS` to restore them.
+const DISABLED_MOBILEASSET: [&str; 2] = ["com.apple.mobileassetd", "com.apple.assetsubscriptiond"];
+
 /// dyld_sim finds the simulator root by this part of its path (every runtime's shape on a Mac)
 const SIMRUNTIME_ROOT: &str = "simruntime/Contents/Resources/RuntimeRoot";
 
@@ -635,9 +643,24 @@ fn prepare_data(c: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// True when `job` is a background MobileAsset daemon disabled by default for this boot.
+fn is_disabled_mobileasset(job: &str, env: &Env) -> bool {
+    DISABLED_MOBILEASSET.contains(&job)
+        && !env.is("X86SIM_MOBILEASSET", "1")
+        && !env.is("X86SIM_EAGER", "1")
+        && !env.list("X86SIM_EAGER_JOBS", ',').contains(&job)
+}
+
 /// Trims eager startup and unsolicited background LaunchEvents from a runtime job's plist so on-demand MachServices
 /// daemons stay dormant until an app actually looks them up (and run at low CPU/IO priority if woken on demand).
 fn trim_runtime_plist(job: &str, p: &mut Dictionary, env: &Env) {
+    if is_disabled_mobileasset(job, env) {
+        p.remove("RunAtLoad");
+        p.remove("KeepAlive");
+        p.remove("LaunchEvents");
+        p.insert("Disabled".into(), true.into());
+        return;
+    }
     // slim by default: jobs with MachServices start at their first lookup, not at boot (~100 MB each), except EAGER
     // (X86SIM_EAGER=1: all as Apple ships them; X86SIM_EAGER_JOBS: more)
     let eager = EAGER.contains(&job) || env.list("X86SIM_EAGER_JOBS", ',').contains(&job);
@@ -669,6 +692,9 @@ fn env_vars(p: &mut Dictionary) -> Option<&mut Dictionary> {
 
 /// A runtime job's plist as this device runs it
 fn runtime_job(c: &Ctx, flags: &mut Flags, job: &str, angels: &Path, udid: &str, ring: &str) -> Result<()> {
+    if is_disabled_mobileasset(job, c.env) {
+        return Ok(());
+    }
     let rt = &c.runtime;
     // the system's jobs, the developer ones (testmanagerd), the paired-watch ones (enabled as CoreSimulator does), angels
     let found = ["System/Library/LaunchDaemons", "Developer/Library/LaunchDaemons", "System/Library/NanoLaunchDaemons", "System/Library/NanoLaunchDaemonsAltAccount"]
@@ -1266,8 +1292,6 @@ mod tests {
     fn quiet_launch_events_stripped_while_preserving_mach_services() {
         let env = Env::default();
         for job in [
-            "com.apple.mobileassetd",
-            "com.apple.assetsubscriptiond",
             "com.apple.TextInput.kbd",
             "com.apple.assistantd",
             "com.apple.corespeechd",
@@ -1279,12 +1303,56 @@ mod tests {
         ] {
             let mut p = sample_daemon_plist(true);
             trim_runtime_plist(job, &mut p, &env);
+            assert!(!p.contains_key("Disabled"), "{job}: non-MobileAsset daemon must not be disabled");
             assert!(p.contains_key("MachServices"), "{job}: MachServices must stay intact for on-demand launch");
             assert!(!p.contains_key("RunAtLoad"), "{job}: RunAtLoad should be removed");
             assert!(!p.contains_key("KeepAlive"), "{job}: KeepAlive should be removed");
             assert!(!p.contains_key("LaunchEvents"), "{job}: LaunchEvents should be removed");
             assert_eq!(p.get("Nice").and_then(Value::as_signed_integer), Some(19), "{job}: Nice should be 19");
             assert_eq!(p.get("LowPriorityBackgroundIO").and_then(Value::as_boolean), Some(true), "{job}: LowPriorityBackgroundIO should be true");
+        }
+    }
+
+    #[test]
+    fn mobileasset_daemons_disabled_by_default_with_opt_in_escapes() {
+        let env = Env::default();
+        for job in DISABLED_MOBILEASSET {
+            assert!(is_disabled_mobileasset(job, &env), "{job} should be disabled by default");
+            assert!(!EAGER.contains(&job), "{job} must not appear in EAGER");
+            assert!(QUIET_LAUNCH_EVENTS.contains(&job), "{job} should stay in QUIET_LAUNCH_EVENTS when opted in");
+            let mut p = sample_daemon_plist(true);
+            trim_runtime_plist(job, &mut p, &env);
+            assert_eq!(p.get("Disabled").and_then(Value::as_boolean), Some(true), "{job}: Disabled should be true");
+            assert!(!p.contains_key("RunAtLoad") && !p.contains_key("KeepAlive") && !p.contains_key("LaunchEvents"));
+        }
+        for job in ["com.apple.nsurlsessiond", "com.apple.TextInput.kbd", "com.apple.SpringBoard"] {
+            assert!(!is_disabled_mobileasset(job, &env), "{job} must not be disabled");
+        }
+
+        // X86SIM_MOBILEASSET=1 re-enables MobileAsset daemons on demand (with quiet LaunchEvents + low priority).
+        let opt_in = Env::default().set("X86SIM_MOBILEASSET", "1");
+        for job in DISABLED_MOBILEASSET {
+            assert!(!is_disabled_mobileasset(job, &opt_in), "{job} should be enabled with X86SIM_MOBILEASSET=1");
+            let mut p = sample_daemon_plist(true);
+            trim_runtime_plist(job, &mut p, &opt_in);
+            assert!(!p.contains_key("Disabled"));
+            assert!(p.contains_key("MachServices"));
+            assert!(!p.contains_key("LaunchEvents"));
+            assert_eq!(p.get("Nice").and_then(Value::as_signed_integer), Some(19));
+            assert_eq!(p.get("LowPriorityBackgroundIO").and_then(Value::as_boolean), Some(true));
+        }
+
+        // Full escape hatches restore Apple's LaunchEvents without Disabled or Nice.
+        for escape in [
+            Env::default().set("X86SIM_MOBILEASSET", "1").set("X86SIM_LAUNCH_EVENTS", "1"),
+            Env::default().set("X86SIM_EAGER", "1"),
+            Env::default().set("X86SIM_EAGER_JOBS", "com.apple.mobileassetd"),
+        ] {
+            assert!(!is_disabled_mobileasset("com.apple.mobileassetd", &escape));
+            let mut ma = sample_daemon_plist(true);
+            trim_runtime_plist("com.apple.mobileassetd", &mut ma, &escape);
+            assert!(!ma.contains_key("Disabled"));
+            assert!(ma.contains_key("LaunchEvents") && !ma.contains_key("Nice"));
         }
     }
 
@@ -1302,20 +1370,20 @@ mod tests {
         assert!(!ns.contains_key("RunAtLoad") && !ns.contains_key("KeepAlive"));
         assert!(ns.contains_key("LaunchEvents") && !ns.contains_key("Nice"));
 
-        // Safety invariant: a job without MachServices never loses LaunchEvents.
+        // Safety invariant: a non-disabled job without MachServices never loses LaunchEvents.
         let mut no_mach = sample_daemon_plist(false);
-        trim_runtime_plist("com.apple.mobileassetd", &mut no_mach, &Env::default());
+        trim_runtime_plist("com.apple.biomed", &mut no_mach, &Env::default());
         assert!(no_mach.contains_key("LaunchEvents") && !no_mach.contains_key("Nice"));
 
         // Escape hatches restore Apple's LaunchEvents.
         for env in [
             Env::default().set("X86SIM_LAUNCH_EVENTS", "1"),
             Env::default().set("X86SIM_EAGER", "1"),
-            Env::default().set("X86SIM_EAGER_JOBS", "com.apple.mobileassetd"),
+            Env::default().set("X86SIM_EAGER_JOBS", "com.apple.biomed"),
         ] {
-            let mut ma = sample_daemon_plist(true);
-            trim_runtime_plist("com.apple.mobileassetd", &mut ma, &env);
-            assert!(ma.contains_key("LaunchEvents") && !ma.contains_key("Nice"));
+            let mut bm = sample_daemon_plist(true);
+            trim_runtime_plist("com.apple.biomed", &mut bm, &env);
+            assert!(bm.contains_key("LaunchEvents") && !bm.contains_key("Nice"));
         }
     }
 
