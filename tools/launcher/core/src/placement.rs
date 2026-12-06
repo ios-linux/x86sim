@@ -225,7 +225,8 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
             if p.is_symlink() || !p.is_file() {
                 continue;
             }
-            let (Some(vs), Some(raw_k)) = (vm_span(&p, true).filter(|v| *v > 0), key_of(&p.to_string_lossy())) else { continue };
+            let ps = p.to_string_lossy();
+            let (Some(vs), Some(raw_k)) = (vm_span(&p, true).filter(|v| *v > 0), key_of(&ps)) else { continue };
             let k = app_key_for(&p, raw_k);
             if seen_keys.insert(k.clone()) {
                 todo.push((p, vs, k));
