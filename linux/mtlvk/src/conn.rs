@@ -859,10 +859,20 @@ struct SurfaceDiag {
     broker_lookup_miss_not_found: u64,
     broker_lookup_miss_len: u64,
     broker_views_created: u64,
+    broker_views_bgra8: u64,
+    broker_views_bgr10a2: u64,
+    broker_views_rgba16f: u64,
     broker_view_miss_no_plane: u64,
     broker_view_miss_unsynced: u64,
     broker_view_miss_desc: u64,
     broker_view_miss_create: u64,
+    proxy_fmt_bgra8: u64,
+    proxy_fmt_bgr10a2: u64,
+    proxy_fmt_rgba16f: u64,
+    proxy_fmt_other: u64,
+    proxy_pitch_aligned64: u64,
+    proxy_pitch_unaligned64: u64,
+    proxy_offset_nonzero: u64,
 }
 
 #[cfg(feature = "surface-diag")]
@@ -902,9 +912,15 @@ impl SurfaceDiag {
                 "\"broker_bind_calls\":{},\"broker_bind_hits\":{},",
                 "\"broker_lookup_hits\":{},\"broker_lookup_misses\":{},",
                 "\"broker_lookup_miss_not_found\":{},\"broker_lookup_miss_len\":{},",
-                "\"broker_views_created\":{},\"broker_view_miss_no_plane\":{},",
+                "\"broker_views_created\":{},\"broker_views_bgra8\":{},",
+                "\"broker_views_bgr10a2\":{},\"broker_views_rgba16f\":{},",
+                "\"broker_view_miss_no_plane\":{},",
                 "\"broker_view_miss_unsynced\":{},\"broker_view_miss_desc\":{},",
-                "\"broker_view_miss_create\":{}}}"
+                "\"broker_view_miss_create\":{},",
+                "\"proxy_fmt_bgra8\":{},\"proxy_fmt_bgr10a2\":{},",
+                "\"proxy_fmt_rgba16f\":{},\"proxy_fmt_other\":{},",
+                "\"proxy_pitch_aligned64\":{},\"proxy_pitch_unaligned64\":{},",
+                "\"proxy_offset_nonzero\":{}}}"
             ),
             std::process::id(), conn, final_report,
             self.tex_new_buf_calls, self.over_buffer_textures, self.proxy_eligible,
@@ -917,9 +933,15 @@ impl SurfaceDiag {
             self.broker_bind_calls, self.broker_bind_hits,
             self.broker_lookup_hits, self.broker_lookup_misses,
             self.broker_lookup_miss_not_found, self.broker_lookup_miss_len,
-            self.broker_views_created, self.broker_view_miss_no_plane,
+            self.broker_views_created, self.broker_views_bgra8,
+            self.broker_views_bgr10a2, self.broker_views_rgba16f,
+            self.broker_view_miss_no_plane,
             self.broker_view_miss_unsynced, self.broker_view_miss_desc,
             self.broker_view_miss_create,
+            self.proxy_fmt_bgra8, self.proxy_fmt_bgr10a2,
+            self.proxy_fmt_rgba16f, self.proxy_fmt_other,
+            self.proxy_pitch_aligned64, self.proxy_pitch_unaligned64,
+            self.proxy_offset_nonzero,
         );
     }
 }
@@ -1898,7 +1920,7 @@ impl State {
         // x86Sim: a large IOSurface render target is drawn in a device-local texture and its texels copied to the
         // surface's buffer once, at the end of each command buffer that wrote it. The runtime's own copy form of a
         // texture over a host import copies the whole surface in before every submission that uses it as well.
-        if iosurface != 0 && planar == 0 {
+        if iosurface != 0 && (planar == 0 || self.broker_planes.contains_key(&buf)) {
             if let Some(plane) = self.broker_planes.get(&buf).cloned() {
                 if offset == 0 && r.rest() == 1u32.to_le_bytes() {
                     if let Some(root) = plane.view_source(desc, bpr) {
@@ -1915,6 +1937,17 @@ impl State {
                             #[cfg(feature = "surface-diag")]
                             if let Some(diag) = &mut self.surface_diag {
                                 diag.broker_views_created += 1;
+                                match desc.pixel_format {
+                                    PixelFormat::BGRA8Unorm
+                                    | PixelFormat::BGRA8UnormSRGB
+                                    | PixelFormat::RGBA8Unorm
+                                    | PixelFormat::RGBA8UnormSRGB => diag.broker_views_bgra8 += 1,
+                                    PixelFormat::BGR10A2Unorm | PixelFormat::RGB10A2Unorm => {
+                                        diag.broker_views_bgr10a2 += 1
+                                    }
+                                    PixelFormat::RGBA16Float => diag.broker_views_rgba16f += 1,
+                                    _ => {}
+                                }
                             }
                             self.sync.on_tex_new_buf(id, buf, shader_writable);
                             if self.log {
@@ -1993,6 +2026,25 @@ impl State {
                     #[cfg(feature = "surface-diag")]
                     if let Some(diag) = &mut self.surface_diag {
                         diag.proxy_textures += 1;
+                        match desc.pixel_format {
+                            PixelFormat::BGRA8Unorm
+                            | PixelFormat::BGRA8UnormSRGB
+                            | PixelFormat::RGBA8Unorm
+                            | PixelFormat::RGBA8UnormSRGB => diag.proxy_fmt_bgra8 += 1,
+                            PixelFormat::BGR10A2Unorm | PixelFormat::RGB10A2Unorm => {
+                                diag.proxy_fmt_bgr10a2 += 1
+                            }
+                            PixelFormat::RGBA16Float => diag.proxy_fmt_rgba16f += 1,
+                            _ => diag.proxy_fmt_other += 1,
+                        }
+                        if bpr % 64 == 0 {
+                            diag.proxy_pitch_aligned64 += 1;
+                        } else {
+                            diag.proxy_pitch_unaligned64 += 1;
+                        }
+                        if offset != 0 {
+                            diag.proxy_offset_nonzero += 1;
+                        }
                         if reused {
                             diag.proxy_reuses += 1;
                         } else {

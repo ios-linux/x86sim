@@ -148,13 +148,32 @@ static void surfFree(Surf* s) {
 	free(s);
 }
 
+// Infer element byte size from well-known packed pixel formats when IOSurfaceBytesPerElement is omitted,
+// matching Apple's IOSurfaceRemoteServer defaults so broker plane checks see the true element width.
+static uint32_t defaultBpeForPixelFormat(uint32_t pf) {
+	switch (pf) {
+	case 0x42475241u: /* 'BGRA' */
+	case 0x52474241u: /* 'RGBA' */
+	case 0x6c313072u: /* 'l10r' kCVPixelFormatType_ARGB2101010LEPacked */
+		return 4;
+	case 0x52476841u: /* 'RGhA' kCVPixelFormatType_64RGBAHalf */
+		return 8;
+	default:
+		return 1;
+	}
+}
+
 // properties -> layout (docs/protocols/IOSURFACE.md section 5, after IOSurfaceClientCreate_Emulated)
 static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf** out) {
 	Surf* s = calloc(1, sizeof(Surf));
 	uint32_t W = (uint32_t)num(props, "IOSurfaceWidth", 0), H = (uint32_t)num(props, "IOSurfaceHeight", 0);
-	uint32_t bpe = (uint32_t)num(props, "IOSurfaceBytesPerElement", 1);
+	uint32_t pf = (uint32_t)num(props, "IOSurfacePixelFormat", 0);
+	uint32_t defaultBpe = defaultBpeForPixelFormat(pf);
+	uint32_t bpe = has(props, "IOSurfaceBytesPerElement")
+		? (uint32_t)num(props, "IOSurfaceBytesPerElement", defaultBpe)
+		: defaultBpe;
 	uint32_t ew = (uint32_t)num(props, "IOSurfaceElementWidth", 1), eh = (uint32_t)num(props, "IOSurfaceElementHeight", 1);
-	if (!bpe) bpe = 1;
+	if (!bpe) bpe = defaultBpe;
 	if (!ew) ew = 1;
 	if (!eh) eh = 1;
 	uint32_t offset = (uint32_t)num(props, "IOSurfaceOffset", 0);
@@ -162,7 +181,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	                                                  : align_row((uint64_t)((W + ew - 1) / ew) * bpe);
 	s->st.width = W; s->st.height = H; s->st.bytesPerElement = bpe; s->st.elementWidth = ew; s->st.elementHeight = eh;
 	s->st.offset = offset; s->st.bytesPerRow = bpr;
-	s->st.pixelFormat = (uint32_t)num(props, "IOSurfacePixelFormat", 0);
+	s->st.pixelFormat = pf;
 	s->st.cacheMode = (uint32_t)num(props, "IOSurfaceCacheMode", 0);
 	s->st.subsampling = (uint32_t)num(props, "IOSurfaceSubsampling", 0);
 	if (num(props, "IOSurfacePixelSizeCastingAllowed", 1)) s->st.flags |= 1;
@@ -171,6 +190,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	// planes: per-plane properties, defaults laid out one after another
 	CFArrayRef pi = CFDictionaryGetValue(props, CFSTR("IOSurfacePlaneInfo"));
 	uint32_t np = 0, next = offset;
+	bool plane0ExplicitBpr = false;
 	if (pi && CFGetTypeID(pi) == CFArrayGetTypeID()) {
 		np = (uint32_t)CFArrayGetCount(pi);
 		if (np > MAXPLANES) np = MAXPLANES;
@@ -181,13 +201,18 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 			ps->index = (uint16_t)i;
 			ps->width = (uint32_t)num(p, "IOSurfacePlaneWidth", W);
 			ps->height = (uint32_t)num(p, "IOSurfacePlaneHeight", H);
-			ps->bytesPerElement = (uint16_t)num(p, "IOSurfacePlaneBytesPerElement", 1);
+			uint32_t planeDefaultBpe = (np == 1) ? bpe : 1;
+			ps->bytesPerElement = has(p, "IOSurfacePlaneBytesPerElement")
+				? (uint16_t)num(p, "IOSurfacePlaneBytesPerElement", planeDefaultBpe)
+				: (uint16_t)planeDefaultBpe;
 			ps->elementWidth = (uint8_t)num(p, "IOSurfacePlaneElementWidth", 1);
 			ps->elementHeight = (uint8_t)num(p, "IOSurfacePlaneElementHeight", 1);
-			if (!ps->bytesPerElement) ps->bytesPerElement = 1;
+			if (!ps->bytesPerElement) ps->bytesPerElement = (uint16_t)planeDefaultBpe;
 			if (!ps->elementWidth) ps->elementWidth = 1;
 			if (!ps->elementHeight) ps->elementHeight = 1;
-			ps->bytesPerRow = has(p, "IOSurfacePlaneBytesPerRow") ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0)
+			bool hasPlaneBpr = has(p, "IOSurfacePlaneBytesPerRow");
+			if (i == 0) plane0ExplicitBpr = hasPlaneBpr;
+			ps->bytesPerRow = hasPlaneBpr ? (uint32_t)num(p, "IOSurfacePlaneBytesPerRow", 0)
 				: align_row((uint64_t)((ps->width + ps->elementWidth - 1) / ps->elementWidth) * ps->bytesPerElement);
 			ps->offset = has(p, "IOSurfacePlaneOffset") ? (uint32_t)num(p, "IOSurfacePlaneOffset", 0) : align64(next);
 			ps->size = has(p, "IOSurfacePlaneSize") ? (uint32_t)num(p, "IOSurfacePlaneSize", 0)
@@ -203,8 +228,9 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	s->st.allocSize = (uint32_t)alloc;
 	size_t pg = (size_t)getpagesize();
 	s->mapsize = (alloc + pg - 1) & ~(pg - 1);
+	bool implicitPitch = !has(props, "IOSurfaceBytesPerRow") && !(np == 1 && plane0ExplicitBpr);
 	bool brokered = !clientShmem && gPending &&
-	    allocateGPUPlane(s, alloc, !has(props, "IOSurfaceBytesPerRow"), has(props, "IOSurfaceAllocSize"));
+	    allocateGPUPlane(s, alloc, implicitPitch, has(props, "IOSurfaceAllocSize"));
 	if (!brokered && invalidSize) { free(s); return kIOReturnBadArgument; }
 	if (clientShmem) {
 		void* m = NULL;

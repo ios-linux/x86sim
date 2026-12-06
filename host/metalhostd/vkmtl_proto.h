@@ -83,7 +83,7 @@ enum {
 	// x86Sim: a texture view: {u64 id, u64 parent, u32 pixelFormat, u32 textureType, u64 levelStart, u64 levelCount,
 	//  u64 sliceStart, u64 sliceCount, u32 hasSwizzle, u32 swizzle (r,g,b,a bytes)} -> as TEX_NEW
 	VKMTL_TEX_VIEW = 22,
-	// Allocate a fresh shared RGBA8/BGRA8 plane. No request fd; seq must be nonzero.
+	// Allocate a fresh shared packed color plane (BGRA8/RGBA8/BGR10A2/RGB10A2/RGBA16F). No request fd; seq must be nonzero.
 	// {u64 id, u32 width,height,pixelFormat,usage, u64 bytesPerRow} -> as TEX_NEW,
 	// with one initialized memfd attached to the success reply header via SCM_RIGHTS.
 	VKMTL_TEX_ALLOC_SURFACE = 23,
@@ -95,7 +95,8 @@ enum {
 	// {u32 width, height, pixelFormat, usage, u64 pitch, logical} -> {i32 status, u32 pitch, u64 logical, mapped}.
 	// pitch=0 negotiates the driver's linear pitch; logical=0 derives pitch * height.
 	VKMTL_TEX_SURFACE_LAYOUT = 25,
-	// Bind an unpublished, shrink-sealed, page-aligned memfd as a shared RGBA8/BGRA8 broker plane.
+	// Bind an unpublished, shrink-sealed, page-aligned memfd as a shared packed color broker plane
+	// (BGRA8/RGBA8/BGR10A2/RGB10A2/RGBA16F).
 	// {u64 id, u32 width, height, pixelFormat, usage, u64 pitch, logical, mapped} + 1 SCM_RIGHTS fd -> as TEX_NEW.
 	// seq must be nonzero. On success the pages are zeroed after the initial layout transition and registered by (dev, ino).
 	VKMTL_TEX_BIND_SURFACE = 26,

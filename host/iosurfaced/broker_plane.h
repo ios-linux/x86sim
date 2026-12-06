@@ -195,11 +195,79 @@ static bool sameBacking(xpc_object_t memory, int fd, size_t bytes) {
 	return same;
 }
 
-static bool querySurfaceLayout(const SurfaceState* st, uint32_t format, uint64_t logical,
-                               bool negotiate, bool fixedSize, broker_layout_rep* out) {
+static bool brokerFormatForSurface(const SurfaceState* st, uint32_t bpe,
+                                   uint32_t* outFormat, uint32_t* outBpp) {
+	switch (st->pixelFormat) {
+	case 0x42475241u: /* 'BGRA' -> MTLPixelFormatBGRA8Unorm */
+		*outFormat = 80;
+		*outBpp = 4;
+		return bpe == 4;
+	case 0x52474241u: /* 'RGBA' -> MTLPixelFormatRGBA8Unorm */
+		*outFormat = 70;
+		*outBpp = 4;
+		return bpe == 4;
+	case 0x6c313072u: /* 'l10r' kCVPixelFormatType_ARGB2101010LEPacked -> MTLPixelFormatBGR10A2Unorm */
+		*outFormat = 94;
+		*outBpp = 4;
+		return bpe == 4;
+	case 0x52476841u: /* 'RGhA' kCVPixelFormatType_64RGBAHalf -> MTLPixelFormatRGBA16Float */
+		*outFormat = 115;
+		*outBpp = 8;
+		return bpe == 8;
+	case 0:
+		// Untagged 2D packed color surfaces (omitted IOSurfacePixelFormat, e.g. CAMetalLayer /
+		// Metal backing stores specifying only width/height/bytesPerElement). Root promotion adds
+		// PIXEL_FORMAT_VIEW so any compatible same-width format opens zero-copy; skip 1D blobs.
+		if (st->width <= 1 || st->height <= 1) return false;
+		if (bpe == 4) {
+			*outFormat = 80;
+			*outBpp = 4;
+			return true;
+		}
+		if (bpe == 8) {
+			*outFormat = 115;
+			*outBpp = 8;
+			return true;
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool brokerPlaneSpec(const Surf* s, uint32_t* outFormat, uint32_t* outBpp, uint32_t* outBpr) {
+	const SurfaceState* st = &s->st;
+	if (!st->width || !st->height || st->offset) return false;
+	uint32_t bpe = 0, bpr = 0;
+	if (st->planeCount == 0) {
+		if (st->elementWidth != 1 || st->elementHeight != 1) return false;
+		bpe = st->bytesPerElement;
+		bpr = st->bytesPerRow;
+	} else if (st->planeCount == 1) {
+		const PlaneState* p0 = &s->planes[0];
+		if (p0->offset || p0->width != st->width || p0->height != st->height ||
+		    p0->elementWidth != 1 || p0->elementHeight != 1)
+			return false;
+		bpe = p0->bytesPerElement;
+		bpr = p0->bytesPerRow;
+	} else {
+		return false;
+	}
+	uint32_t format = 0, bpp = 0;
+	if (!brokerFormatForSurface(st, bpe, &format, &bpp)) return false;
+	if (bpr < (uint64_t)st->width * bpp || bpr % bpp) return false;
+	*outFormat = format;
+	*outBpp = bpp;
+	*outBpr = bpr;
+	return true;
+}
+
+static bool querySurfaceLayout(const SurfaceState* st, uint32_t format, uint32_t inBpr,
+                               uint64_t logical, bool negotiate, bool fixedSize,
+                               broker_layout_rep* out) {
 	broker_layout_req req = {
 		st->width, st->height, format, 5,
-		negotiate ? 0 : st->bytesPerRow,
+		negotiate ? 0 : inBpr,
 		(negotiate && !fixedSize) ? 0 : logical,
 	};
 	uint64_t seq = nextGPUObject++;
@@ -216,15 +284,15 @@ static bool querySurfaceLayout(const SurfaceState* st, uint32_t format, uint64_t
 	return true;
 }
 
-static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint64_t logical,
-                                bool negotiate, bool fixedSize) {
+static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint32_t bpp, uint32_t inBpr,
+                                uint64_t logical, bool negotiate, bool fixedSize) {
 	SurfaceState* st = &s->st;
 	broker_layout_rep layout;
-	if (!querySurfaceLayout(st, format, logical, negotiate, fixedSize, &layout)) return false;
+	if (!querySurfaceLayout(st, format, inBpr, logical, negotiate, fixedSize, &layout)) return false;
 	if (layout.status) {
-		uint64_t span = (uint64_t)st->bytesPerRow * st->height;
-		return negotiate && logical >= span && logical - span < broker_getpagesize() &&
-		    bindDarlingGPUPlane(s, format, logical, false, fixedSize);
+		uint64_t span = (uint64_t)inBpr * st->height;
+		return negotiate && logical >= span && logical - span < 65536 &&
+		    bindDarlingGPUPlane(s, format, bpp, inBpr, logical, false, fixedSize);
 	}
 
 	uint64_t pg = broker_getpagesize();
@@ -232,9 +300,9 @@ static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint64_t logical,
 	uint64_t pitch = layout.pitch;
 	uint64_t outLogical = layout.logical;
 	uint64_t rows = pitch * st->height;
-	bool valid = pitch >= (uint64_t)st->width * 4 &&
+	bool valid = pitch >= (uint64_t)st->width * bpp && !(pitch % bpp) &&
 	    (negotiate ? (!(pitch % 64) && (!fixedSize || outLogical == logical))
-	               : (pitch == st->bytesPerRow && outLogical == logical)) &&
+	               : (pitch == inBpr && outLogical == logical)) &&
 	    outLogical >= rows && outLogical - rows < 65536 && outLogical <= INT32_MAX &&
 	    layout.mapped >= outLogical && layout.mapped <= (1ull << 31) &&
 	    layout.mapped <= (1ull << 31) - (pg - 1);
@@ -290,6 +358,10 @@ static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint64_t logical,
 	if (negotiate) {
 		st->bytesPerRow = (uint32_t)pitch;
 		st->allocSize = (uint32_t)outLogical;
+		if (st->planeCount == 1) {
+			s->planes[0].bytesPerRow = (uint32_t)pitch;
+			s->planes[0].size = (uint32_t)outLogical;
+		}
 	}
 	s->mapsize = (size_t)mapped;
 	s->mem = map;
@@ -300,16 +372,12 @@ static bool bindDarlingGPUPlane(Surf* s, uint32_t format, uint64_t logical,
 
 static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool fixedSize) {
 	SurfaceState* st = &s->st;
-	uint32_t format = st->pixelFormat == 0x42475241u /* 'BGRA' */ ? 80
-	                : st->pixelFormat == 0x52474241u /* 'RGBA' */ ? 70 : 0;
-	uint64_t span = (uint64_t)st->bytesPerRow * st->height;
-	if (!format || !st->width || !st->height || st->planeCount || st->offset || st->bytesPerElement != 4 ||
-	    st->elementWidth != 1 || st->elementHeight != 1 ||
-	    st->bytesPerRow < (uint64_t)st->width * st->bytesPerElement || st->bytesPerRow % st->bytesPerElement ||
-	    logical > UINT32_MAX || !connectGPU()) return false;
+	uint32_t format = 0, bpp = 0, inBpr = 0;
+	if (!brokerPlaneSpec(s, &format, &bpp, &inBpr) || logical > UINT32_MAX || !connectGPU()) return false;
+	uint64_t span = (uint64_t)inBpr * st->height;
 	bool negotiate = implicitPitch && driverPitch;
-	if (!negotiate && (logical < span || logical - span >= broker_getpagesize())) return false;
-	if (brokerSurfaceFd) return bindDarlingGPUPlane(s, format, logical, negotiate, fixedSize);
+	if (!negotiate && (logical < span || logical - span >= 65536)) return false;
+	if (brokerSurfaceFd) return bindDarlingGPUPlane(s, format, bpp, inBpr, logical, negotiate, fixedSize);
 	// Legacy fallback for an mtlvk server without CAP_BROKER_SURFACE_FD.
 	// llvmpipe lays out an uncompressed 2D image in four-row raster blocks.
 	// Reserve its final partial block before publication. IOSurfaceAllocSize
@@ -317,14 +385,14 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	size_t mapped = s->mapsize;
 	uint64_t pg = broker_getpagesize();
 	uint64_t extraRows = (4u - st->height % 4u) % 4u;
-	uint64_t imageBytes = span + extraRows * st->bytesPerRow;
+	uint64_t imageBytes = span + extraRows * inBpr;
 	uint64_t padded = (imageBytes + pg - 1) & ~(pg - 1);
 	// Respect the broker's maximum buffer length and mapped-tail limit.
 	if (padded > mapped && padded <= (1ull << 31) && padded - logical < 65536)
 		mapped = (size_t)padded;
 	uint64_t id = nextGPUObject++;
 	broker_surface_req request =
-	    {id, st->width, st->height, format, 5, st->bytesPerRow, logical, mapped};
+	    {id, st->width, st->height, format, 5, inBpr, logical, mapped};
 	if (negotiate) {
 		request.pitch = request.mapped = 0;
 		request.logical = fixedSize ? logical : 0;
@@ -344,7 +412,7 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	if (negotiate) {
 		uint64_t rows = (uint64_t)pitch * st->height;
 		if (!fixedSize) logical = rows;
-		valid = valid && pitch >= (uint64_t)st->width * 4 && !(pitch % 64) &&
+		valid = valid && pitch >= (uint64_t)st->width * bpp && !(pitch % 64) &&
 		    logical >= rows && logical - rows < 65536 && logical <= INT32_MAX && info.st_size > 0 && (uint64_t)info.st_size >= logical &&
 		    (uint64_t)info.st_size <= (1ull << 31) && (uint64_t)info.st_size - logical < 65536 &&
 		    !((uint64_t)info.st_size % pg);
@@ -364,6 +432,10 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	if (negotiate) {
 		st->bytesPerRow = pitch;
 		st->allocSize = (uint32_t)logical;
+		if (st->planeCount == 1) {
+			s->planes[0].bytesPerRow = pitch;
+			s->planes[0].size = (uint32_t)logical;
+		}
 	}
 	s->mapsize = mapped;
 	s->mem = map;

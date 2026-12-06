@@ -84,6 +84,17 @@ impl BrokerPlane {
     }
 }
 
+fn broker_format_bpp(format: PixelFormat) -> Option<u64> {
+    match format {
+        PixelFormat::RGBA8Unorm
+        | PixelFormat::BGRA8Unorm
+        | PixelFormat::RGB10A2Unorm
+        | PixelFormat::BGR10A2Unorm => Some(4),
+        PixelFormat::RGBA16Float => Some(8),
+        _ => None,
+    }
+}
+
 pub(super) struct SurfaceLayout {
     pub(super) pitch: u32,
     pub(super) logical: u64,
@@ -105,13 +116,14 @@ impl LayoutQuery {
             return Err("invalid surface layout query".into());
         }
         let format = PixelFormat::try_from(format).map_err(err("surface format"))?;
-        if !matches!(format, PixelFormat::RGBA8Unorm | PixelFormat::BGRA8Unorm) {
-            return Err("unsupported surface layout".into());
-        }
+        let bpp = broker_format_bpp(format).ok_or("unsupported surface layout")?;
         let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
         desc.storage_mode = StorageMode::Shared;
         desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
-        if pitch != 0 && (pitch < u64::from(width) * 4 || pitch % 4 != 0 || pitch > i32::MAX as u64) {
+        let min_pitch = u64::from(width)
+            .checked_mul(bpp)
+            .ok_or("surface size overflow")?;
+        if pitch != 0 && (pitch < min_pitch || pitch % bpp != 0 || pitch > i32::MAX as u64) {
             return Err("unsupported surface pitch".into());
         }
         Ok(Self { desc, pitch, logical })
@@ -121,9 +133,12 @@ impl LayoutQuery {
         self,
         layout: impl FnOnce(&TextureDescriptor) -> Option<(u64, u64)>,
     ) -> Res<SurfaceLayout> {
+        let bpp = broker_format_bpp(self.desc.pixel_format).ok_or("unsupported surface layout")?;
         let (driver_pitch, required) =
             layout(&self.desc).ok_or("no external linear surface layout")?;
-        let min_pitch = u64::from(self.desc.width) * 4;
+        let min_pitch = u64::from(self.desc.width)
+            .checked_mul(bpp)
+            .ok_or("surface size overflow")?;
         let pitch = if self.pitch == 0 {
             if driver_pitch < min_pitch || driver_pitch > i32::MAX as u64 || driver_pitch % 64 != 0 {
                 return Err("driver pitch violates IOSurface limits".into());
@@ -204,16 +219,17 @@ impl Plane {
             return Err("invalid surface allocation request".into());
         }
         let format = PixelFormat::try_from(format).map_err(err("surface format"))?;
-        if !matches!(format, PixelFormat::RGBA8Unorm | PixelFormat::BGRA8Unorm) {
-            return Err("unsupported surface layout".into());
-        }
+        let bpp = broker_format_bpp(format).ok_or("unsupported surface layout")?;
         let mut desc = TextureDescriptor::new(TextureType::Type2D, format, width, height);
         desc.storage_mode = StorageMode::Shared;
         desc.usage = TextureUsage::try_from(usage).map_err(err("surface usage"))?;
+        let min_pitch = u64::from(width)
+            .checked_mul(bpp)
+            .ok_or("surface size overflow")?;
         let negotiated = pitch == 0 && sizes.is_some_and(|(_, mapped)| mapped == 0);
         let (pitch, sizes) = if negotiated {
             let (pitch, required) = layout(&desc).ok_or("no external linear surface layout")?;
-            if pitch > i32::MAX as u64 || pitch % 64 != 0 {
+            if pitch < min_pitch || pitch > i32::MAX as u64 || pitch % 64 != 0 {
                 return Err("driver pitch violates IOSurface limits".into());
             }
             let rows = pitch.checked_mul(height.into()).ok_or("surface size overflow")?;
@@ -230,7 +246,7 @@ impl Plane {
         } else {
             (pitch, sizes)
         };
-        if pitch < u64::from(width) * 4 || pitch % 4 != 0 {
+        if pitch < min_pitch || pitch % bpp != 0 {
             return Err("unsupported surface pitch".into());
         }
         let span = pitch
@@ -316,13 +332,16 @@ impl State {
         let mut promoted = None;
         if promote && desc.usage == base_usage {
             let base = baseline.or_else(|| device.unpublished_surface_layout(&desc));
-            if let Some(layout) = base.filter(|&(row, size)| row == pitch && size <= mapped) {
+            if base.is_some_and(|(row, size)| row == pitch && size <= mapped) {
                 let write = TextureUsage::SHADER_WRITE;
                 let view = TextureUsage::PIXEL_FORMAT_VIEW;
                 for extra in [write | view, view, write] {
                     let mut candidate = desc;
                     candidate.usage |= extra;
-                    if device.unpublished_surface_layout(&candidate) == Some(layout) {
+                    if device
+                        .unpublished_surface_layout(&candidate)
+                        .is_some_and(|(row, size)| row == pitch && size <= mapped)
+                    {
                         if let Ok(texture) = make(candidate, true) {
                             promoted = Some(texture);
                             break;
@@ -816,6 +835,104 @@ mod tests {
         assert!(!view_compatible(&basic, 3264, make_desc(PixelFormat::BGRA8Unorm, 0), 3264));
         assert!(!view_compatible(&basic, 3264, make_desc(PixelFormat::RGBA8Unorm, 1), 3264));
         assert!(view_compatible(&basic, 3264, make_desc(PixelFormat::BGRA8UnormSRGB, 1), 3264));
+    }
+
+    #[test]
+    fn layout_query_supports_bgr10a2_and_rgba16f_with_exact_bpp() {
+        let encode = |w_px, h_px, fmt, usage, pitch, logical| {
+            let mut w = Wr::default();
+            w.u32(w_px).u32(h_px).u32(fmt).u32(usage).u64(pitch).u64(logical);
+            w.0
+        };
+        // BGR10A2Unorm (94, 4 bpp) — 406x182 and 804x1748.
+        let bgr10_small = LayoutQuery::decode(&encode(406, 182, 94, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((1664, 1664 * 184)))
+            .unwrap();
+        assert_eq!((bgr10_small.pitch, bgr10_small.logical, bgr10_small.mapped), (1664, 302_848, 307_200));
+
+        let bgr10_full = LayoutQuery::decode(&encode(804, 1748, 94, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((3264, 3264 * 1748)))
+            .unwrap();
+        assert_eq!((bgr10_full.pitch, bgr10_full.logical, bgr10_full.mapped), (3264, 5_705_472, 5_705_728));
+
+        // RGBA16Float (115, 8 bpp) — 192x192 and 174x174.
+        let half_sq = LayoutQuery::decode(&encode(192, 192, 115, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((1536, 1536 * 192)))
+            .unwrap();
+        assert_eq!((half_sq.pitch, half_sq.logical, half_sq.mapped), (1536, 294_912, 294_912));
+
+        let half_odd = LayoutQuery::decode(&encode(174, 174, 115, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((1408, 1408 * 176)))
+            .unwrap();
+        assert_eq!((half_odd.pitch, half_odd.logical, half_odd.mapped), (1408, 244_992, 249_856));
+
+        // Reject 4-byte-sized pitch for 8-byte RGBA16Float and non-8-byte-aligned explicit pitch.
+        assert!(LayoutQuery::decode(&encode(192, 192, 115, 5, 768, 768 * 192)).is_err());
+        assert!(LayoutQuery::decode(&encode(192, 192, 115, 5, 1540, 1540 * 192)).is_err());
+        assert!(LayoutQuery::decode(&encode(192, 192, 115, 5, 0, 0))
+            .unwrap()
+            .resolve(|_| Some((768, 768 * 192)))
+            .is_err());
+    }
+
+    #[test]
+    fn bind_request_supports_bgr10a2_rgba16f_and_padded_logical_tail() {
+        let encode = |id, w_px, h_px, fmt, pitch, logical, mapped| {
+            let mut w = Wr::default();
+            w.u64(id).u32(w_px).u32(h_px).u32(fmt).u32(5).u64(pitch).u64(logical).u64(mapped);
+            w.0
+        };
+        // BGR10A2Unorm (94) with 16-row tile-padded IOSurfaceAllocSize (39,168 B tail: 16 KiB < tail < 64 KiB).
+        let span = 3264u64 * 1748;
+        let padded_logical = 3264u64 * 1760;
+        assert_eq!(padded_logical - span, 39_168);
+        let mapped_16k = (padded_logical + 16383) & !16383;
+        let p94 = Plane::decode_bind(&encode(1, 804, 1748, 94, 3264, padded_logical, mapped_16k)).unwrap();
+        assert_eq!((p94.desc.pixel_format, p94.pitch, p94.logical, p94.length), (PixelFormat::BGR10A2Unorm, 3264, Some(padded_logical), mapped_16k as usize));
+
+        // RGBA16Float (115, 8 bpp) at 174x174 rounded to 16 KiB guest pages.
+        let half_logical = 1408u64 * 174;
+        let half_mapped = (1408u64 * 176 + 16383) & !16383;
+        let p115 = Plane::decode_bind(&encode(2, 174, 174, 115, 1408, half_logical, half_mapped)).unwrap();
+        assert_eq!((p115.desc.pixel_format, p115.pitch, p115.logical, p115.length), (PixelFormat::RGBA16Float, 1408, Some(half_logical), half_mapped as usize));
+
+        // RGB10A2Unorm (90, 4 bpp) is accepted; 8-bpp pitch < width*8 or % 8 != 0 is rejected.
+        let p90 = Plane::decode_bind(&encode(3, 64, 16, 90, 256, 4096, 16384)).unwrap();
+        assert_eq!(p90.desc.pixel_format, PixelFormat::RGB10A2Unorm);
+        assert!(Plane::decode_bind(&encode(4, 174, 174, 115, 1344, 1344 * 174, 245760)).is_err());
+        assert!(Plane::decode_bind(&encode(5, 174, 174, 115, 1404, 1404 * 174, 245760)).is_err());
+        // Logical tail >= 64 KiB remains rejected.
+        assert!(Plane::decode_bind(&encode(6, 804, 1748, 94, 3264, span + 65536, (span + 65536 + 16383) & !16383)).is_err());
+    }
+
+    #[test]
+    fn view_compatible_supports_bgr10a2_rgba16f_and_untagged_cross_format_views() {
+        let make = |pf, w, h, usage| {
+            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, w, h);
+            d.storage_mode = StorageMode::Shared;
+            d.usage = TextureUsage::try_from(usage).unwrap();
+            d
+        };
+        // RGBA16Float promoted to usage 21 (SHADER_READ | RENDER_TARGET | PIXEL_FORMAT_VIEW) serves usage 5 and 17.
+        let half_root = make(PixelFormat::RGBA16Float, 192, 192, 21);
+        assert!(view_compatible(&half_root, 1536, make(PixelFormat::RGBA16Float, 192, 192, 5), 1536));
+        assert!(view_compatible(&half_root, 1536, make(PixelFormat::RGBA16Float, 192, 192, 17), 1536));
+        assert!(!view_compatible(&half_root, 1536, make(PixelFormat::RGBA16Float, 192, 192, 7), 1536));
+
+        // BGR10A2Unorm promoted to usage 23 serves usage 1, 5, 17, and Unknown (0).
+        let bgr10_root = make(PixelFormat::BGR10A2Unorm, 406, 182, 23);
+        for usage in [0u32, 1, 5, 17, 23] {
+            assert!(view_compatible(&bgr10_root, 1664, make(PixelFormat::BGR10A2Unorm, 406, 182, usage), 1664));
+        }
+
+        // Untagged 4-bpp root bound as BGRA8Unorm with PIXEL_FORMAT_VIEW accepts BGR10A2Unorm/RGBA8 views.
+        let untagged_root = make(PixelFormat::BGRA8Unorm, 804, 1748, 23);
+        assert!(view_compatible(&untagged_root, 3264, make(PixelFormat::BGR10A2Unorm, 804, 1748, 5), 3264));
+        assert!(view_compatible(&untagged_root, 3264, make(PixelFormat::RGBA8Unorm, 804, 1748, 5), 3264));
     }
 
     #[test]
