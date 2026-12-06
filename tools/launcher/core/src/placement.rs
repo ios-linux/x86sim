@@ -8,10 +8,8 @@
 //!   recently used apps are evicted (they run live until installed again).
 //!
 //! Any change of the table is a new JIT cache key (the AOT image must be built for it: crate::appcache).
-use crate::discover::{read_placement, Placement};
-use crate::macho::{Header, CPU_TYPE_ARM64};
+use crate::discover::{find_app_file, is_app_key, macho_uuid_hex, parse_app_uuid_key, read_arm64_header, read_placement, Placement};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -35,27 +33,13 @@ fn app_slot(vs: u64) -> u64 {
 }
 
 fn is_app(key: &str) -> bool {
-    key.starts_with("Containers/")
+    is_app_key(key)
 }
 
 /// The span dyld reserves for the file's arm64 slice; `loadable`: None also for a file dyld runs no code from (a
 /// .dSYM's DWARF companion has the image's segments but no code)
 pub fn vm_span(path: &Path, loadable: bool) -> Option<u64> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut head = |off: u64| -> Option<Vec<u8>> {
-        use std::io::Seek;
-        f.seek(std::io::SeekFrom::Start(off)).ok()?;
-        let mut b = Vec::with_capacity(1 << 16);
-        (&mut f).take(1 << 16).read_to_end(&mut b).ok()?;
-        Some(b)
-    };
-    let mut b = head(0)?;
-    if b.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
-        let be = |o: usize| b.get(o..o + 4).map(|x| u32::from_be_bytes(x.try_into().unwrap()));
-        let off = (0..be(4)? as usize).map(|i| 8 + 20 * i).map_while(|e| Some((be(e)?, be(e + 8)?))).find(|(ct, _)| *ct == CPU_TYPE_ARM64)?.1;
-        b = head(off as u64)?;
-    }
-    let h = Header::parse(&b)?;
+    let h = read_arm64_header(path)?;
     if loadable && !h.is_loadable() {
         return None;
     }
@@ -68,6 +52,22 @@ pub fn key_of(path: &str) -> Option<&str> {
         return Some(&path[i + "/RuntimeRoot/".len()..]);
     }
     path.find("/Containers/").map(|i| &path[i + 1..])
+}
+
+/// Deduplicates app-bundle keys across devices by Mach-O `LC_UUID`: maps
+/// `Containers/Bundle/Application/<DEV_UUID>/<rel>` -> `app/<macho_uuid_hex>/<rel>` when the binary
+/// carries an `LC_UUID`, falling back to `raw_key` otherwise.
+pub fn app_key_for(path: &Path, raw_key: &str) -> String {
+    if let Some(rest) = raw_key.strip_prefix("Containers/Bundle/Application/") {
+        if let Some((_container_uuid, rel)) = rest.split_once('/') {
+            if !rel.is_empty() {
+                if let Some(uuid) = macho_uuid_hex(path) {
+                    return format!("app/{uuid}/{rel}");
+                }
+            }
+        }
+    }
+    raw_key.to_string()
 }
 
 fn line(r: &Placement) -> String {
@@ -160,7 +160,11 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
         if !is_app(&r.key) {
             return true;
         }
-        let files: Vec<PathBuf> = datas.iter().map(|d| d.join(&r.key)).filter(|p| p.is_file()).collect();
+        let files: Vec<PathBuf> = if let Some((uuid_hex, rel)) = parse_app_uuid_key(&r.key) {
+            datas.iter().filter_map(|d| find_app_file(d, uuid_hex, rel, r.fsize)).collect()
+        } else {
+            datas.iter().map(|d| d.join(&r.key)).filter(|p| p.is_file()).collect()
+        };
         let why = if files.is_empty() {
             "stale"
         } else if files.iter().all(|p| vm_span(p, true).is_none()) {
@@ -178,7 +182,7 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
     let area = shipped.map_or(LO, |p| align(read_placement(&p).iter().map(|r| r.addr + r.slot).max().unwrap_or(LO) + GUARD));
     // last use of an app's file: its program's newest training / .live file, or its container's install time
     let mut newest: Option<HashMap<String, f64>> = None;
-    let mut last_use = |key: &str| -> f64 {
+    let mut last_use = |r: &Placement| -> f64 {
         let newest = newest.get_or_insert_with(|| {
             let mut m: HashMap<String, f64> = HashMap::new();
             for e in std::fs::read_dir(jc).into_iter().flatten().flatten() {
@@ -193,12 +197,27 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
             }
             m
         });
-        let parts: Vec<&str> = key.split('/').collect();
-        let container: PathBuf = parts.iter().take(4).collect();
-        datas.iter().filter_map(|d| std::fs::metadata(d.join(&container)).ok()).map(|m| m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9).fold(newest.get(*parts.last().unwrap()).copied().unwrap_or(0.0), f64::max)
+        let exe = r.key.rsplit('/').next().unwrap_or(&r.key);
+        let base = newest.get(exe).copied().unwrap_or(0.0);
+        if let Some((uuid_hex, rel)) = parse_app_uuid_key(&r.key) {
+            datas
+                .iter()
+                .filter_map(|d| find_app_file(d, uuid_hex, rel, r.fsize))
+                .filter_map(|p| std::fs::metadata(&p).ok())
+                .map(|m| m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9)
+                .fold(base, f64::max)
+        } else {
+            let container: PathBuf = r.key.split('/').take(4).collect();
+            datas
+                .iter()
+                .filter_map(|d| std::fs::metadata(d.join(&container)).ok())
+                .map(|m| m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9)
+                .fold(base, f64::max)
+        }
     };
     // what this run places (never evicted for each other)
     let mut todo = vec![];
+    let mut seen_keys = HashSet::new();
     for a in apps {
         let mut files = vec![];
         walk(&crate::devlife::realpath(a), &mut files);
@@ -206,14 +225,18 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
             if p.is_symlink() || !p.is_file() {
                 continue;
             }
-            let (Some(vs), Some(k)) = (vm_span(&p, true).filter(|v| *v > 0), key_of(&p.to_string_lossy()).map(String::from)) else { continue };
-            todo.push((p, vs, k));
+            let (Some(vs), Some(raw_k)) = (vm_span(&p, true).filter(|v| *v > 0), key_of(&p.to_string_lossy())) else { continue };
+            let k = app_key_for(&p, raw_k);
+            if seen_keys.insert(k.clone()) {
+                todo.push((p, vs, k));
+            }
         }
     }
     let mine: HashSet<String> = todo.iter().map(|t| t.2.clone()).collect();
     for (p, vs, key) in todo {
         let Ok(st) = std::fs::metadata(&p) else { continue };
-        let (fsize, mtime) = (st.len(), st.mtime() as u64);
+        let fsize = st.len();
+        let mtime = if key.starts_with("app/") { 0 } else { st.mtime() as u64 };
         if let Some(i) = rows.iter().position(|r| r.key == key) {
             if (rows[i].fsize, rows[i].mtime) == (fsize, mtime) {
                 continue;
@@ -230,7 +253,7 @@ pub fn place_apps(dir: &Path, jc: &Path, job: Job, say: &mut dyn FnMut(String)) 
         let place = |rows: &[Placement]| if is_app(&key) { fit(rows.iter(), slot, area) } else { None }.or_else(|| fit(rows.iter(), slot, LO));
         let mut at = place(&rows);
         while at.is_none() && is_app(&key) {
-            let mut victims: Vec<(f64, usize)> = rows.iter().enumerate().filter(|(_, r)| is_app(&r.key) && !mine.contains(&r.key)).map(|(i, r)| (last_use(&r.key), i)).collect();
+            let mut victims: Vec<(f64, usize)> = rows.iter().enumerate().filter(|(_, r)| is_app(&r.key) && !mine.contains(&r.key)).map(|(i, r)| (last_use(r), i)).collect();
             if victims.is_empty() {
                 break;
             }

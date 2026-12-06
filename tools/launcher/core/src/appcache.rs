@@ -117,7 +117,11 @@ fn transact(p: &Paths, cfg: &Config, job: Job, only: Vec<String>, workers: usize
     // the apps whose rows changed (installed again, replaced, pruned): their old builds' files go now
     let old_rows: HashSet<String> = discover::read_placement(&p.placement()).into_iter().map(|x| format!("{:x} {}", x.addr, x.key)).collect();
     let new_rows: HashSet<String> = discover::read_placement(&staged).into_iter().map(|x| format!("{:x} {}", x.addr, x.key)).collect();
-    let changed: HashSet<String> = old_rows.symmetric_difference(&new_rows).filter(|r| r.contains(" Containers/")).filter_map(|r| r.rsplit('/').next().map(String::from)).collect();
+    let changed: HashSet<String> = old_rows
+        .symmetric_difference(&new_rows)
+        .filter(|r| r.contains(" Containers/") || r.contains(" app/"))
+        .filter_map(|r| r.rsplit('/').next().map(String::from))
+        .collect();
     // commit: from here on every process that starts finds the new table and the image named for it
     std::fs::rename(&staged, p.placement()).context("committing the placement table")?;
     aot::drop_other_images(p, &name);
@@ -286,7 +290,7 @@ pub fn collect_with(p: &Paths, cfg: &Config, thorough: bool, now: &HashSet<Strin
     // manifest: apps no longer placed (uninstalled, replaced, evicted from the table): their records and chunk files
     let mut man = p.load_manifest();
     let before = man.chunks.len();
-    let gone: Vec<String> = man.chunks.keys().filter(|n| n.starts_with("Containers/") && !placed.contains(n.as_str())).cloned().collect();
+    let gone: Vec<String> = man.chunks.keys().filter(|n| discover::is_app_key(n) && !placed.contains(n.as_str())).cloned().collect();
     for n in &gone {
         if let Some(f) = man.chunks.remove(n).and_then(|r| r.file) {
             rm(&p.chunks().join(f), &mut c);
@@ -373,7 +377,7 @@ pub fn collect_with(p: &Paths, cfg: &Config, thorough: bool, now: &HashSet<Strin
     if !fold.is_empty() {
         // the placed system files' slots by start, each with the furthest end up to it: a pc is in one of them when the
         // furthest end of those starting at or below it lies above it
-        let mut sys: Vec<(u64, u64)> = placements.iter().filter(|pl| !pl.key.starts_with("Containers/")).map(|pl| (pl.addr, pl.addr + pl.slot)).collect();
+        let mut sys: Vec<(u64, u64)> = placements.iter().filter(|pl| !discover::is_app_key(&pl.key)).map(|pl| (pl.addr, pl.addr + pl.slot)).collect();
         sys.sort_unstable();
         let mut end = 0;
         for r in &mut sys {

@@ -122,7 +122,7 @@ static Mapped map_macho(const std::string &path, bool want_unixthread) {
     // Speed 25: dyld_sim too (its slot was in every runtime's table but it was always mapped "anywhere", so its
     // ~1.6 s of prepare code per process was translated live in every process, never persisted).
     const bool is_dyld = path.size() >= 17 && path.compare(path.size() - 17, 17, "/usr/lib/dyld_sim") == 0;
-    if (const Placement *pl = want_unixthread && !is_dyld ? nullptr : placement_find(path.c_str()); pl && size <= pl->slot && placement_claim(pl, fd)) {
+    if (const Placement *pl = want_unixthread && !is_dyld ? nullptr : placement_find(path.c_str(), fd); pl && size <= pl->slot && placement_claim(pl, fd)) {
         base = mmap((void *)pl->addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         if (getenv("X86SIM_A64_STATS")) logf("placement: exe %s at %#lx", pl->key.c_str(), (unsigned long)pl->addr);
     }
@@ -305,7 +305,7 @@ static void h_helper_open(GuestThread &t, u32) {
         return;
     }
     if (g_trace) logf("dyld_sim open %s -> %d", path, fd);
-    tl_open_place = fd >= 0 ? placement_find(path) : nullptr;
+    tl_open_place = fd >= 0 ? placement_find(path, fd) : nullptr;
     // RAM 14: placement keys are real paths; a framework moved into the OS cryptex is opened through its symlink
     // (System/Library/PrivateFrameworks/MobileSafariUI.framework -> ../../../System/Cryptexes/OS/...), so the suffix
     // never matched and it loaded "anywhere", never trained or in the image. Retry with the opened file's real path.
@@ -314,7 +314,7 @@ static void h_helper_open(GuestThread &t, u32) {
         snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
         if (ssize_t n = readlink(lp, real, sizeof real - 1); n > 0) {
             real[n] = 0;
-            tl_open_place = placement_find(real);
+            tl_open_place = placement_find(real, fd);
         }
     }
     tl_open_fd = fd;
