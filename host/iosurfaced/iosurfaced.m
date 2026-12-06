@@ -378,8 +378,8 @@ static void pendingInit(void) {
 static void lockReplyWhenIdle(xpc_connection_t peer, xpc_object_t reply, uint32_t sid, uint64_t deadline, int polls) {
 	uint32_t n = gPending ? atomic_load(&gPending[sid % IOSURF_PENDING_N]) : 0;
 	if (n && mach_absolute_time() < deadline) {
-		// P6-3a: progressive backoff (500 us -> 1 ms -> 2 ms -> 4 ms) instead of 2,000 Hz busy-polling
-		uint64_t delay_us = polls < 2 ? 500 : (polls < 6 ? 1000 : (polls < 14 ? 2000 : 4000));
+		// P8: cap progressive backoff at 2 ms (500 us -> 1 ms -> 2 ms) so heavy frames avoid 4 ms tail overshoot
+		uint64_t delay_us = polls < 2 ? 500 : (polls < 6 ? 1000 : 2000);
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_us * NSEC_PER_USEC)), dispatch_get_main_queue(), ^{
 			lockReplyWhenIdle(peer, reply, sid, deadline, polls + 1);
 		});

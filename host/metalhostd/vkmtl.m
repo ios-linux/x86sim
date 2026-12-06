@@ -62,13 +62,37 @@ static pthread_cond_t g_pcond = PTHREAD_COND_INITIALIZER;
 
 static uint64_t vk_new_id(void) { return atomic_fetch_add(&g_next_id, 1); }
 
-static int read_all(int fd, void* p, size_t n) {
-	char* c = p;
+typedef struct {
+	int fd;
+	size_t pos, len;
+	unsigned char buf[4096];
+} vk_rbuf;
+
+static int rbuf_read_all(vk_rbuf* rb, void* dst, size_t n) {
+	unsigned char* out = dst;
 	while (n) {
-		ssize_t r = read(fd, c, n);
-		if (r < 0) { if (errno == EINTR) continue; return -1; }
-		if (r == 0) return -1;
-		c += r; n -= r;
+		size_t avail = rb->len - rb->pos;
+		if (avail) {
+			size_t take = avail < n ? avail : n;
+			memcpy(out, rb->buf + rb->pos, take);
+			rb->pos += take;
+			out += take;
+			n -= take;
+			continue;
+		}
+		if (n >= sizeof(rb->buf)) {
+			ssize_t r = read(rb->fd, out, n);
+			if (r < 0) { if (errno == EINTR) continue; return -1; }
+			if (r == 0) return -1;
+			out += r;
+			n -= (size_t)r;
+		} else {
+			ssize_t r = read(rb->fd, rb->buf, sizeof(rb->buf));
+			if (r < 0) { if (errno == EINTR) continue; return -1; }
+			if (r == 0) return -1;
+			rb->pos = 0;
+			rb->len = (size_t)r;
+		}
 	}
 	return 0;
 }
@@ -169,11 +193,21 @@ static void vk_cb_done(uint64_t cb, uint32_t status, uint32_t error, double star
 static void* vk_reader(void* arg) {
 	(void)arg;
 	pthread_setname_np("vkmtl.reader");
+	vk_rbuf rb = { g_sock, 0, 0, { 0 } };
 	for (;;) {
 		vkmtl_hdr h;
-		if (read_all(g_sock, &h, sizeof(h)) < 0) break;
+		if (rbuf_read_all(&rb, &h, sizeof(h)) < 0) break;
+		if (h.op == VKMTL_EV_CB_DONE && h.size == 32) {
+			unsigned char ev[32];
+			if (rbuf_read_all(&rb, ev, 32) < 0) break;
+			uint64_t cb; uint32_t st, er; double t0, t1;
+			memcpy(&cb, ev, 8); memcpy(&st, ev + 8, 4); memcpy(&er, ev + 12, 4);
+			memcpy(&t0, ev + 16, 8); memcpy(&t1, ev + 24, 8);
+			vk_cb_done(cb, st, er, t0, t1);
+			continue;
+		}
 		void* data = h.size ? malloc(h.size) : NULL;
-		if (h.size && read_all(g_sock, data, h.size) < 0) { free(data); break; }
+		if (h.size && rbuf_read_all(&rb, data, h.size) < 0) { free(data); break; }
 		if (h.op & VKMTL_REPLY) {
 			pthread_mutex_lock(&g_plock);
 			for (pending* p = g_pending; p; p = p->next) if (p->seq == h.seq) { p->data = data; p->size = h.size; p->done = 1; data = NULL; break; }
@@ -488,6 +522,29 @@ static size_t vk_region_bytes(MTLPixelFormat f, MTLRegion r, NSUInteger bpr, NSU
 	return (images - 1) * (size_t)bpi + (rows - 1) * (size_t)bpr + last_row;
 }
 
+// P8: acyclic backing holder for cached IOSurface-backed textures (associated onto IOSurfaceRef via kIOSurfTexKey).
+// Holds NO IOSurfaceRef (preventing retain cycles); owns the mtlvk texture _vkid and deletes it before releasing _buffer.
+@interface VKMTLTexBacking : NSObject {
+@public
+	uint64_t _vkid;
+	uint64_t _rid;
+	VKMTLBuffer* _buffer;
+	vkmtl_texdesc _td;
+	NSUInteger _offset, _bpr, _plane;
+	BOOL _planar, _brokerSynced;
+}
+@end
+@implementation VKMTLTexBacking
+- (void)dealloc {
+	if (_vkid) {
+		vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
+		_vkid = 0;
+	}
+	[_buffer release];
+	[super dealloc];
+}
+@end
+
 @interface VKMTLTexture : VKMTLResource {
 @public
 	MTLTextureType _type;
@@ -497,6 +554,7 @@ static size_t vk_region_bytes(MTLPixelFormat f, MTLRegion r, NSUInteger bpr, NSU
 	BOOL _allowOpt;
 	MTLTextureSwizzleChannels _swizzle;
 	// x86Sim: stage 5: a texture over a buffer's bytes (IOSurface plane or newTextureWithDescriptor:offset:bytesPerRow:)
+	VKMTLTexBacking* _texBacking; // P8: non-nil when _vkid is owned by a cached IOSurface VKMTLTexBacking
 	id _buffer;              // VKMTLBuffer (retained)
 	NSUInteger _bufOffset, _bufBPR;
 	IOSurfaceRef _iosurface; // retained
@@ -515,12 +573,31 @@ static uint32_t vk_swizzle_bits(MTLTextureSwizzleChannels s) {
 	return (uint32_t)s.red | (uint32_t)s.green << 8 | (uint32_t)s.blue << 16 | (uint32_t)s.alpha << 24;
 }
 
+static vkmtl_texdesc vk_make_texdesc(MTLTextureDescriptor* d) {
+	return (vkmtl_texdesc){
+		(uint32_t)d.textureType, (uint32_t)d.pixelFormat,
+		d.width, d.height, d.depth,
+		(uint32_t)d.mipmapLevelCount, (uint32_t)d.sampleCount,
+		d.arrayLength, vk_tracked(d.resourceOptions), d.usage,
+		vk_swizzle_bits(d.swizzle), d.allowGPUOptimizedContents
+	};
+}
+
+static BOOL vk_texdesc_eq(const vkmtl_texdesc* a, const vkmtl_texdesc* b) {
+	return a->textureType == b->textureType && a->pixelFormat == b->pixelFormat
+		&& a->width == b->width && a->height == b->height && a->depth == b->depth
+		&& a->mipmapLevelCount == b->mipmapLevelCount && a->sampleCount == b->sampleCount
+		&& a->arrayLength == b->arrayLength && a->resourceOptions == b->resourceOptions
+		&& a->usage == b->usage && a->swizzle == b->swizzle
+		&& a->allowGPUOptimizedContents == b->allowGPUOptimizedContents;
+}
+
 static _Atomic uint32_t* vk_pending(void);
 
 @implementation VKMTLTexture
 // A new texture's fields from its descriptor, and the descriptor as TEX_NEW / TEX_NEW_BUF send it.
-- (vkmtl_texdesc)vk_takeDescriptor:(MTLTextureDescriptor*)d {
-	_vkid = vk_new_id();
+- (vkmtl_texdesc)vk_takeDescriptor:(MTLTextureDescriptor*)d assignId:(BOOL)assignId {
+	if (assignId) _vkid = vk_new_id();
 	_type = d.textureType; _format = d.pixelFormat;
 	_width = d.width; _height = d.height; _depth = d.depth; _mips = d.mipmapLevelCount;
 	_array = d.arrayLength; _samples = d.sampleCount; _usage = d.usage;
@@ -529,6 +606,9 @@ static _Atomic uint32_t* vk_pending(void);
 	_swizzle = d.swizzle;
 	return (vkmtl_texdesc){ (uint32_t)_type, (uint32_t)_format, _width, _height, _depth, (uint32_t)_mips, (uint32_t)_samples, _array,
 		vk_tracked(_options), _usage, vk_swizzle_bits(_swizzle), _allowOpt };
+}
+- (vkmtl_texdesc)vk_takeDescriptor:(MTLTextureDescriptor*)d {
+	return [self vk_takeDescriptor:d assignId:YES];
 }
 - (instancetype)initWithDescriptor:(MTLTextureDescriptor*)d {
 	self = [super init];
@@ -643,13 +723,32 @@ static _Atomic uint32_t* vk_pending(void);
 - (NSUInteger)bufferOffset { return _iosurface ? 0 : _bufOffset; }
 - (NSUInteger)bufferBytesPerRow { return _iosurface ? 0 : _bufBPR; }
 - (void)dealloc {
-	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);  // before the buffer it lives in
-	_vkid = 0;
+	if (_texBacking) {
+		_vkid = 0;  // owned by _texBacking; suppress duplicate VKMTL_OBJ_DEL
+		[_texBacking release];
+		_texBacking = nil;
+	} else if (_vkid) {
+		vk_send(VKMTL_OBJ_DEL, &_vkid, 8);  // before the buffer it lives in
+		_vkid = 0;
+	}
 	[_buffer release];
 	[_parent release];
 	if (_iosurface) CFRelease(_iosurface);
 	if (_shareToken) CFRelease(_shareToken);
 	[super dealloc];
+}
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor*)d backing:(VKMTLTexBacking*)backing iosurface:(IOSurfaceRef)surface {
+	self = [super init];
+	[self vk_takeDescriptor:d assignId:NO];
+	_vkid = backing->_vkid;
+	_rid = backing->_rid;
+	_texBacking = [backing retain];
+	_buffer = [backing->_buffer retain];
+	_bufOffset = backing->_offset;
+	_bufBPR = backing->_bpr;
+	_plane = backing->_plane;
+	if (surface) _iosurface = (IOSurfaceRef)CFRetain(surface);
+	return self;
 }
 // x86Sim: a texture over `buffer`'s bytes from `offset` (rows `bpr` apart); an IOSurface's plane when `surface` is set.
 - (instancetype)initWithDescriptor:(MTLTextureDescriptor*)d buffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr
@@ -915,7 +1014,8 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	pthread_cond_t _cond;
 	NSMutableArray* _keep;     // resources used (retained until completion, like retainedReferences)
 	wb_recent _kept;           // x86Sim: the last few objects put in _keep (one bound again adds nothing: see -keep:)
-	uint32_t* _surfs; uint32_t _nsurfs;  // IOSurfaces under textures in _keep: their implicit-sync counts (see vk_pending)
+	uint32_t _surfsInline[8];
+	uint32_t* _surfs; uint32_t _nsurfs, _surfsCap;  // IOSurfaces under textures in _keep: their implicit-sync counts (see vk_pending)
 	VKMTLCommandBuffer* _onext;           // the queue's enqueue order (VKMTLCommandQueue _ohead), under its _olock
 	BOOL _enqueued, _ready;               // in that order / committed, waiting for the ones enqueued before it
 	// x86Sim: the render encoder recording straight into _cmds (unretained: it retains this command buffer; nil: none)
@@ -1805,7 +1905,7 @@ static _Atomic uint32_t* vk_pending(void) {
 		if (_queue) [_queue vkPutCmds:&_cmds];
 		else free(_cmds.p);
 	}
-	free(_surfs);
+	if (_surfs && _surfs != _surfsInline) free(_surfs);
 	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_pullCopied release]; [_error release];
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
@@ -2057,7 +2157,19 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 		uint32_t sid = IOSurfaceGetID(sf), i;
 		for (i = 0; i < _nsurfs && _surfs[i] != sid; i++) {}
 		if (i < _nsurfs) continue;
-		_surfs = realloc(_surfs, (_nsurfs + 1) * sizeof(uint32_t));
+		if (_nsurfs == 0) {
+			_surfs = _surfsInline;
+			_surfsCap = 8;
+		} else if (_nsurfs == _surfsCap) {
+			uint32_t newCap = _surfsCap * 2;
+			uint32_t* grown = (_surfs == _surfsInline)
+				? malloc(newCap * sizeof(uint32_t))
+				: realloc(_surfs, newCap * sizeof(uint32_t));
+			if (!grown) abort();
+			if (_surfs == _surfsInline) memcpy(grown, _surfsInline, _nsurfs * sizeof(uint32_t));
+			_surfs = grown;
+			_surfsCap = newCap;
+		}
 		_surfs[_nsurfs++] = sid;
 		atomic_fetch_add(&pend[sid % IOSURF_PENDING_N], 1);
 	}
@@ -2092,7 +2204,8 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 	// the GPU is done with the surfaces: CPU locks may go ahead (before the handlers: they may read them too)
 	_Atomic uint32_t* pend = _nsurfs ? vk_pending() : NULL;
 	for (uint32_t i = 0; pend && i < _nsurfs; i++) atomic_fetch_sub(&pend[_surfs[i] % IOSURF_PENDING_N], 1);
-	free(_surfs); _surfs = NULL; _nsurfs = 0;
+	if (_surfs && _surfs != _surfsInline) free(_surfs);
+	_surfs = NULL; _nsurfs = 0; _surfsCap = 0;
 	for (MTLCommandBufferHandler h in done) h((id<MTLCommandBuffer>)self);
 	[done release];
 	wb_recent_clear(&_kept);  // before _keep lets go of the objects it points to
@@ -2751,6 +2864,8 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	return (id<MTLSamplerState>)s;
 }
 static char kIOSurfBufKey;
+static char kIOSurfTexKey;
+enum { VK_IOSURF_TEX_CACHE_MAX = 4 };
 static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // x86Sim: stage 5
@@ -2798,7 +2913,88 @@ static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 			}
 		}
 	}
-	VKMTLTexture* t = [[VKMTLTexture alloc] initWithDescriptor:d buffer:b offset:off bytesPerRow:bpr iosurface:s plane:plane planar:planes > 0];
+	VKMTLTexture* t = nil;
+	if (!b->_copied) {
+		// P8: cache acyclic VKMTLTexBacking per live IOSurfaceRef (up to 4 descriptors/planes) to eliminate
+		// per-frame synchronous VKMTL_TEX_NEW_BUF round-trips + vkCreateImageView churn on swapchain surfaces.
+		vkmtl_texdesc td = vk_make_texdesc(d);
+		BOOL planar = planes > 0;
+		BOOL brokerSynced = b->_brokerPlane && vk_pending() != NULL;
+		VKMTLTexBacking* backing = nil;
+		pthread_mutex_lock(&g_iosurf_buf_lock);
+		NSMutableArray* arr = (NSMutableArray*)objc_getAssociatedObject((id)s, &kIOSurfTexKey);
+		for (VKMTLTexBacking* e in arr) {
+			if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
+				&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
+				backing = [e retain];
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_iosurf_buf_lock);
+		if (!backing) {
+			VKMTLTexBacking* nb = [[VKMTLTexBacking alloc] init];
+			nb->_vkid = vk_new_id();
+			nb->_buffer = [b retain];
+			nb->_td = td;
+			nb->_offset = off;
+			nb->_bpr = bpr;
+			nb->_plane = plane;
+			nb->_planar = planar;
+			nb->_brokerSynced = brokerSynced;
+			wbuf wb = { 0 };
+			wb_u64(&wb, nb->_vkid); wb_u64(&wb, b->_vkid); wb_put(&wb, &td, sizeof(td));
+			wb_u64(&wb, off); wb_u64(&wb, bpr); wb_u32(&wb, 1); wb_u32(&wb, planar);
+			if (brokerSynced) wb_u32(&wb, 1);
+			uint32_t rs = 0;
+			int32_t* r = vk_call(VKMTL_TEX_NEW_BUF, wb.p, (uint32_t)wb.n, &rs);
+			free(wb.p);
+			if (!r || rs < 4 || r[0] != 0) {
+				VKLOG("texture %llu over buffer %llu: mtlvk refused (format %lu %lux%lu usage %#lx, IOSurface)",
+					nb->_vkid, b->_vkid, (unsigned long)d.pixelFormat, (unsigned long)d.width,
+					(unsigned long)d.height, (unsigned long)d.usage);
+				free(r);
+				nb->_vkid = 0;
+				[nb release];
+				[b release];
+				return nil;
+			}
+			if (rs >= 16) memcpy(&nb->_rid, (char*)r + 8, 8);
+			free(r);
+			VKMTLTexBacking* evicted = nil;
+			VKMTLTexBacking* dup = nil;
+			pthread_mutex_lock(&g_iosurf_buf_lock);
+			NSMutableArray* cur = (NSMutableArray*)objc_getAssociatedObject((id)s, &kIOSurfTexKey);
+			for (VKMTLTexBacking* e in cur) {
+				if (e->_buffer == b && e->_offset == off && e->_bpr == bpr && e->_plane == plane
+					&& e->_planar == planar && e->_brokerSynced == brokerSynced && vk_texdesc_eq(&e->_td, &td)) {
+					backing = [e retain];
+					break;
+				}
+			}
+			if (backing) {
+				dup = nb;
+			} else {
+				if (!cur) {
+					cur = [[NSMutableArray alloc] initWithCapacity:VK_IOSURF_TEX_CACHE_MAX];
+					objc_setAssociatedObject((id)s, &kIOSurfTexKey, cur, OBJC_ASSOCIATION_RETAIN);
+					[cur release];
+				}
+				if (cur.count >= VK_IOSURF_TEX_CACHE_MAX) {
+					evicted = [cur[0] retain];
+					[cur removeObjectAtIndex:0];
+				}
+				[cur addObject:nb];
+				backing = nb;
+			}
+			pthread_mutex_unlock(&g_iosurf_buf_lock);
+			[dup release];
+			[evicted release];
+		}
+		t = [[VKMTLTexture alloc] initWithDescriptor:d backing:backing iosurface:s];
+		[backing release];
+	} else {
+		t = [[VKMTLTexture alloc] initWithDescriptor:d buffer:b offset:off bytesPerRow:bpr iosurface:s plane:plane planar:planes > 0];
+	}
 	VKTRACE("IOSurface %u '%.4s' %zux%zu plane %lu -> texture %llu", IOSurfaceGetID(s), (char*)&(OSType){ IOSurfaceGetPixelFormat(s) },
 		IOSurfaceGetWidth(s), IOSurfaceGetHeight(s), (unsigned long)plane, t ? t->_vkid : 0);
 	[b release];

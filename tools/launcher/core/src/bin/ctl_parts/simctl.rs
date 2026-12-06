@@ -104,6 +104,16 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<String>,
     },
+    /// Add a contact to the Contacts store
+    Addcontact {
+        given: String,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        phone: Option<String>,
+        #[arg(long)]
+        email: Option<String>,
+    },
     /// stream: the os_log of the device's processes as it comes (--app: relaunched with its os_log to a file)
     Log {
         #[arg(value_parser = ["stream"])]
@@ -211,6 +221,10 @@ pub fn main(a: Vec<String>) -> Result<i32> {
         }
         Cmd::Privacy { args } => sc::privacy_cmd(&dev, &args)?,
         Cmd::Addmedia { files } => out(&format!("x86sim addmedia: added {}", sc::addmedia(&dev, &files)?)),
+        Cmd::Addcontact { given, family, phone, email } => {
+            let id = sc::addcontact(&dev, &given, family.as_deref(), phone.as_deref(), email.as_deref())?;
+            out(&format!("x86sim addcontact: added {id}"));
+        }
         Cmd::Log { app, mut process, matching, .. } => {
             if let Some(bid) = app {
                 if process.is_none() {

@@ -21,7 +21,7 @@ use metal2vulkan_runtime::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, IoSlice, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
@@ -4059,54 +4059,111 @@ struct Att {
     resolve: (Option<Texture>, u32, u32),
 }
 
-/// Reads one message header, picking up SCM_RIGHTS fds that came with it.
-fn recv_header(fd: RawFd) -> std::io::Result<([u8; 16], Option<RawFd>)> {
-    let mut hdr = [0u8; 16];
-    let mut got = 0usize;
-    let mut passed = None;
-    while got < 16 {
-        let mut iov = libc::iovec { iov_base: hdr[got..].as_mut_ptr().cast(), iov_len: 16 - got };
-        let mut cbuf = [0u64; 8];
-        // SAFETY: zeroed msghdr filled with valid buffers.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = std::mem::size_of_val(&cbuf);
-        // SAFETY: as above.
-        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+const RECV_BUF_CAP: usize = 64 * 1024;
+
+/// Buffered Unix-stream frame reader that coalesces small reads while keeping exact `SCM_RIGHTS` byte-offset alignment.
+struct RecvBuf {
+    fd: RawFd,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    stream_pos: u64,
+    stream_end: u64,
+    fds: VecDeque<(u64, OwnedFd)>,
+}
+
+impl RecvBuf {
+    fn new(fd: RawFd) -> Self {
+        Self { fd, buf: vec![0; RECV_BUF_CAP], pos: 0, len: 0, stream_pos: 0, stream_end: 0, fds: VecDeque::new() }
+    }
+
+    fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut iov = libc::iovec { iov_base: dst.as_mut_ptr().cast(), iov_len: dst.len() };
+            let mut cbuf = [0u64; 8];
+            // SAFETY: zeroed msghdr filled with valid buffers for the duration of recvmsg.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&cbuf);
+            // SAFETY: fd is open for the lifetime of RecvBuf; iov and cbuf are valid.
+            let n = unsafe { libc::recvmsg(self.fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        // SAFETY: walking the control messages recvmsg wrote.
-        unsafe {
-            let mut cm = libc::CMSG_FIRSTHDR(&msg);
-            while !cm.is_null() {
-                if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
-                    let fds = ((*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
-                    let data = libc::CMSG_DATA(cm) as *const RawFd;
-                    for i in 0..fds {
-                        let f = *data.add(i);
-                        if passed.is_none() {
-                            passed = Some(f);
-                        } else {
-                            libc::close(f);
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let msg_start = self.stream_end;
+            self.stream_end += n as u64;
+            // SAFETY: walking the control messages written by recvmsg.
+            unsafe {
+                let mut cm = libc::CMSG_FIRSTHDR(&msg);
+                while !cm.is_null() {
+                    if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                        let count = ((*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                        let data = libc::CMSG_DATA(cm) as *const RawFd;
+                        for i in 0..count {
+                            self.fds.push_back((msg_start, OwnedFd::from_raw_fd(*data.add(i))));
                         }
                     }
+                    cm = libc::CMSG_NXTHDR(&msg, cm);
                 }
-                cm = libc::CMSG_NXTHDR(&msg, cm);
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            let avail = self.len - self.pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                self.stream_pos += take as u64;
+                dst = &mut dst[take..];
+                continue;
+            }
+            self.pos = 0;
+            self.len = 0;
+            if dst.len() >= RECV_BUF_CAP {
+                let n = self.recv_into(dst)?;
+                self.stream_pos += n as u64;
+                dst = &mut dst[n..];
+            } else {
+                let mut tmp = std::mem::take(&mut self.buf);
+                let res = self.recv_into(&mut tmp);
+                self.buf = tmp;
+                self.len = res?;
             }
         }
-        got += n as usize;
+        Ok(())
     }
-    Ok((hdr, passed))
+
+    /// Reads one 16-byte message header, picking up the first SCM_RIGHTS fd aligned to its byte range.
+    fn recv_header(&mut self) -> io::Result<([u8; 16], Option<OwnedFd>)> {
+        let hdr_start = self.stream_pos;
+        let mut hdr = [0u8; 16];
+        self.read_exact(&mut hdr)?;
+        let hdr_end = self.stream_pos;
+        let mut passed = None;
+        while let Some(&(off, _)) = self.fds.front() {
+            if off >= hdr_end {
+                break;
+            }
+            let (fd_off, fd) = self.fds.pop_front().unwrap();
+            if fd_off >= hdr_start && passed.is_none() {
+                passed = Some(fd);
+            }
+        }
+        Ok((hdr, passed))
+    }
 }
 
 /// The client of a connection: its host pid and program (SO_PEERCRED), "?" where unknown
@@ -4190,11 +4247,11 @@ pub fn serve(
     }
     let fd = stream.as_raw_fd();
     state.peer = peer_of(fd);
-    let mut reader = &stream;
+    let mut rx = RecvBuf::new(fd);
     let mut cached = Vec::new();
     eprintln!("mtlvk: conn{n}: connected");
     loop {
-        let (hdr, passed) = match recv_header(fd) {
+        let (hdr, passed) = match rx.recv_header() {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("mtlvk: conn{n}: closed ({e})");
@@ -4204,11 +4261,9 @@ pub fn serve(
         let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
         let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        // SAFETY: recvmsg gave us this fd; close it even if the body is truncated.
-        let passed = passed.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
         let mut temporary = Vec::new();
         let payload = payload_storage(&mut cached, &mut temporary, size);
-        if reader.read_exact(payload).is_err() {
+        if rx.read_exact(payload).is_err() {
             eprintln!("mtlvk: conn{n}: truncated message");
             return;
         }
@@ -4703,6 +4758,7 @@ pub fn selftest_compute(device: &Device, metallib: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn reply_frame_writes_original_payload_and_resumes_short_writes() {
@@ -5623,6 +5679,102 @@ mod tests {
 
         let mut empty = Rd::new(&[]);
         assert!(obj_del_ids(&mut empty).next().is_none());
+    }
+
+    #[test]
+    fn recv_buf_preserves_scm_rights_alignment_across_coalesced_frames() {
+        fn send_frame(sock: &UnixStream, op: u32, seq: u64, body: &[u8], fd: Option<RawFd>) {
+            let mut hdr = [0u8; 16];
+            hdr[..4].copy_from_slice(&op.to_le_bytes());
+            hdr[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            hdr[8..].copy_from_slice(&seq.to_le_bytes());
+            let mut wire = Vec::with_capacity(16 + body.len());
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(body);
+
+            let mut off = 0usize;
+            let mut fd_pending = fd;
+            while off < wire.len() {
+                let mut iov = libc::iovec { iov_base: wire[off..].as_ptr() as *mut libc::c_void, iov_len: wire.len() - off };
+                let mut cbuf = [0u64; 8];
+                // SAFETY: zeroed msghdr with valid stack buffers.
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                if let Some(raw_fd) = fd_pending.take() {
+                    msg.msg_control = cbuf.as_mut_ptr().cast();
+                    // SAFETY: CMSG_SPACE/CMSG_LEN/CMSG_FIRSTHDR/CMSG_DATA on aligned stack buffer.
+                    unsafe {
+                        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
+                        let cm = libc::CMSG_FIRSTHDR(&msg);
+                        (*cm).cmsg_level = libc::SOL_SOCKET;
+                        (*cm).cmsg_type = libc::SCM_RIGHTS;
+                        (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+                        std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut RawFd, raw_fd);
+                    }
+                }
+                // SAFETY: valid UnixStream fd and msghdr.
+                let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+                assert!(n > 0, "sendmsg failed: {}", io::Error::last_os_error());
+                off += n as usize;
+            }
+        }
+
+        fn make_pipe_with(tag: &[u8]) -> OwnedFd {
+            let mut fds = [-1; 2];
+            // SAFETY: valid 2-element array for pipe2.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: freshly created pipe fds.
+            let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let mut w = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+            w.write_all(tag).unwrap();
+            r
+        }
+
+        let (tx, rx_stream) = UnixStream::pair().unwrap();
+        let fd2 = make_pipe_with(b"FD2");
+        let fd4 = make_pipe_with(b"FD4");
+        let large_body: Vec<u8> = (0..(RECV_BUF_CAP + 4096)).map(|i| (i % 251) as u8).collect();
+
+        // Spawn writer because large_body may exceed default AF_UNIX socket buffer on some kernels.
+        let large_clone = large_body.clone();
+        let writer = std::thread::spawn(move || {
+            send_frame(&tx, 1, 11, b"hello", None);
+            send_frame(&tx, 2, 22, b"with-fd-2", Some(fd2.as_raw_fd()));
+            send_frame(&tx, 3, 33, b"after-fd", None);
+            send_frame(&tx, 4, 44, &large_clone, Some(fd4.as_raw_fd()));
+            send_frame(&tx, 5, 55, b"post-large", None);
+        });
+
+        let mut rx = RecvBuf::new(rx_stream.as_raw_fd());
+        let expected: Vec<(u32, u64, &[u8], Option<&[u8]>)> = vec![
+            (1, 11, b"hello", None),
+            (2, 22, b"with-fd-2", Some(b"FD2")),
+            (3, 33, b"after-fd", None),
+            (4, 44, large_body.as_slice(), Some(b"FD4")),
+            (5, 55, b"post-large", None),
+        ];
+        for (want_op, want_seq, want_body, want_tag) in expected {
+            let (hdr, passed) = rx.recv_header().unwrap();
+            let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            assert_eq!((op, seq, size), (want_op, want_seq, want_body.len()));
+            let mut body = vec![0u8; size];
+            rx.read_exact(&mut body).unwrap();
+            assert_eq!(body.as_slice(), want_body);
+            match (passed, want_tag) {
+                (Some(fd), Some(tag)) => {
+                    let mut f = std::fs::File::from(fd);
+                    let mut got = Vec::new();
+                    f.read_to_end(&mut got).unwrap();
+                    assert_eq!(got.as_slice(), tag);
+                }
+                (None, None) => {}
+                (got, want) => panic!("fd mismatch for op {want_op}: got {}, want {}", got.is_some(), want.is_some()),
+            }
+        }
+        writer.join().unwrap();
     }
 
     #[test]

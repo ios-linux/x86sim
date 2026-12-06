@@ -47,6 +47,7 @@ static void openViaLS(NSURL* url, NSString* u) {
 //   privacy    {action: grant|revoke|reset, service, bundle}: simctl privacy (location: CLLocationManager's
 //              authorization SPI to locationd; other services: TCC)
 //   addmedia   {paths}: PHPhotoLibrary performChangesAndWait: creationRequestForAssetFrom{Image,Video}AtFileURL:
+//   addcontact {given, family?, phone?, email?}: CNContactStore executeSaveRequest: (CNSaveRequest addContact:)
 //   spawn      {path, args, env, stdout, stderr}: run a program in the device (simctl spawn), see spawnProgram
 //   kill       {pid, signal}: signal a process in the device (default SIGKILL)
 static NSString* home_;
@@ -287,6 +288,43 @@ static NSDictionary* addMedia(NSArray* paths) {
 	return @{ @"ok": @YES, @"added": @(paths.count) };
 }
 
+static NSDictionary* addContact(NSDictionary* q) {
+	NSString* given = [q[@"given"] isKindOfClass:NSString.class] ? q[@"given"] : @"";
+	NSString* family = [q[@"family"] isKindOfClass:NSString.class] ? q[@"family"] : @"";
+	NSString* phone = [q[@"phone"] isKindOfClass:NSString.class] ? q[@"phone"] : @"";
+	NSString* email = [q[@"email"] isKindOfClass:NSString.class] ? q[@"email"] : @"";
+	if (!given.length && !family.length) return @{ @"ok": @NO, @"error": @"given or family name required" };
+	dlopen("/System/Library/Frameworks/Contacts.framework/Contacts", RTLD_NOW);
+	Class storeCls = NSClassFromString(@"CNContactStore");
+	Class contactCls = NSClassFromString(@"CNMutableContact");
+	Class saveCls = NSClassFromString(@"CNSaveRequest");
+	Class lvCls = NSClassFromString(@"CNLabeledValue");
+	Class phoneCls = NSClassFromString(@"CNPhoneNumber");
+	if (!storeCls || !contactCls || !saveCls) return @{ @"ok": @NO, @"error": @"Contacts.framework unavailable" };
+	id c = [contactCls new];
+	if (given.length) MSG(void, id, SEL, id)(c, sel_getUid("setGivenName:"), given);
+	if (family.length) MSG(void, id, SEL, id)(c, sel_getUid("setFamilyName:"), family);
+	if (phone.length && lvCls && phoneCls) {
+		id pn = MSG(id, id, SEL, id)(phoneCls, sel_getUid("phoneNumberWithStringValue:"), phone);
+		if (pn) {
+			id lv = MSG(id, id, SEL, id, id)(lvCls, sel_getUid("labeledValueWithLabel:value:"), @"_$!<Mobile>!$_", pn);
+			if (lv) MSG(void, id, SEL, id)(c, sel_getUid("setPhoneNumbers:"), @[ lv ]);
+		}
+	}
+	if (email.length && lvCls) {
+		id lv = MSG(id, id, SEL, id, id)(lvCls, sel_getUid("labeledValueWithLabel:value:"), @"_$!<Home>!$_", email);
+		if (lv) MSG(void, id, SEL, id)(c, sel_getUid("setEmailAddresses:"), @[ lv ]);
+	}
+	id req = [saveCls new];
+	MSG(void, id, SEL, id, id)(req, sel_getUid("addContact:toContainerWithIdentifier:"), c, nil);
+	id store = [storeCls new];
+	NSError* err = nil;
+	BOOL ok = MSG(BOOL, id, SEL, id, NSError**)(store, sel_getUid("executeSaveRequest:error:"), req, &err);
+	if (!ok) return @{ @"ok": @NO, @"error": err.description ?: @"executeSaveRequest failed" };
+	NSString* ident = MSG(id, id, SEL)(c, sel_getUid("identifier"));
+	return @{ @"ok": @YES, @"identifier": [ident isKindOfClass:NSString.class] ? ident : @"" };
+}
+
 // x86Sim: simctl ui / status_bar / pbcopy / pbpaste / keychain, language (cli/libexec/devctl.py)
 #include "devctl.m"
 
@@ -308,6 +346,7 @@ static void request(NSString* rest) {
 	else if ([c isEqual:@"privacy"]) r = privacy(q);
 	else if ([c isEqual:@"xpcping"]) r = xpcPing(q[@"service"]);
 	else if ([c isEqual:@"addmedia"]) r = addMedia(q[@"paths"]);
+	else if ([c isEqual:@"addcontact"]) r = addContact(q);
 	else if ([c isEqual:@"spawn"]) r = spawnProgram(q);
 	else if ([c isEqual:@"bridge"]) r = bridgeCall(q);
 	else if ([c isEqual:@"kill"]) {   // x86Sim: {pid, signal}: a test process past its time allowance (x86sim test)

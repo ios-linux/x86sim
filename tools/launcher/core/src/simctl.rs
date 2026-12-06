@@ -399,6 +399,22 @@ pub fn addmedia(dev: &Dev, files: &[String]) -> Result<i64> {
     Ok(r["added"].as_f64().unwrap_or(0.0) as i64)
 }
 
+/// Adds a contact to the device's Contacts store via host/openurl (CNContactStore + CNSaveRequest).
+pub fn addcontact(dev: &Dev, given: &str, family: Option<&str>, phone: Option<&str>, email: Option<&str>) -> Result<String> {
+    let mut q = json!({"given": given});
+    if let Some(v) = family.filter(|s| !s.is_empty()) {
+        q["family"] = json!(v);
+    }
+    if let Some(v) = phone.filter(|s| !s.is_empty()) {
+        q["phone"] = json!(v);
+    }
+    if let Some(v) = email.filter(|s| !s.is_empty()) {
+        q["email"] = json!(v);
+    }
+    let r = check(request(dev, "addcontact", q, 60)?, "addcontact")?;
+    Ok(r["identifier"].as_str().unwrap_or("").to_string())
+}
+
 /// (Re)launches an app with its os_log to a file (log stream --app): the launch's answer
 pub fn relaunch_with_oslog(dev: &Dev, bid: &str) -> Result<Value> {
     check(request(dev, "launch", json!({"bundle": bid, "env": oslog_env(dev), "terminate": true}), 50)?, "launch")
