@@ -528,14 +528,17 @@ mod tests {
         w32(&mut b, 12, crate::macho::MH_EXECUTE);
         w32(&mut b, 16, 2); // ncmds = 2
         w32(&mut b, 20, 72 + 80 + 24); // sizeofcmds
-        w32(&mut b, 32, 0x19); // LC_SEGMENT_64
-        w32(&mut b, 36, 72 + 80);
-        b[40..46].copy_from_slice(b"__TEXT");
-        w64(&mut b, 56, 0x4000); // vmsize
-        w64(&mut b, 72, 0x1000); // filesize
-        w32(&mut b, 96, 1); // nsects
-        let s = 32 + 72;
+        let c = 32;
+        w32(&mut b, c, 0x19); // LC_SEGMENT_64
+        w32(&mut b, c + 4, 72 + 80);
+        b[c + 8..c + 14].copy_from_slice(b"__TEXT");
+        w64(&mut b, c + 24, 0); // vmaddr
+        w64(&mut b, c + 32, 0x1000); // vmsize
+        w64(&mut b, c + 48, 0x1000); // filesize
+        w32(&mut b, c + 64, 1); // nsects
+        let s = c + 72;
         b[s..s + 6].copy_from_slice(b"__text");
+        b[s + 16..s + 22].copy_from_slice(b"__TEXT");
         w64(&mut b, s + 32, 0x800); // addr
         w64(&mut b, s + 40, 0x100); // size
         w32(&mut b, s + 48, 0x800); // offset
