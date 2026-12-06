@@ -63,12 +63,19 @@ fn texture_pool_bytes_for(env_val: Option<&str>) -> u64 {
     env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1 << 20)
 }
 
-fn group_run_nanos_for(gpu_kind: &str, env_val: Option<&str>) -> u64 {
-    let default_ms = if gpu_kind == "cpu" { 64 } else { 0 };
+fn group_run_nanos_for(_gpu_kind: &str, env_val: Option<&str>) -> u64 {
     env_val
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default_ms)
+        .unwrap_or(0)
         .saturating_mul(1_000_000)
+}
+
+fn prefer_general_layout_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
+    match env_val {
+        Some("1") => true,
+        Some("0") => false,
+        _ => gpu_kind == "cpu",
+    }
 }
 
 fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Result<(Device, gpus::Gpu), String> {
@@ -121,6 +128,13 @@ fn open_device_with(#[cfg(feature = "surface-diag")] surface_diag: bool) -> Resu
     );
     if o.group_run_nanos > 0 {
         eprintln!("mtlvk: queue group-run budget {} ms (MTLVK_GROUP_RUN_MS)", o.group_run_nanos / 1_000_000);
+    }
+    o.prefer_general_layout = prefer_general_layout_for(
+        gpu.kind,
+        std::env::var("MTLVK_GENERAL_LAYOUT").ok().as_deref(),
+    );
+    if o.prefer_general_layout {
+        eprintln!("mtlvk: VK_IMAGE_LAYOUT_GENERAL home/transfer layout enabled (MTLVK_GENERAL_LAYOUT or CPU device)");
     }
     let device = Device::new(&physical, o).map_err(|e| format!("device: {e}"))?;
     conn::grant_indices(&device)?;
@@ -383,7 +397,7 @@ fn main() {
 
 #[cfg(test)]
 mod main_tests {
-    use super::{disable_timestamps_for, group_run_nanos_for, texture_pool_bytes_for};
+    use super::{disable_timestamps_for, group_run_nanos_for, prefer_general_layout_for, texture_pool_bytes_for};
 
     #[test]
     fn disable_timestamps_defaults_on_for_cpu_and_honors_env_override() {
@@ -403,13 +417,22 @@ mod main_tests {
     }
 
     #[test]
-    fn group_run_nanos_defaults_to_64ms_on_cpu_and_honors_env_override() {
-        assert_eq!(group_run_nanos_for("cpu", None), 64_000_000);
+    fn group_run_nanos_defaults_to_runtime_budget_and_honors_env_override() {
+        assert_eq!(group_run_nanos_for("cpu", None), 0);
         assert_eq!(group_run_nanos_for("discrete", None), 0);
         assert_eq!(group_run_nanos_for("integrated", None), 0);
         assert_eq!(group_run_nanos_for("cpu", Some("0")), 0);
         assert_eq!(group_run_nanos_for("cpu", Some("48")), 48_000_000);
         assert_eq!(group_run_nanos_for("discrete", Some("32")), 32_000_000);
-        assert_eq!(group_run_nanos_for("cpu", Some("bad")), 64_000_000);
+        assert_eq!(group_run_nanos_for("cpu", Some("bad")), 0);
+    }
+
+    #[test]
+    fn prefer_general_layout_defaults_on_for_cpu_and_honors_env_override() {
+        assert!(prefer_general_layout_for("cpu", None));
+        assert!(!prefer_general_layout_for("discrete", None));
+        assert!(!prefer_general_layout_for("integrated", None));
+        assert!(!prefer_general_layout_for("cpu", Some("0")));
+        assert!(prefer_general_layout_for("discrete", Some("1")));
     }
 }
