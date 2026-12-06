@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/socket.h>
@@ -1000,13 +1001,60 @@ __attribute__((constructor)) static void shim_owner_init(void)
 // real value.
 static uintptr_t shim_rb_site;   // return address of _lock_suspend's [props supportsBackgroundAudio]
 static IMP shim_rb_audio_orig[2];
+static int shim_rb_valid_bundle(const char* s)
+{
+	if (!s || !*s)
+		return 0;
+	for (const char* p = s; *p; p++) {
+		unsigned char c = (unsigned char) *p;
+		int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+		if (!ok || (c == '.' && p[1] == '.'))
+			return 0;
+	}
+	return 1;
+}
+// Keep background-audio apps running while libsimaudio holds an active output stream lock
+// (standing in for mediaserverd's RunningBoard running assertion on a real iPhone); still suspend
+// idle UIBackgroundModes:["audio"] apps (Maps, Health) once playback stops or after SIGKILL.
+static int shim_rb_audio_stream_active(id self)
+{
+	const char* sock = getenv("X86SIM_AUDIO_SOCKET");
+	if (!sock || !*sock)
+		return 0;
+	const char* slash = strrchr(sock, '/');
+	if (!slash || slash == sock)
+		return 0;
+	SEL bsel = sel_registerName("bundleIdentifier");
+	if (!((BOOL (*)(id, SEL, SEL)) objc_msgSend)(self, sel_registerName("respondsToSelector:"), bsel))
+		return 0;
+	id bid = ((id (*)(id, SEL)) objc_msgSend)(self, bsel);
+	if (!bid || CFGetTypeID((CFTypeRef) bid) != CFStringGetTypeID())
+		return 0;
+	char bstr[128];
+	if (!CFStringGetCString((CFStringRef) bid, bstr, sizeof bstr, kCFStringEncodingUTF8) || !shim_rb_valid_bundle(bstr))
+		return 0;
+	char lock_path[640];
+	int n = snprintf(lock_path, sizeof lock_path, "%.*s/simaudio-out-bundle/%s.lock", (int) (slash - sock), sock, bstr);
+	if (n <= 0 || (size_t) n >= sizeof lock_path)
+		return 0;
+	int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	int busy = (flock(fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN));
+	if (!busy)
+		flock(fd, LOCK_UN);
+	close(fd);
+	return busy;
+}
 static BOOL shim_rb_audio(id self, SEL sel, int k, uintptr_t ret)
 {
 	BOOL r = ((BOOL (*)(id, SEL)) shim_rb_audio_orig[k])(self, sel);
-	if (ret != shim_rb_site)
+	if (ret != shim_rb_site || !r)
 		return r;
+	if (shim_rb_audio_stream_active(self))
+		return YES;
 	static int n;
-	if (r && n++ < 20)
+	if (n++ < 20)
 		write(2, "simshim: RunningBoard suspends a background-audio app\n", 54);
 	return NO;
 }
