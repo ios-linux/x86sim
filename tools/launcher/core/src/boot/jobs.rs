@@ -222,7 +222,8 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
 // failed at its lookup (kAFAssistantErrorDomain 221) and the Siri button's overlay closed itself ~0.5 s after it came up,
 // often while the button was still held, so presses looked lost until one came up slowly enough to be seen. With it
 // Siri listens (simaudio's input) until its end-of-speech timeout, as on a standard boot. ~30 MB (jetsam keeps it).
-const UI_SLIM: &str = "com.apple.backboardd com.apple.SpringBoard com.apple.TextInput.kbd com.apple.FileCoordination com.apple.InputUI
+// installcoordinationd (on demand, zero idle cost): allows `x86sim install` under `A64_JOBS=slim`.
+const UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.SpringBoard com.apple.TextInput.kbd com.apple.FileCoordination com.apple.InputUI
     com.apple.assistantd com.apple.campo com.apple.corespeechd com.apple.sleepd com.apple.eligibilityd";
 const FULL_UI: &str = "com.apple.chronod";
 // FileProvider (Speed 16, on demand: started when Files opens): fileproviderd + the sim2host stand-in (host/fpsim2host) give Files its Browse locations (iCloud Drive, On My iPhone, Recently Deleted). Without them Files only
@@ -514,5 +515,8 @@ mod tests {
         assert!(!j.iter().any(|x| x.starts_with("com.x86sim.openurl") || x == "com.apple.backboardd"));
         let ios = list("ios", "arm64", "full", true, false);
         assert!(ios.contains(&"com.apple.chronod".into()) && ios.contains(&"com.apple.dasd".into()));
+        let ios_slim = list("ios", "arm64", "slim", false, false);
+        assert!(ios_slim.contains(&"com.apple.installcoordinationd".into()));
+        assert!(!ios_slim.contains(&"com.apple.usernotificationsd".into()));
     }
 }
