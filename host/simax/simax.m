@@ -1759,6 +1759,9 @@ static id input_target(UIResponder* r, NSString* oid, const char** missOut) {
 		if (field.window && unique_editor(field.window, field, nil, coordinator)) return target;
 		BIND_MISS("delegate_not_unique");
 	}
+	// A non-UIKeyInput container (e.g. Compose OverlayInputView / UIWindow) that holds
+	// first-responder status after blur must never match descendant or sibling text fields.
+	if (![r conformsToProtocol:@protocol(UIKeyInput)]) BIND_MISS("r_not_keyinput");
 	if (ancestor(r, target)) return target;
 	if (![r isKindOfClass:UIView.class]) BIND_MISS("r_not_view");
 	UIView* rv = (UIView*)r;
