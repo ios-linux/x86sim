@@ -1580,10 +1580,26 @@ static void tree(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		for (NSDictionary* element in elements) {
 			NSMutableDictionary* row = [element mutableCopy];
 			BOOL editor = [@[@"textfield", @"securefield", @"searchfield", @"textview", @"textbox", @"searchbox"] containsObject:row[@"role"]];
-			if (treeResponder && editor && !row[@"focused"] && ![row[@"web"] boolValue] &&
-				![row[@"engine"] length]) {
+			if (treeResponder && editor && ![row[@"web"] boolValue] && ![row[@"engine"] length]) {
 				@try {
-					if (input_target(treeResponder, row[@"oid"])) row[@"focused"] = @YES;
+					id boundTarget = input_target(treeResponder, row[@"oid"]);
+					if (boundTarget) {
+						row[@"focused"] = @YES;
+						UIResponder* writer = native_writer(treeResponder, boundTarget);
+						if ([writer conformsToProtocol:@protocol(UIKeyInput)] &&
+							[writer respondsToSelector:@selector(isSecureTextEntry)]) {
+							BOOL secure = [(id<UITextInputTraits>)writer isSecureTextEntry];
+							if (secure) {
+								row[@"role"] = @"securefield";
+								[row removeObjectForKey:@"value"];
+							} else if (!row[@"value"] && obj_secure_signal(treeResponder) != 1 &&
+								simax_input_privacy(boundTarget, [boundTarget accessibilityTraits]) == 2) {
+								// Virtual proxy (e.g. Compose CMPAccessibilityElement) verified plain by its live bound UIKeyInput responder.
+								NSString* v = str([boundTarget accessibilityValue]);
+								if (v) row[@"value"] = v.length > 400 ? [v substringToIndex:400] : v;
+							}
+						}
+					}
 				} @catch (id ex) { d[@"partial"] = @YES; }
 			}
 			if (!row[@"focused"]) row[@"focused"] = @NO;
@@ -1796,7 +1812,9 @@ NSString* simax_input_binding(UIResponder* r, NSString* oid, int* verifiedPrivac
 		UIResponder* writer = native_writer(r, target);
 		if (![writer conformsToProtocol:@protocol(UIKeyInput)] || ![writer respondsToSelector:@selector(isSecureTextEntry)]) return nil;
 		BOOL secure = [(id<UITextInputTraits>)writer isSecureTextEntry];
-		if (!secure && (obj_secure_signal(r) == 1 || simax_input_privacy(target, [target accessibilityTraits]) != 0)) return nil;
+		// Reject plain binding on any positive secure signal; a virtual proxy (e.g. Compose CMPAccessibilityElement)
+		// without its own isSecureTextEntry selector returns unknownInput (2) and relies on the live bound writer.
+		if (!secure && (obj_secure_signal(r) == 1 || simax_input_privacy(target, [target accessibilityTraits]) == 1)) return nil;
 		*verifiedPrivacy = secure ? 1 : 0;
 	}
 	bound_responder = r;
@@ -1876,7 +1894,7 @@ static void insert_bound(NSDictionary* req, void (^reply)(NSDictionary*)) {
 		if (!active_input(r) || target != input_target(r, oid) ||
 			native_writer(r, target) != writer || ![writer conformsToProtocol:@protocol(UIKeyInput)] ||
 			![writer respondsToSelector:@selector(isSecureTextEntry)] || [(id<UITextInputTraits>)writer isSecureTextEntry] != secure) return NO;
-		return secure || (obj_secure_signal(r) != 1 && simax_input_privacy(target, [target accessibilityTraits]) == 0);
+		return secure || (obj_secure_signal(r) != 1 && simax_input_privacy(target, [target accessibilityTraits]) != 1);
 	};
 	if (!valid() || (secure && [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound)) {
 		reply(rejected()); return;
