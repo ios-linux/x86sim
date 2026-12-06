@@ -221,6 +221,9 @@ pub struct Snapshot {
     /// At least one foreground tree was unavailable or partial during this collection.
     #[serde(skip)]
     pub foreground_incomplete: bool,
+    /// Constant ASCII diagnostic code naming the first condition that marked `foreground_incomplete`.
+    #[serde(skip)]
+    pub incomplete_reason: Option<String>,
     /// the front app's interface orientation as a turn of the panel (0 portrait, 90, 180, 270): `screen` and points
     /// given to tap / swipe are in it
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -1014,11 +1017,44 @@ pub fn snapshot(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         // once): a fresh phone's first snapshot then listed no home-screen icons. Once more after they load.
         settle(inst, Duration::from_millis(300), Duration::from_secs(2));
         let incomplete = s.foreground_incomplete;
+        let reason = s.incomplete_reason.clone();
         s = snapshot_once(inst, opt)?;
-        s.foreground_incomplete |= incomplete;
+        if incomplete {
+            s.foreground_incomplete = true;
+            if s.incomplete_reason.is_none() {
+                s.incomplete_reason = reason;
+            }
+        }
     }
     s.finish();
     Ok(s)
+}
+
+fn sanitized_partial_reason(v: &Value) -> &'static str {
+    match v["partial_reason"].as_str() {
+        Some("budget") => "budget",
+        Some("depth") => "depth",
+        Some("elements_ex") => "elements_ex",
+        Some("count_ex") => "count_ex",
+        Some("count_max") => "count_max",
+        Some("elem_ex") => "elem_ex",
+        Some("elem_nil") => "elem_nil",
+        Some("frame_ex") => "frame_ex",
+        Some("attr_ex") => "attr_ex",
+        Some("leaf_ex") => "leaf_ex",
+        Some("modal_ex") => "modal_ex",
+        Some("editor_ex") => "editor_ex",
+        Some("no_editor") => "no_editor",
+        Some("walk") => "walk",
+        _ => "other",
+    }
+}
+
+fn mark_incomplete(snap: &mut Snapshot, reason: impl Into<String>) {
+    snap.foreground_incomplete = true;
+    if snap.incomplete_reason.is_none() {
+        snap.incomplete_reason = Some(reason.into());
+    }
 }
 
 fn valid_receiver_elements(v: &Value) -> bool {
@@ -1043,7 +1079,9 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     let mut ep_timings: Vec<String> = Vec::new();
     let was_stuck = std::mem::take(&mut st.stuck);
     let mut snap = Snapshot { phone: inst.name.clone(), platform: inst.platform.clone(), ..Default::default() };
-    snap.foreground_incomplete = !foreground_sockets(inst)?.is_subset(&answered);
+    if !foreground_sockets(inst)?.is_subset(&answered) {
+        mark_incomplete(&mut snap, "fg_missing");
+    }
     let mut fronts: Vec<(u32, String, bool)> = Vec::new();
     // each app's main window on the display (simax offsets an iPadOS window by its scene's place)
     let mut app_rects: HashMap<String, [f64; 4]> = HashMap::new();
@@ -1081,7 +1119,7 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
                 }
                 // no answer at all: hung, or suspended (an extension RunningBoard suspended keeps its .fg: it draws
                 // nothing either). Said once (the first time), then it gets a short timeout until it answers again.
-                snap.foreground_incomplete = true;
+                mark_incomplete(&mut snap, "fg_timeout");
                 st.stuck.insert(pid);
                 let who =
                     format!("{} (pid {pid}: {})", fg_bundle(&sock), if was_stuck.contains(&pid) { "still no answer".to_string() } else { format!("no answer in {:.1} s", timeout.as_secs_f64()) });
@@ -1097,12 +1135,14 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         };
         let bundle = v["bundle"].as_str().unwrap_or("").to_string();
         if let Some(e) = v["error"].as_str() {
-            snap.foreground_incomplete = true;
+            mark_incomplete(&mut snap, "fg_error");
             snap.busy.push(format!("{bundle} (pid {}: {e})", v["pid"].as_u64().unwrap_or(0)));
             continue;
         }
         if let Some(n) = v["web_pending"].as_u64() {
-            snap.foreground_incomplete |= n != 0;
+            if n != 0 {
+                mark_incomplete(&mut snap, "fg_web_pending");
+            }
             snap.busy.push(format!("{bundle} web content ({n} frame(s) did not answer in time; their elements are missing)"));
         }
         if v["animating"].as_bool().unwrap_or(false) {
@@ -1111,15 +1151,25 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
         if v["ax_fresh"].as_bool().unwrap_or(false) {
             snap.ax_fresh = true;
         }
-        snap.foreground_incomplete |= bundle.is_empty() || v["pid"].as_u64() != Some(u64::from(pid_of_sock(&sock)));
+        if bundle.is_empty() || v["pid"].as_u64() != Some(u64::from(pid_of_sock(&sock))) {
+            mark_incomplete(&mut snap, "fg_pid");
+        }
         let state = v["state"].as_str().unwrap_or("");
         if state != "active" && state != "inactive" {
-            snap.foreground_incomplete |= !matches!(state, "background" | "none");
+            if !matches!(state, "background" | "none") {
+                mark_incomplete(&mut snap, "fg_state");
+            }
             continue;
         }
-        snap.foreground_incomplete |= !valid_receiver_elements(&v["elements"])
-            || v["partial"].as_bool() != Some(false)
-            || v.get("web_pending").is_some_and(|n| n.as_u64() != Some(0));
+        if !valid_receiver_elements(&v["elements"]) {
+            mark_incomplete(&mut snap, "fg_invalid_els");
+        }
+        if v["partial"].as_bool() != Some(false) {
+            mark_incomplete(&mut snap, format!("fg_partial_{}", sanitized_partial_reason(&v)));
+        }
+        if v.get("web_pending").is_some_and(|n| n.as_u64() != Some(0)) {
+            mark_incomplete(&mut snap, "fg_web_pending");
+        }
         let proc_space = geo.space(&v);
         let pid = v["pid"].as_u64().unwrap_or(0) as u32;
         // the focus (tvOS): the active process's focused item
