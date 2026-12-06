@@ -1031,14 +1031,21 @@ fn encode_cb_done(id: u64, status: u32, err: u32, start: f64, end: f64) -> [u8; 
 
 /// P6-3b: iterate all packed u64 object IDs in an `OBJ_DEL` frame (1 ID for legacy single-delete
 /// frames, or up to `VK_DEL_BATCH_MAX` IDs for batched frames).
-fn obj_del_ids<'a>(r: &'a mut Rd<'_>) -> impl Iterator<Item = u64> + 'a {
-    std::iter::from_fn(move || {
-        if r.b.len().saturating_sub(r.at) >= 8 {
-            Some(r.u64())
+struct ObjDelIds<'a, 'b>(&'a mut Rd<'b>);
+
+impl Iterator for ObjDelIds<'_, '_> {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.0.b.len().saturating_sub(self.0.at) >= 8 {
+            Some(self.0.u64())
         } else {
             None
         }
-    })
+    }
+}
+
+fn obj_del_ids<'a, 'b>(r: &'a mut Rd<'b>) -> ObjDelIds<'a, 'b> {
+    ObjDelIds(r)
 }
 
 pub type Sink = Arc<dyn Fn(u32, u64, &[u8]) + Send + Sync>;
