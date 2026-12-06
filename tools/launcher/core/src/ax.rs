@@ -523,6 +523,15 @@ enum AskReply {
     ClosedEmpty,
 }
 
+fn guest_timeout_secs(timeout: Duration) -> f64 {
+    let secs = timeout.as_secs_f64();
+    if secs > 0.5 {
+        (secs - 0.3).max(0.2)
+    } else {
+        (secs * 0.6).max(0.05)
+    }
+}
+
 fn ask_reply(sock: &Path, req: &Value, timeout: Duration) -> Result<AskReply> {
     let mut s = match connect_nb(sock) {
         Ok(s) => s,
@@ -534,8 +543,8 @@ fn ask_reply(sock: &Path, req: &Value, timeout: Duration) -> Result<AskReply> {
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut r = req.clone();
-    // the guest answers "busy" a little before we give up
-    r["timeout"] = json!((timeout.as_secs_f64() - 0.3).max(0.2));
+    // the guest answers "busy" strictly before our socket read deadline expires
+    r["timeout"] = json!(guest_timeout_secs(timeout));
     s.write_all(format!("{r}\n").as_bytes())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).context("no answer")?;
@@ -1192,9 +1201,14 @@ fn snapshot_once_with_guest_states(
                     UnresponsiveFg::LiveIncomplete => {}
                 }
                 // no answer at all: hung, or suspended (an extension RunningBoard suspended keeps its .fg: it draws
-                // nothing either). Said once (the first time), then it gets a short timeout until it answers again.
+                // nothing either). Keep live non-wallpaper foreground apps out of the 80 ms stuck fast-fail set so a
+                // slow cold-launching app can recover on the next full-timeout snapshot instead of getting trapped.
                 mark_incomplete(&mut snap, "fg_timeout");
-                st.stuck.insert(pid);
+                let live_fg_app = !is_wallpaper(&fg_b)
+                    && live_guest.as_ref().is_some_and(|states| matches!(states.get(&pid), Some('R' | 'S' | 'D')));
+                if !live_fg_app {
+                    st.stuck.insert(pid);
+                }
                 let who =
                     format!("{fg_b} (pid {pid}: {})", if was_stuck.contains(&pid) { "still no answer".to_string() } else { format!("no answer in {:.1} s", timeout.as_secs_f64()) });
                 if std::env::var_os("X86SIM_AX_DEBUG").is_some() {
@@ -3443,6 +3457,89 @@ mod tests {
         let s_dead = snapshot_once_with_guest_states(&inst, SnapOpts { no_ocr: true, ..Default::default() }, Some(HashMap::from([(100, 'S')]))).unwrap();
         assert!(!s_dead.foreground_incomplete);
         assert!(!dead_fg.exists() && !dead_sock.exists());
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_slow_foreground_app_recovers_after_timeout() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        assert!(guest_timeout_secs(Duration::from_millis(80)) < 0.08);
+        assert!(guest_timeout_secs(Duration::from_millis(400)) < 0.4);
+        assert!(guest_timeout_secs(Duration::from_secs(6)) < 6.0);
+
+        let dir = std::env::temp_dir().join(format!("x86sim-ax-slow-fg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = Instance {
+            id: "fixture-slowfg".into(),
+            dir: dir.clone(),
+            name: "test".into(),
+            model: String::new(),
+            model_id: String::new(),
+            runtime_dir: String::new(),
+            runtime_root: dir.clone(),
+            runtime_present: true,
+            unavailable: None,
+            ios: String::new(),
+            platform: "ios".into(),
+            build: String::new(),
+            screen: (390, 844),
+            scale: 3.0,
+            corner: 0.0,
+            ring: dir.join("simfb.ring"),
+            inner: None,
+            sock: dir.join("simhid.sock"),
+            state_dir: dir.clone(),
+            prefix: dir.clone(),
+            log_dir: dir.clone(),
+            is_default: false,
+            udid: "fixture-slowfg".into(),
+            created: 0,
+        };
+
+        let slow_sock = dir.join("x86sim-ax-fixture-slowfg-200.sock");
+        let slow_fg = dir.join("x86sim-ax-fixture-slowfg-200.fg");
+        std::fs::write(&slow_fg, "com.example.slow\n").unwrap();
+        let listener = UnixListener::bind(&slow_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                if idx == 0 {
+                    // Exceeds snapshot #1 timeout (350 ms) to simulate slow cold launch.
+                    std::thread::sleep(Duration::from_millis(550));
+                    continue;
+                }
+                // Exceeds old 80 ms stuck timeout, well below 350 ms snapshot #2 timeout.
+                std::thread::sleep(Duration::from_millis(140));
+                let reply = json!({
+                    "pid": 200,
+                    "bundle": "com.example.slow",
+                    "state": "active",
+                    "partial": false,
+                    "screen": [390.0, 844.0, 3.0],
+                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
+                    "elements": [{"oid": "0x2", "role": "button", "label": "Ready", "enabled": true, "frame": [10.0, 20.0, 120.0, 40.0]}]
+                });
+                let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+
+        let opts = SnapOpts { no_ocr: true, timeout_ms: 350, ..Default::default() };
+        let s1 = snapshot_once_with_guest_states(&inst, opts.clone(), Some(HashMap::from([(200, 'S')]))).unwrap();
+        assert!(s1.foreground_incomplete);
+        assert_eq!(s1.incomplete_reason.as_deref(), Some("fg_timeout"));
+
+        // Snapshot #2 must NOT be trapped at 80 ms; the 140 ms healthy reply must succeed.
+        let s2 = snapshot_once_with_guest_states(&inst, opts, Some(HashMap::from([(200, 'S')]))).unwrap();
+        assert!(!s2.foreground_incomplete);
+        assert_eq!(s2.front, vec!["com.example.slow".to_string()]);
+        assert_eq!(s2.elements.len(), 1);
 
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
