@@ -70,6 +70,31 @@ pub fn app_key_for(path: &Path, raw_key: &str) -> String {
     raw_key.to_string()
 }
 
+/// Returns the deduplicated placement keys (`app/<macho_uuid_hex>/<rel>` or legacy `Containers/...`) for every
+/// loadable Mach-O under `apps` so `appcache::app_install` passes exact chunk filters to `aot::build_locked`.
+pub fn app_install_keys(apps: &[PathBuf]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for a in apps {
+        let mut files = vec![];
+        walk(&crate::devlife::realpath(a), &mut files);
+        for p in files {
+            if p.is_symlink() || !p.is_file() {
+                continue;
+            }
+            let ps = p.to_string_lossy();
+            let (Some(_), Some(raw_k)) = (vm_span(&p, true).filter(|v| *v > 0), key_of(&ps)) else {
+                continue;
+            };
+            let k = app_key_for(&p, raw_k);
+            if seen.insert(k.clone()) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
 fn line(r: &Placement) -> String {
     format!("{:x} {:x} {} {} {}\n", r.addr, r.slot, r.fsize, r.mtime, r.key)
 }
