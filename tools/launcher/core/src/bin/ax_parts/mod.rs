@@ -74,6 +74,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
     let keys = flag("--keys");
     let append = flag("--append");
     let kill = flag("--kill");
+    let should_resume = flag("--should-resume");
+    let no_resume = flag("--no-resume");
     let tri = |on: bool, off: bool| {
         if on {
             Some(true)
@@ -106,6 +108,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
     let into = opt("--into");
     let submit_tap = opt("--submit-tap");
     let hold = opt("--hold");
+    let bundle = opt("--bundle");
     let (xlabel, xvalue, xcontains, xcount) = (opt("--label"), opt("--value"), opt("--contains"), opt("--count"));
     // --marks [actionable]: the value is optional (after every opt(): the closure borrows args)
     let marks = match args.iter().position(|a| a == "--marks") {
@@ -330,6 +333,20 @@ fn run(mut args: Vec<String>) -> Result<()> {
                     println!("{}", x.text());
                 }
             }
+        }
+        "audio-state" => {
+            let b = bundle.as_deref().or_else(|| args.first().map(|s| s.as_str()));
+            let v = x86sim_core::axact::audio_state(&inst, b)?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        "audio-interrupt" => {
+            if should_resume && no_resume {
+                bail!("audio-interrupt: --should-resume and --no-resume are mutually exclusive");
+            }
+            let phase = args.first().map(|s| s.as_str()).ok_or_else(|| anyhow!("audio-interrupt began|ended [--should-resume|--no-resume] [--bundle BID]"))?;
+            let resume = if phase == "ended" { !no_resume } else { false };
+            let v = x86sim_core::axact::audio_interrupt(&inst, phase, resume, bundle.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
         "screenshot" | "shot" => {
             let div = scale.and_then(|s| s.parse().ok()).unwrap_or(inst.scale.round().max(1.0) as u32);

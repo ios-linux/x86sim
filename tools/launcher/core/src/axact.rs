@@ -28,6 +28,53 @@ pub fn focus_of(inst: &Instance, pid: u32) -> Option<Value> {
     (v["focused"].as_bool() == Some(true)).then(|| with_pid(v, pid))
 }
 
+fn resolve_audio_pid(inst: &Instance, bundle: Option<&str>) -> Result<u32> {
+    if let Some(b) = bundle {
+        let states = crate::appstate::app_state(inst, Some(b))?;
+        let pid = states.into_iter().flat_map(|s| s.processes).map(|p| p.pid).find(|&p| p > 0);
+        return pid.ok_or_else(|| anyhow::anyhow!("app {b} is not running"));
+    }
+    let sb = ax::last(inst).and_then(|s| s.elements.iter().find(|e| e.app == "com.apple.springboard").map(|e| e.pid));
+    let mut pids: Vec<u32> = ax::endpoints(inst).into_iter().filter(|e| e.fg).map(|e| ax::pid_of_sock(&e.sock)).filter(|&p| p > 0).collect();
+    pids.sort_by_key(|&p| Some(p) == sb);
+    pids.into_iter().next().ok_or_else(|| anyhow::anyhow!("no foreground app endpoint available (pass --bundle)"))
+}
+
+/// Inspect a running app's public AVAudioSession and MPNowPlayingInfoCenter state through libsimax.
+pub fn audio_state_pid(inst: &Instance, pid: u32) -> Result<Value> {
+    let v = ax::ask_pid(inst, pid, &json!({"op": "audio_state"}), Duration::from_secs(3))?;
+    if v["ok"].as_bool() != Some(true) {
+        bail!("{}", v["error"].as_str().unwrap_or("audio_state failed"));
+    }
+    Ok(with_pid(v, pid))
+}
+
+pub fn audio_state(inst: &Instance, bundle: Option<&str>) -> Result<Value> {
+    let pid = resolve_audio_pid(inst, bundle)?;
+    audio_state_pid(inst, pid)
+}
+
+/// Deliver Apple's public AVAudioSessionInterruptionNotification ("began" | "ended") into one running app.
+pub fn audio_interrupt_pid(inst: &Instance, pid: u32, phase: &str, should_resume: bool) -> Result<Value> {
+    if !matches!(phase, "began" | "ended") {
+        bail!("audio-interrupt phase must be 'began' or 'ended', not {phase:?}");
+    }
+    let req = json!({"op": "audio_interrupt", "phase": phase, "should_resume": phase == "ended" && should_resume});
+    let v = ax::ask_pid(inst, pid, &req, Duration::from_secs(3))?;
+    if v["ok"].as_bool() != Some(true) {
+        bail!("{}", v["error"].as_str().unwrap_or("audio_interrupt failed"));
+    }
+    Ok(with_pid(v, pid))
+}
+
+pub fn audio_interrupt(inst: &Instance, phase: &str, should_resume: bool, bundle: Option<&str>) -> Result<Value> {
+    if !matches!(phase, "began" | "ended") {
+        bail!("audio-interrupt phase must be 'began' or 'ended', not {phase:?}");
+    }
+    let pid = resolve_audio_pid(inst, bundle)?;
+    audio_interrupt_pid(inst, pid, phase, should_resume)
+}
+
 fn focus_for(inst: &Instance, e: &El) -> Option<Value> {
     if engine_field(e) && e.focused && e.role == "textfield" {
         return Some(json!({"kind":"engine", "expected_oid":e.oid, "pid":e.pid}));
@@ -1492,5 +1539,86 @@ mod tests {
         assert_eq!(tap_focus_reason(&anyhow::anyhow!("tapped textfield \"SecretLabel\", but no text field took the focus within 8.0 s")), "no_responder");
         assert_eq!(tap_focus_reason(&anyhow::anyhow!("could not confirm focus on textfield \"SecretLabel\" after 2.0 s; observed CMPTextInputView in pid 99 miss=not_unique_common")), "miss_not_unique_common");
         assert_eq!(tap_focus_reason(&anyhow::anyhow!("could not confirm focus on textfield \"SecretLabel\" after 2.0 s; observed CMPTextInputView in pid 99")), "mismatch");
+    }
+
+    #[test]
+    fn audio_state_and_interrupt_wire_protocol() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("x86sim-axact-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = Instance {
+            id: "fixture-audio".into(),
+            dir: dir.clone(),
+            name: "test".into(),
+            model: String::new(),
+            model_id: String::new(),
+            runtime_dir: String::new(),
+            runtime_root: dir.clone(),
+            runtime_present: true,
+            unavailable: None,
+            ios: String::new(),
+            platform: "ios".into(),
+            build: String::new(),
+            screen: (390, 844),
+            scale: 3.0,
+            corner: 0.0,
+            ring: dir.join("ring"),
+            inner: None,
+            sock: dir.join("simhid.sock"),
+            state_dir: dir.clone(),
+            prefix: dir.clone(),
+            log_dir: dir.clone(),
+            is_default: false,
+            udid: "TEST-AUDIO-UDID".into(),
+            created: 0,
+        };
+
+        let sock = dir.join("x86sim-ax-TEST-AUDIO-UDID-777.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = match req["op"].as_str().unwrap_or("") {
+                    "audio_state" => json!({
+                        "ok": true,
+                        "pid": 777,
+                        "audio_session": {"category": "AVAudioSessionCategoryPlayback", "sample_rate": 48000.0},
+                        "now_playing": {"title": "Fixture Track", "playback_rate": 1.0}
+                    }),
+                    "audio_interrupt" => json!({
+                        "ok": true,
+                        "pid": 777,
+                        "phase": req["phase"],
+                        "should_resume": req["should_resume"]
+                    }),
+                    _ => json!({"ok": false, "error": "unknown_op"}),
+                };
+                writeln!(s, "{reply}").unwrap();
+            }
+        });
+
+        let st = audio_state_pid(&inst, 777).unwrap();
+        assert_eq!(st["pid"], 777);
+        assert_eq!(st["audio_session"]["category"], "AVAudioSessionCategoryPlayback");
+        assert_eq!(st["now_playing"]["title"], "Fixture Track");
+
+        let b = audio_interrupt_pid(&inst, 777, "began", true).unwrap();
+        assert_eq!(b["phase"], "began");
+        assert_eq!(b["should_resume"], false);
+
+        let e = audio_interrupt_pid(&inst, 777, "ended", true).unwrap();
+        assert_eq!(e["phase"], "ended");
+        assert_eq!(e["should_resume"], true);
+
+        assert!(audio_interrupt_pid(&inst, 777, "bogus", false).is_err());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
