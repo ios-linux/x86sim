@@ -3501,6 +3501,30 @@ mod tests {
             created: 0,
         };
 
+        let sb_sock = dir.join("x86sim-ax-fixture-slowfg-100.sock");
+        let sb_fg = dir.join("x86sim-ax-fixture-slowfg-100.fg");
+        std::fs::write(&sb_fg, "com.apple.springboard\n").unwrap();
+        let sb_listener = UnixListener::bind(&sb_sock).unwrap();
+        let sb_server = std::thread::spawn(move || {
+            for stream in sb_listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                let reply = json!({
+                    "pid": 100,
+                    "bundle": "com.apple.springboard",
+                    "state": "active",
+                    "partial": false,
+                    "locked": false,
+                    "suspended": [],
+                    "screen": [390.0, 844.0, 3.0],
+                    "windows": [{"class": "UIWindow", "frame": [0.0, 0.0, 390.0, 844.0]}],
+                    "elements": []
+                });
+                let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+
         let slow_sock = dir.join("x86sim-ax-fixture-slowfg-200.sock");
         let slow_fg = dir.join("x86sim-ax-fixture-slowfg-200.fg");
         std::fs::write(&slow_fg, "com.example.slow\n").unwrap();
@@ -3531,16 +3555,18 @@ mod tests {
         });
 
         let opts = SnapOpts { no_ocr: true, timeout_ms: 350, ..Default::default() };
-        let s1 = snapshot_once_with_guest_states(&inst, opts.clone(), Some(HashMap::from([(200, 'S')]))).unwrap();
+        let states = HashMap::from([(100, 'S'), (200, 'S')]);
+        let s1 = snapshot_once_with_guest_states(&inst, opts, Some(states.clone())).unwrap();
         assert!(s1.foreground_incomplete);
         assert_eq!(s1.incomplete_reason.as_deref(), Some("fg_timeout"));
 
         // Snapshot #2 must NOT be trapped at 80 ms; the 140 ms healthy reply must succeed.
-        let s2 = snapshot_once_with_guest_states(&inst, opts, Some(HashMap::from([(200, 'S')]))).unwrap();
+        let s2 = snapshot_once_with_guest_states(&inst, opts, Some(states)).unwrap();
         assert!(!s2.foreground_incomplete);
-        assert_eq!(s2.front, vec!["com.example.slow".to_string()]);
+        assert!(s2.front.contains(&"com.example.slow".to_string()));
         assert_eq!(s2.elements.len(), 1);
 
+        let _ = sb_server.join();
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
