@@ -27,7 +27,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <mach/mach_time.h>
 #include <dispatch/dispatch.h>
@@ -141,6 +143,7 @@ struct dev {
 	struct ioproc procs[MAXPROCS];
 	pthread_t thread; int threadrun;
 	int sock;                     // Linux connection
+	int active_lock_fd;           // flock'd marker for RunningBoard active-audio gating (output only)
 	uint64_t t0; double sample0;  // host time at sample time sample0 (anchor of the clock)
 	float* ring; size_t ringcap, ringr, ringw;   // input: frames read from Linux
 	pthread_mutex_t lock;
@@ -148,8 +151,8 @@ struct dev {
 	float appvol; int appmute;    // the process's own volume / mute ('appv' / 'appm', AudioSession sets it from sim_volume)
 };
 static struct dev devs[2] = {
-	{ kOutDev, kOutStream, 0, 2, 48000, 512, .sock = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .volume = 1, .appvol = 1 },
-	{ kInDev, kInStream, 1, 1, 48000, 512, .sock = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .volume = 1, .appvol = 1 },
+	{ kOutDev, kOutStream, 0, 2, 48000, 512, .sock = -1, .active_lock_fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .volume = 1, .appvol = 1 },
+	{ kInDev, kInStream, 1, 1, 48000, 512, .sock = -1, .active_lock_fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .volume = 1, .appvol = 1 },
 };
 static struct dev* devof(AudioObjectID o) {
 	if (o == kOutDev || o == kOutStream || o == kOutAgg || o == kIOAgg) return &devs[0];
@@ -363,6 +366,46 @@ static void* iothread(void* arg) {
 	return NULL;
 }
 
+static int valid_bundle_component(const char* s) {
+	if (!s || !*s) return 0;
+	for (const char* p = s; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+		int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+		if (!ok) return 0;
+		if (c == '.' && p[1] == '.') return 0;
+	}
+	return 1;
+}
+
+static void audio_lock_acquire(struct dev* d) {
+	if (d->input || d->active_lock_fd >= 0) return;
+	const char* sock = getenv("X86SIM_AUDIO_SOCKET");
+	if (!sock || !*sock) return;
+	const char* slash = strrchr(sock, '/');
+	if (!slash || slash == sock) return;
+	CFBundleRef mb = CFBundleGetMainBundle();
+	CFStringRef bid = mb ? CFBundleGetIdentifier(mb) : NULL;
+	char bstr[128];
+	if (!bid || !CFStringGetCString(bid, bstr, sizeof(bstr), kCFStringEncodingUTF8) || !valid_bundle_component(bstr)) return;
+	char dir_path[512], lock_path[640];
+	int n = snprintf(dir_path, sizeof(dir_path), "%.*s/simaudio-out-bundle", (int)(slash - sock), sock);
+	if (n <= 0 || (size_t)n >= sizeof(dir_path)) return;
+	mkdir(dir_path, 0755);
+	n = snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", dir_path, bstr);
+	if (n <= 0 || (size_t)n >= sizeof(lock_path)) return;
+	int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0) d->active_lock_fd = fd;
+	else close(fd);
+}
+
+static void audio_lock_release(struct dev* d) {
+	if (d->active_lock_fd < 0) return;
+	flock(d->active_lock_fd, LOCK_UN);
+	close(d->active_lock_fd);
+	d->active_lock_fd = -1;
+}
+
 static void dev_start(struct dev* d) {
 	if (d->threadrun) return;
 	timebase();
@@ -372,6 +415,8 @@ static void dev_start(struct dev* d) {
 		d->ringr = d->ringw = 0;
 		d->sock = connect_linux(d);
 		if (d->sock >= 0) { pthread_t t; pthread_create(&t, NULL, input_reader, d); pthread_detach(t); }
+	} else {
+		audio_lock_acquire(d);
 	}
 	d->threadrun = 1;
 	pthread_create(&d->thread, NULL, iothread, d);
@@ -384,6 +429,7 @@ static void dev_stop(struct dev* d) {
 	if (!pthread_equal(pthread_self(), d->thread)) pthread_join(d->thread, NULL); else pthread_detach(d->thread);
 	d->sample0 += 0;  // the sample clock continues from the anchor on the next start
 	if (d->sock >= 0) { shutdown(d->sock, SHUT_RDWR); close(d->sock); d->sock = -1; }
+	audio_lock_release(d);
 	notify(d->id, FCC("goin"), FCC("glob"));
 }
 
