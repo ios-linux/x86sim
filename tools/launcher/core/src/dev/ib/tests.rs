@@ -457,6 +457,11 @@ fn display_p3_xib_color_compiles_and_sweetpad_normalizer_rewrites() {
     let norm = normalize_unsupported_sweetpad_color_space(xib, "displayP3");
     assert!(norm.contains(r#"customColorSpace="sRGB""#));
     assert!(!norm.contains(r#"customColorSpace="displayP3""#));
+
+    let with_guides = "<view id=\"v1\"><userGuides><userLayoutGuide location=\"42\" affinity=\"minY\"/></userGuides><rect key=\"frame\" x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></view>";
+    let stripped = strip_unsupported_sweetpad_design_tag(with_guides, "userGuides");
+    assert!(!stripped.contains("userGuides"));
+    assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
 }
 
 #[test]

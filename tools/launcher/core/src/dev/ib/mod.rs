@@ -934,6 +934,19 @@ pub(crate) fn normalize_unsupported_sweetpad_color_space(xml: &str, cs: &str) ->
     out.replace(&format!("colorSpace=\"{cs}\""), "colorSpace=\"custom\" customColorSpace=\"sRGB\"")
 }
 
+pub(crate) fn strip_unsupported_sweetpad_design_tag(xml: &str, tag: &str) -> String {
+    let block = regex_lite::Regex::new(&format!(r"(?s)<{tag}\b[^>]*>.*?</{tag}>")).ok();
+    let self_close = regex_lite::Regex::new(&format!(r"<{tag}\b[^>]*/>")).ok();
+    let mut out = xml.to_string();
+    if let Some(re) = block {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    if let Some(re) = self_close {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out
+}
+
 /// Retries a failed sweetpad xib/storyboard compile after stripping top-level `<barButtonItem>` objects,
 /// unresolved bar/nav/sub-element connection sources & destinations, and unsupported color spaces (e.g.
 /// `displayP3`), then re-injects real `UIBarButtonItem` / `UINavigationItem` objects into the output nib.
@@ -970,6 +983,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     retry_argv[in_idx] = tmp.to_string_lossy().into_owned();
     let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
     let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool \w+ yet").ok()?;
+    let design_tag_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> in <[A-Za-z0-9_]+>[^'\n]*isn't something SweetPad's ibtool \w+ yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -992,6 +1006,16 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
             if next != *cur {
                 *cur = next;
                 found_any = true;
+            }
+        }
+        for cap in design_tag_re.captures_iter(combined) {
+            let tag = &cap[1];
+            if tag == "userGuides" || (tag.starts_with("simulated") && tag.ends_with("Metrics")) {
+                let next = strip_unsupported_sweetpad_design_tag(cur, tag);
+                if next != *cur {
+                    *cur = next;
+                    found_any = true;
+                }
             }
         }
         found_any

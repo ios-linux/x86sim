@@ -428,6 +428,7 @@ pub fn check_shape(el: &El, where_: &str, shape: Option<&str>) -> R<()> {
         .map(|c| if c.tag == "viewLayoutGuide" { c.tag.as_str() } else { c.get("key").filter(|k| !k.is_empty()).unwrap_or(&c.tag) })
         .filter(|s| {
             !allowed_subs(shape).contains(s)
+                && *s != "userGuides"
                 && !(shape == "view" && s.starts_with("simulated") && s.ends_with("Metrics"))
         })
         .collect();
