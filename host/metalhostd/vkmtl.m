@@ -43,11 +43,15 @@
 #include "vkmtl_cmd.h"
 
 static int g_verbose;
+static int g_probe_caps;
 static int g_direct_mode;
 static int g_present_on_complete;
 static _Atomic int g_direct_log_lines;
 static FILE* g_direct_log_fp;
 static pthread_mutex_t g_direct_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_probe_seen[128][96];
+static int g_probe_seen_count;
 
 static void vk_log_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vk_log_line(const char* fmt, ...) {
@@ -90,6 +94,28 @@ static void vk_log_line(const char* fmt, ...) {
 }
 #define VKLOG(...) vk_log_line(__VA_ARGS__)
 #define VKTRACE(...) do { if (g_verbose) VKLOG(__VA_ARGS__); } while (0)
+
+static void vk_probe_log_once(const char* kind, const char* key) {
+	if (!g_probe_caps || !kind || !key) return;
+	char full[96];
+	snprintf(full, sizeof(full), "%s:%s", kind, key);
+	pthread_mutex_lock(&g_probe_lock);
+	for (int i = 0; i < g_probe_seen_count; i++) {
+		if (strcmp(g_probe_seen[i], full) == 0) {
+			pthread_mutex_unlock(&g_probe_lock);
+			return;
+		}
+	}
+	if (g_probe_seen_count < 128) {
+		strncpy(g_probe_seen[g_probe_seen_count], full, sizeof(g_probe_seen[0]) - 1);
+		g_probe_seen[g_probe_seen_count][sizeof(g_probe_seen[0]) - 1] = '\0';
+		g_probe_seen_count++;
+		pthread_mutex_unlock(&g_probe_lock);
+		VKLOG("probe_caps: %s", full);
+		return;
+	}
+	pthread_mutex_unlock(&g_probe_lock);
+}
 
 void VKMTLSetDirectMode(int on) { g_direct_mode = on; }
 
@@ -2763,17 +2789,27 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 @end
 
 @implementation VKMTLDevice
-- (NSString*)name { return _name; }
+- (BOOL)respondsToSelector:(SEL)sel {
+	BOOL ok = [super respondsToSelector:sel];
+	if (g_probe_caps && !ok && sel) vk_probe_log_once("respondsToSelector=NO", sel_getName(sel));
+	return ok;
+}
+- (BOOL)isKindOfClass:(Class)cls {
+	BOOL ok = [super isKindOfClass:cls];
+	if (g_probe_caps && !ok && cls) vk_probe_log_once("isKindOfClass=NO", class_getName(cls));
+	return ok;
+}
+- (NSString*)name { return _simCaps ? @"Apple iOS simulator GPU" : _name; }
 - (uint64_t)registryID { return _registryID; }
 - (NSUInteger)featureProfile { return _profile; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return _simCaps ? NO : YES; }
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return _simCaps ? NO : _unified; }
-- (uint64_t)recommendedMaxWorkingSetSize { return _workingSet; }
-- (NSUInteger)maxBufferLength { return _maxBufferLength; }
+- (uint64_t)recommendedMaxWorkingSetSize { return _simCaps ? 0 : _workingSet; }
+- (NSUInteger)maxBufferLength { return _simCaps ? (256u * 1024u * 1024u) : _maxBufferLength; }
 - (NSUInteger)currentAllocatedSize { return 0; }
-- (NSUInteger)location { return 1; /* MTLDeviceLocationSlot */ }
+- (NSUInteger)location { return _simCaps ? 0 /* MTLDeviceLocationBuiltIn */ : 1 /* MTLDeviceLocationSlot */; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }
 - (uint64_t)peerGroupID { return 0; }
@@ -2859,13 +2895,26 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (id)genericAddressSpaceDispatchInfo { return nil; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4 || n == 8; }
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
-	if (_simCaps) return f == MTLGPUFamilyCommon1;
-	return f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3;
+	BOOL ok = _simCaps
+		? (f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyApple1 || f == MTLGPUFamilyApple2)
+		: (f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3);
+	if (g_probe_caps) {
+		char buf[48];
+		snprintf(buf, sizeof(buf), "%ld=%d", (long)f, ok ? 1 : 0);
+		vk_probe_log_once("supportsFamily", buf);
+	}
+	return ok;
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
-	if (_simCaps) return fs == 0 || fs == 2 || fs == 4 || fs == 8 || fs == 12;
-	// Match MTLSimDevice / Common3 capability: iOS GPU families 1..4 (MTLFeatureSet_iOS_GPUFamily1_v1..4_v1 = 0..14).
-	return fs <= 14;
+	BOOL ok = _simCaps
+		? (fs == 0 || fs == 1 || fs == 2 || fs == 3 || fs == 4 || fs == 5 || fs == 8 || fs == 9 || fs == 12 || fs == 13)
+		: (fs <= 14);
+	if (g_probe_caps) {
+		char buf[48];
+		snprintf(buf, sizeof(buf), "%lu=%d", (unsigned long)fs, ok ? 1 : 0);
+		vk_probe_log_once("supportsFeatureSet", buf);
+	}
+	return ok;
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f {
 	NSUInteger a = _linearAlignment ?: 256;
@@ -3008,6 +3057,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (id<MTLEvent>)newEvent { return (id<MTLEvent>)[[VKMTLSharedEvent alloc] initShared:NO]; }
 - (id<MTLFence>)newFence { VKMTLFence* f = [[VKMTLFence alloc] init]; f->_vkid = vk_new_id(); return (id<MTLFence>)f; }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError**)error {
+	if (g_probe_caps) vk_probe_log_once("lib", "newLibraryWithData");
 	const void* p = NULL; size_t n = 0;
 	dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
 	VKMTLLibrary* l = [[VKMTLLibrary alloc] initWithBytes:p length:n error:error];
@@ -3019,6 +3069,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return [self newLibraryWithData:data error:error];
 }
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL*)url error:(NSError**)error {
+	if (g_probe_caps) vk_probe_log_once("libURL", url.lastPathComponent.UTF8String ?: "nil");
 	NSData* d = [NSData dataWithContentsOfURL:url options:0 error:error];
 	return d ? (id<MTLLibrary>)[[VKMTLLibrary alloc] initWithBytes:d.bytes length:d.length error:error] : nil;
 }
@@ -3038,6 +3089,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:error];
 }
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle*)bundle error:(NSError**)error {
+	if (g_probe_caps) vk_probe_log_once("lib", "newDefaultLibraryWithBundle");
 	NSURL* url = [(bundle ?: [NSBundle mainBundle]) URLForResource:@"default" withExtension:@"metallib"];
 	if (!url) {
 		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, "default.metallib not found", 26);
@@ -3109,6 +3161,7 @@ static dispatch_data_t vk_extract_air_from_library(id lib) {
 	return nil;
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error {
+	if (g_probe_caps) vk_probe_log_once("lib", "newLibraryWithSource");
 	id comp = vk_compiler_device();
 	if (!comp) {
 		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "MTLCompiler device unavailable", 30);
@@ -3125,6 +3178,40 @@ static dispatch_data_t vk_extract_air_from_library(id lib) {
 	id<MTLLibrary> out = [self newLibraryWithData:air error:error];
 	dispatch_release(air);
 	return out;
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError**)error {
+	if (g_probe_caps) vk_probe_log_once("lib", "newLibraryWithStitchedDescriptor");
+	id comp = vk_compiler_device();
+	SEL stitchSel = sel_registerName("newLibraryWithStitchedDescriptor:error:");
+	if (!comp || ![comp respondsToSelector:stitchSel]) {
+		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, "MTLCompiler stitched library unavailable", 40);
+		return nil;
+	}
+	NSError* compErr = nil;
+	id rawLib = ((id (*)(id, SEL, id, NSError**))objc_msgSend)(comp, stitchSel, descriptor, &compErr);
+	dispatch_data_t air = rawLib ? vk_extract_air_from_library(rawLib) : nil;
+	[rawLib release];
+	if (!air) {
+		if (error) *error = compErr ?: vk_error(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "stitched library returned no AIR data", 37);
+		return nil;
+	}
+	id<MTLLibrary> out = [self newLibraryWithData:air error:error];
+	dispatch_release(air);
+	return out;
+}
+- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+	id descCopy = [descriptor copy];
+	MTLNewLibraryCompletionHandler h = [completionHandler copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			NSError* err = nil;
+			id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descCopy error:&err];
+			if (h) h(lib, err);
+			[lib release];
+			[descCopy release];
+			[h release];
+		}
+	});
 }
 - (void)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
 	NSString* srcCopy = [source copy];
@@ -3766,6 +3853,7 @@ static void vk_make_device(void) {
 		dispatch_resume(src);
 	}
 	g_verbose = getenv("X86SIM_VKMTL_LOG") != NULL;
+	g_probe_caps = getenv("X86SIM_VKMTL_PROBE_CAPS") != NULL;
 	g_dump_libs = getenv("X86SIM_VKMTL_DUMP") != NULL;
 	const char* poc = getenv("X86SIM_VKMTL_PRESENT_ON_COMPLETE");
 	// In direct mode, present drawables on command-buffer completion by default so backboardd does not

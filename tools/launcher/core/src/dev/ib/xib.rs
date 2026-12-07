@@ -1243,25 +1243,62 @@ fn rel_order(c: &El) -> R<f64> {
     }
 }
 
-pub fn constraint_order<'e>(view: &'e El, cons: Vec<&'e El>, where_: &str) -> R<Vec<&'e El>> {
-    let owner = view.get("id");
-    let guides: Vec<Option<&str>> = view.findall("viewLayoutGuide").iter().map(|g| g.get("id")).collect();
-    let mut index: Vec<(Option<&str>, f64)> = vec![];
-    let mut origin: Vec<(Option<&str>, (f64, f64))> = vec![];
+fn collect_descendant_layout<'e>(
+    view: &'e El,
+    ox: f64,
+    oy: f64,
+    depth: usize,
+    guides: &mut Vec<Option<&'e str>>,
+    index: &mut Vec<(Option<&'e str>, f64)>,
+    origin: &mut Vec<(Option<&'e str>, (f64, f64))>,
+) -> R<()> {
+    for g in view.findall("viewLayoutGuide") {
+        let gid = g.get("id");
+        if depth == 0 {
+            guides.push(gid);
+        } else if !guides.contains(&gid) {
+            guides.push(gid);
+        }
+    }
     if let Some(subs) = view.find("subviews") {
         for (i, sv) in subs.kids.iter().enumerate() {
-            index.retain(|(k, _)| *k != sv.get("id"));
-            index.push((sv.get("id"), i as f64));
-            if let Some(r) = sv.find("rect[@key='frame']") {
-                let xy = (pf(r.get("x"))?, pf(r.get("y"))?);
-                origin.retain(|(k, _)| *k != sv.get("id"));
-                origin.push((sv.get("id"), xy));
+            let sid = sv.get("id");
+            if depth == 0 {
+                index.retain(|(k, _)| *k != sid);
+                index.push((sid, i as f64));
+            } else if !index.iter().any(|(k, _)| *k == sid) {
+                index.push((sid, (index.len() + i) as f64));
+            }
+            let local_xy = if let Some(r) = sv.find("rect[@key='frame']") {
+                Some((pf(r.get("x"))?, pf(r.get("y"))?))
             } else if FRAMELESS_TAGS.contains(&sv.tag.as_str()) {
-                origin.retain(|(k, _)| *k != sv.get("id"));
-                origin.push((sv.get("id"), (0.0, 0.0)));
+                Some((0.0, 0.0))
+            } else {
+                None
+            };
+            if let Some((x, y)) = local_xy {
+                let xy = (ox + x, oy + y);
+                if depth == 0 {
+                    origin.retain(|(k, _)| *k != sid);
+                    origin.push((sid, xy));
+                } else if !origin.iter().any(|(k, _)| *k == sid) {
+                    origin.push((sid, xy));
+                }
+                collect_descendant_layout(sv, xy.0, xy.1, depth + 1, guides, index, origin)?;
+            } else {
+                collect_descendant_layout(sv, ox, oy, depth + 1, guides, index, origin)?;
             }
         }
     }
+    Ok(())
+}
+
+pub fn constraint_order<'e>(view: &'e El, cons: Vec<&'e El>, where_: &str) -> R<Vec<&'e El>> {
+    let owner = view.get("id");
+    let mut guides: Vec<Option<&str>> = vec![];
+    let mut index: Vec<(Option<&str>, f64)> = vec![];
+    let mut origin: Vec<(Option<&str>, (f64, f64))> = vec![];
+    collect_descendant_layout(view, 0.0, 0.0, 0, &mut guides, &mut index, &mut origin)?;
     let idx = |k: Option<&str>| index.iter().find(|(i, _)| *i == k).map(|(_, v)| *v);
     let org = |k: Option<&str>| origin.iter().find(|(i, _)| *i == k).map(|(_, v)| *v);
     let mut keyed = vec![];
