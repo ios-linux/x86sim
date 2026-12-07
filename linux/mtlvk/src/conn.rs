@@ -7004,13 +7004,6 @@ impl State {
                     }
                 }
                 let b = if b == 0 { None } else { Some(self.buf(b)?) };
-                if let Some(diag) = active_pass.diag.as_deref_mut() {
-                    if stage < 2 && index < 5 {
-                        let slot = (stage as usize) * 5 + (index as usize);
-                        diag.bufs[slot] = (0, 0);
-                        diag.inline_bytes[slot] = Some(bytes[..bytes.len().min(96)].to_vec());
-                    }
-                }
                 if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     if let Some(Some(p)) = b.map(|b| b.contents()) {
                         let n = 64.min(b.map(|b| b.length()).unwrap_or(0).saturating_sub(off)) as usize;
@@ -7092,14 +7085,7 @@ impl State {
                             active_pass.writable_bound_tex.push(tid);
                         }
                     }
-                    if let Some(diag) = active_pass.diag.as_deref_mut() {
-                    if stage < 2 && index < 5 {
-                        let slot = (stage as usize) * 5 + (index as usize);
-                        diag.bufs[slot] = (0, 0);
-                        diag.inline_bytes[slot] = Some(bytes[..bytes.len().min(96)].to_vec());
-                    }
-                }
-                if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
+                    if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                         SAMPLED.with(|v| v.borrow_mut().push((t.clone(), 0)));
                     }
                 }
@@ -10125,7 +10111,7 @@ mod tests {
     #[test]
     fn tex_pool_reuses_private_texture_without_new_image_view() {
         let Ok((device, _)) = crate::open_device() else { return };
-        let mut s = Conn::new(device.clone(), false).unwrap();
+        let mut s = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
 
         let make_tex_req = |id: u64, storage_opts: u64| {
             let mut td = Wr::default();
