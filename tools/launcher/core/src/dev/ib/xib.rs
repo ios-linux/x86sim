@@ -1737,8 +1737,7 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
         events.extend(k.events);
         pairs.extend(k.pairs);
         if !k.deferred.is_empty() {
-            // the original appended the nested list itself: a list where objects belong, which fails wherever it is used
-            groups.push(vec![NESTED; k.deferred.len()]);
+            groups.extend(k.deferred);
         }
     }
     kids.iter().for_each(|k| b.push(subs, *k));

@@ -1109,7 +1109,11 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         }
         for cap in design_tag_re.captures_iter(combined) {
             let tag = &cap[1];
-            if tag == "userGuides" || (tag.starts_with("simulated") && tag.ends_with("Metrics")) {
+            if tag == "userGuides"
+                || (tag.starts_with("simulated") && tag.ends_with("Metrics"))
+                || tag.ends_with("ContentConfiguration")
+                || tag == "backgroundConfiguration"
+            {
                 let next = strip_unsupported_sweetpad_design_tag(cur, tag);
                 if next != *cur {
                     *cur = next;
