@@ -1143,9 +1143,12 @@ struct RpsMeta {
     frag_buf1: QuadFragBufCheck,
     /// True iff fragment `Buffer[2]` (`lod_bias`) is live in compiled `PipelineInterface`.
     frag_buf2_used: bool,
-    /// True iff static reflection verified QuartzCore `Vfx`/`VfxU10` vertex shader layout
-    /// (`Buffer[1]` stride-48 `float4 pos` at offset 0, `Buffer[2]` 4x4 matrix).
+    /// True iff static reflection verified QuartzCore `Vfx`/`VfxU10`/`fixed_vert_lpf_spc` vertex
+    /// shader layout (`Buffer[1]` stride-48 `float4 pos` at offset 0, `Buffer[2]` 4x4 matrix).
     vfx_pos_stride48: bool,
+    /// True iff `Buffer[3]` (`texture_matrix`) is a 16-byte `Float4(sx, sy, ox, oy)` (as in
+    /// `fixed_vert_lpf_spc`) rather than `VfxU10`'s 8-byte `Float2(sx, sy)`.
+    uv_matrix_is_float4: bool,
     /// True iff `MTLVK_QUAD_DIAG=1` and this is a QuartzCore `fixed_vert_lpf_*` PSO.
     fixed_lpf_diag: bool,
 }
@@ -1250,6 +1253,7 @@ fn classify_rps_meta_parts(
         frag_buf1: QuadFragBufCheck::Whole,
         frag_buf2_used: true,
         vfx_pos_stride48: false,
+        uv_matrix_is_float4: false,
         fixed_lpf_diag: false,
     }
 }
@@ -1714,19 +1718,39 @@ fn compute_opaque_strips(
     (out, n)
 }
 
-/// Verifies that a QuartzCore `Vfx/*` or `VfxU10/*` pipeline's vertex stage reads only
-/// `Buffer[1]` (stride-48 vertices with `float4 pos` at offset 0) and `Buffer[2]` (4x4 matrix)
-/// (plus optional `Buffer[3]` UV scale on `VfxU10/*`), allowing conservative screen-space bbox
-/// computation for `Load`-only `VkRenderingInfo::renderArea` scoping.
+/// Verifies that a QuartzCore `Vfx/*`, `VfxU10/*`, or `fixed_vert_lpf_spc/*` pipeline's vertex
+/// stage reads only `Buffer[1]` (stride-48 vertices with `float4 pos` at offset 0) and `Buffer[2]`
+/// (4x4 matrix) (plus optional `Buffer[3]` UV scale/matrix), allowing conservative screen-space
+/// bbox computation for `Load`-only `VkRenderingInfo::renderArea` scoping.
 fn verify_vfx_vertex_bounds_reflection(names: &str, desc: &RenderPipelineDescriptor) -> bool {
+    let is_fixed_lpf = names.starts_with("fixed_vert_lpf_spc/");
     let max_buf = if names.starts_with("Vfx/") {
         2u32
-    } else if names.starts_with("VfxU10/") {
+    } else if names.starts_with("VfxU10/") || is_fixed_lpf {
         3u32
     } else {
         return false;
     };
-    if let Some(vd) = &desc.vertex_descriptor {
+    if is_fixed_lpf {
+        let Some(vd) = &desc.vertex_descriptor else {
+            return false;
+        };
+        let Some(l1) = vd.layouts.get(&1) else {
+            return false;
+        };
+        if l1.stride != Some(48)
+            || l1.step_function != VertexStepFunction::PerVertex
+            || l1.step_rate != 1
+        {
+            return false;
+        }
+        let Some(a0) = vd.attributes.get(&0) else {
+            return false;
+        };
+        if a0.format != VertexFormat::Float4 || a0.offset != 0 || a0.buffer_index != 1 {
+            return false;
+        }
+    } else if let Some(vd) = &desc.vertex_descriptor {
         if let Some(l1) = vd.layouts.get(&1) {
             if l1.stride != Some(48) {
                 return false;
@@ -1746,12 +1770,534 @@ fn verify_vfx_vertex_bounds_reflection(names: &str, desc: &RenderPipelineDescrip
             return false;
         }
         if idx == 1 {
+            if is_fixed_lpf && b.buffer().is_none_or(|bb| bb.buffer_data_size() != 48) {
+                return false;
+            }
             saw_b1 = true;
         } else if idx == 2 {
+            if is_fixed_lpf
+                && (b.name() != "mvp_matrix"
+                    || b.buffer().is_none_or(|bb| {
+                        bb.buffer_data_size() != 64 || bb.buffer_data_type() != DataType::Float4x4
+                    }))
+            {
+                return false;
+            }
             saw_b2 = true;
         }
     }
     saw_b1 && saw_b2
+}
+
+/// Fail-closed SPIR-V 1.5 SSA module view used at `rps_new` to mathematically prove that a
+/// specialized QuartzCore `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` pipeline is a pure solid-color
+/// pass (`out0 = in_color`) or a pure 1-texture pass (`out0 = sample(tex3) * in_color` /
+/// `out0 = sample(tex3)`), rejecting alpha-only glyph masks (`.aaaa`), force-opaque (`a=1.0`),
+/// inline premultiply, sRGB curves, channel swizzles, discards, and framebuffer fetches.
+struct SpirvView<'a> {
+    locations: HashMap<u32, u32>,
+    vars: HashMap<u32, u32>, // var_id -> storage_class
+    defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
+    stores: Vec<(u32, u32)>, // (ptr_id, val_id)
+    label_count: usize,
+    return_count: usize,
+    has_forbidden_op: bool,
+}
+
+impl<'a> SpirvView<'a> {
+    const MAGIC: u32 = 0x0723_0203;
+    const OP_FUNCTION: u16 = 54;
+    const OP_FUNCTION_END: u16 = 56;
+    const OP_FUNCTION_CALL: u16 = 57;
+    const OP_VARIABLE: u16 = 59;
+    const OP_LOAD: u16 = 61;
+    const OP_STORE: u16 = 62;
+    const OP_DECORATE: u16 = 71;
+    const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+    const OP_COMPOSITE_EXTRACT: u16 = 81;
+    const OP_COPY_OBJECT: u16 = 83;
+    const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+    const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    const OP_IMAGE_FETCH: u16 = 95;
+    const OP_IMAGE_WRITE: u16 = 99;
+    const OP_FCONVERT: u16 = 115;
+    const OP_FMUL: u16 = 133;
+    const OP_DEMOTE_TO_HELPER: u16 = 238;
+    const OP_PHI: u16 = 245;
+    const OP_LABEL: u16 = 248;
+    const OP_KILL: u16 = 252;
+    const OP_RETURN: u16 = 253;
+    const OP_TERMINATE_INVOCATION: u16 = 4416;
+
+    const SC_INPUT: u32 = 1;
+    const SC_OUTPUT: u32 = 3;
+    const DEC_LOCATION: u32 = 30;
+
+    fn parse(words: &'a [u32]) -> Option<Self> {
+        if words.len() < 5 || words[0] != Self::MAGIC {
+            return None;
+        }
+        let mut view = Self {
+            locations: HashMap::new(),
+            vars: HashMap::new(),
+            defs: HashMap::new(),
+            stores: Vec::new(),
+            label_count: 0,
+            return_count: 0,
+            has_forbidden_op: false,
+        };
+        let mut i = 5usize;
+        let mut in_fn = false;
+        let mut fn_count = 0usize;
+        while i < words.len() {
+            let head = words[i];
+            let wc = (head >> 16) as usize;
+            let op = (head & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                return None;
+            }
+            let inst = &words[i..i + wc];
+            i += wc;
+            match op {
+                Self::OP_DECORATE if wc >= 4 && inst[2] == Self::DEC_LOCATION => {
+                    view.locations.insert(inst[1], inst[3]);
+                }
+                Self::OP_VARIABLE if wc >= 4 => {
+                    view.vars.insert(inst[2], inst[3]);
+                }
+                Self::OP_FUNCTION => {
+                    fn_count += 1;
+                    if fn_count > 1 {
+                        return None;
+                    }
+                    in_fn = true;
+                }
+                Self::OP_FUNCTION_END => {
+                    in_fn = false;
+                }
+                _ if in_fn => {
+                    match op {
+                        Self::OP_LABEL => view.label_count += 1,
+                        Self::OP_RETURN => view.return_count += 1,
+                        Self::OP_STORE if wc >= 3 => view.stores.push((inst[1], inst[2])),
+                        Self::OP_KILL
+                        | Self::OP_DEMOTE_TO_HELPER
+                        | Self::OP_TERMINATE_INVOCATION
+                        | Self::OP_FUNCTION_CALL
+                        | Self::OP_IMAGE_WRITE
+                        | 227..=237
+                        | 352..=353
+                        | 6088..=6093 => {
+                            view.has_forbidden_op = true;
+                        }
+                        _ => {}
+                    }
+                    // Record SSA result definitions for instructions with `[head, res_ty, res_id, ...]`.
+                    if matches!(
+                        op,
+                        Self::OP_LOAD
+                            | Self::OP_COMPOSITE_CONSTRUCT
+                            | Self::OP_COMPOSITE_EXTRACT
+                            | Self::OP_COPY_OBJECT
+                            | Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                            | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                            | Self::OP_IMAGE_FETCH
+                            | Self::OP_FCONVERT
+                            | Self::OP_FMUL
+                            | Self::OP_PHI
+                    ) && wc >= 3
+                    {
+                        view.defs.insert(inst[2], (op, inst));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if fn_count != 1 {
+            return None;
+        }
+        Some(view)
+    }
+
+    /// Peels `OpCopyObject`, `OpFConvert`, and identity 4-lane `OpCompositeExtract(x, 0..3)` ->
+    /// `OpCompositeConstruct(c0, c1, c2, c3)` wrappers without allowing swizzles or constants.
+    fn peel_identity(&self, mut id: u32) -> u32 {
+        for _ in 0..16 {
+            let Some(&(op, inst)) = self.defs.get(&id) else {
+                break;
+            };
+            match op {
+                Self::OP_COPY_OBJECT | Self::OP_FCONVERT if inst.len() >= 4 => {
+                    id = inst[3];
+                }
+                Self::OP_COMPOSITE_CONSTRUCT if inst.len() == 7 => {
+                    let mut base: Option<u32> = None;
+                    let mut ok = true;
+                    for lane in 0..4usize {
+                        let cid = self.peel_scalar_identity(inst[3 + lane]);
+                        let Some(&(Self::OP_COMPOSITE_EXTRACT, ei)) = self.defs.get(&cid) else {
+                            ok = false;
+                            break;
+                        };
+                        if ei.len() != 5 || ei[4] != lane as u32 {
+                            ok = false;
+                            break;
+                        }
+                        let src = self.peel_identity(ei[3]);
+                        match base {
+                            None => base = Some(src),
+                            Some(b) if b == src => {}
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let (true, Some(b)) = (ok, base) {
+                        id = b;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        id
+    }
+
+    fn peel_scalar_identity(&self, mut id: u32) -> u32 {
+        for _ in 0..8 {
+            let Some(&(op, inst)) = self.defs.get(&id) else {
+                break;
+            };
+            match op {
+                Self::OP_COPY_OBJECT | Self::OP_FCONVERT if inst.len() >= 4 => id = inst[3],
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// Returns `Some(location)` iff `id` is an unmodified load of an `Input` variable at `location`.
+    fn trace_input_location(&self, id: u32) -> Option<u32> {
+        let id = self.peel_identity(id);
+        let &(Self::OP_LOAD, inst) = self.defs.get(&id)? else {
+            return None;
+        };
+        if inst.len() < 4 {
+            return None;
+        }
+        let ptr = inst[3];
+        if self.vars.get(&ptr).copied() != Some(Self::SC_INPUT) {
+            return None;
+        }
+        self.locations.get(&ptr).copied()
+    }
+
+    /// Returns `true` iff `id` traces strictly through identity wrappers and `OpPhi` reconvergence
+    /// (from `metal2vulkan`'s `SpecKey::SamplerState` lowering) directly to `OpImageSample*` /
+    /// `OpImageFetch`. Rejects swizzles (`.aaaa`), `a=1.0` inserts, premultiply, and sRGB curves.
+    fn trace_pure_sample(&self, id: u32, visited: &mut IdSet) -> bool {
+        let id = self.peel_identity(id);
+        if !visited.insert(id as u64) {
+            return false;
+        }
+        let Some(&(op, inst)) = self.defs.get(&id) else {
+            return false;
+        };
+        match op {
+            Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | Self::OP_IMAGE_FETCH => true,
+            Self::OP_PHI if inst.len() >= 5 && (inst.len() - 3) % 2 == 0 => {
+                let mut i = 3usize;
+                while i + 1 < inst.len() {
+                    if !self.trace_pure_sample(inst[i], visited) {
+                        return false;
+                    }
+                    i += 2;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Finds the unique `Output` variable store at `target_loc`, or `None` if 0 or >1 stores.
+    fn unique_output_store(&self, target_loc: u32, single_output_only: bool) -> Option<u32> {
+        let mut found: Option<u32> = None;
+        for &(ptr, val) in &self.stores {
+            if self.vars.get(&ptr).copied() != Some(Self::SC_OUTPUT) {
+                continue;
+            }
+            let loc = self.locations.get(&ptr).copied();
+            if loc == Some(target_loc) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(val);
+            } else if single_output_only {
+                return None;
+            }
+        }
+        found
+    }
+}
+
+/// Proves a specialized `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` solid-color pass writes
+/// `Output Location(0) = Input(color)` unmodified from vertex `Input Location(3)` (`Half4@32`).
+fn verify_fixed_lpf_spirv_solid(vert_words: &[u32], frag_words: &[u32]) -> Result<(), String> {
+    let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
+    if frag.has_forbidden_op || frag.label_count != 1 || frag.return_count != 1 {
+        return Err(format!(
+            "frag solid rejected: forbidden={} labels={} returns={}",
+            frag.has_forbidden_op, frag.label_count, frag.return_count
+        ));
+    }
+    let out0 = frag
+        .unique_output_store(0, true)
+        .ok_or_else(|| "frag solid missing unique Output Location(0) store".to_string())?;
+    let color_loc = frag
+        .trace_input_location(out0)
+        .ok_or_else(|| "frag solid Output(0) is not an unmodified Input load".to_string())?;
+    let vert = SpirvView::parse(vert_words).ok_or_else(|| "vert spirv parse failed".to_string())?;
+    if vert.has_forbidden_op {
+        return Err("vert solid has forbidden op".into());
+    }
+    let vout = vert
+        .unique_output_store(color_loc, false)
+        .ok_or_else(|| format!("vert solid missing Output Location({color_loc}) store"))?;
+    if vert.trace_input_location(vout) != Some(3) {
+        return Err(format!("vert Output Location({color_loc}) does not trace unmodified to attr[3]"));
+    }
+    Ok(())
+}
+
+/// Proves a specialized `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` 1-texture pass writes
+/// `Output Location(0) = sample(Tex3) * in_color` (or `sample(Tex3)` alone), where `in_color`
+/// comes unmodified from vertex `Input Location(3)` (`Half4@32`) and `sample(Tex3)` has zero
+/// post-sample swizzles (`.aaaa`), force-opaque (`a=1.0`), premultiply, or transfer-curve ops.
+fn verify_fixed_lpf_spirv_tex1(vert_words: &[u32], frag_words: &[u32]) -> Result<(), String> {
+    let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
+    if frag.has_forbidden_op || frag.return_count == 0 {
+        return Err(format!(
+            "frag tex1 rejected: forbidden={} returns={}",
+            frag.has_forbidden_op, frag.return_count
+        ));
+    }
+    let out0 = frag
+        .unique_output_store(0, true)
+        .ok_or_else(|| "frag tex1 missing unique Output Location(0) store".to_string())?;
+    let peeled = frag.peel_identity(out0);
+    let mut visited = IdSet::default();
+    let color_loc: Option<u32> = if frag.trace_pure_sample(peeled, &mut visited) {
+        None
+    } else if let Some(&(SpirvView::OP_FMUL, inst)) = frag.defs.get(&peeled) {
+        if inst.len() < 5 {
+            return Err("frag tex1 malformed OpFMul".into());
+        }
+        let (a, b) = (inst[3], inst[4]);
+        let mut va = IdSet::default();
+        let mut vb = IdSet::default();
+        if frag.trace_pure_sample(a, &mut va) {
+            Some(
+                frag.trace_input_location(b)
+                    .ok_or_else(|| "frag tex1 OpFMul rhs is not unmodified Input".to_string())?,
+            )
+        } else if frag.trace_pure_sample(b, &mut vb) {
+            Some(
+                frag.trace_input_location(a)
+                    .ok_or_else(|| "frag tex1 OpFMul lhs is not unmodified Input".to_string())?,
+            )
+        } else {
+            return Err("frag tex1 OpFMul does not multiply pure sample * Input".into());
+        }
+    } else if let Some(&(SpirvView::OP_COMPOSITE_CONSTRUCT, inst)) = frag.defs.get(&peeled) {
+        // Component-wise `vec4(s.0*c.0, s.1*c.1, s.2*c.2, s.3*c.3)` in exact [0, 1, 2, 3] order.
+        if inst.len() != 7 {
+            return Err("frag tex1 CompositeConstruct is not 4-lane".into());
+        }
+        let mut s_base: Option<u32> = None;
+        let mut c_base: Option<u32> = None;
+        for lane in 0..4usize {
+            let cid = frag.peel_scalar_identity(inst[3 + lane]);
+            let Some(&(SpirvView::OP_FMUL, mi)) = frag.defs.get(&cid) else {
+                return Err(format!("frag tex1 lane {lane} is not OpFMul"));
+            };
+            if mi.len() < 5 {
+                return Err("frag tex1 malformed lane OpFMul".into());
+            }
+            let extract_lane = |id: u32| -> Option<u32> {
+                let id = frag.peel_scalar_identity(id);
+                let &(SpirvView::OP_COMPOSITE_EXTRACT, ei) = frag.defs.get(&id)? else {
+                    return None;
+                };
+                (ei.len() == 5 && ei[4] == lane as u32).then_some(frag.peel_identity(ei[3]))
+            };
+            let (Some(ea), Some(eb)) = (extract_lane(mi[3]), extract_lane(mi[4])) else {
+                return Err(format!("frag tex1 lane {lane} non-identity extract (swizzle/const)"));
+            };
+            let mut va = IdSet::default();
+            let mut vb = IdSet::default();
+            let (s_id, c_id) = if frag.trace_pure_sample(ea, &mut va) && frag.trace_input_location(eb).is_some() {
+                (ea, eb)
+            } else if frag.trace_pure_sample(eb, &mut vb) && frag.trace_input_location(ea).is_some() {
+                (eb, ea)
+            } else {
+                return Err(format!("frag tex1 lane {lane} not pure sample * Input"));
+            };
+            if *s_base.get_or_insert(s_id) != s_id || *c_base.get_or_insert(c_id) != c_id {
+                return Err(format!("frag tex1 lane {lane} inconsistent sample/color base"));
+            }
+        }
+        Some(
+            frag.trace_input_location(c_base.unwrap())
+                .ok_or_else(|| "frag tex1 color base not Input".to_string())?,
+        )
+    } else {
+        return Err("frag tex1 Output(0) is neither pure sample nor sample*Input".into());
+    };
+    if let Some(cloc) = color_loc {
+        let vert = SpirvView::parse(vert_words).ok_or_else(|| "vert spirv parse failed".to_string())?;
+        if vert.has_forbidden_op {
+            return Err("vert tex1 has forbidden op".into());
+        }
+        let vout = vert
+            .unique_output_store(cloc, false)
+            .ok_or_else(|| format!("vert tex1 missing Output Location({cloc}) store"))?;
+        if vert.trace_input_location(vout) != Some(3) {
+            return Err(format!("vert Output Location({cloc}) does not trace unmodified to attr[3]"));
+        }
+    }
+    Ok(())
+}
+
+/// Investigation 147: classifies and mathematically verifies QuartzCore
+/// `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` PSOs at `rps_new` via live `PipelineInterface` +
+/// post-DCE SPIR-V 1.5 SSA dataflow proof. Returns `(QuadFastKind, frag_buf2_used)`.
+fn verify_fixed_lpf_quad_rps(
+    desc: &RenderPipelineDescriptor,
+    translator: &metal2vulkan::device::Device,
+    blend: RpsBlendKind,
+) -> Result<(QuadFastKind, bool), String> {
+    if !matches!(blend, RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver) {
+        return Err(format!("unsupported blend {blend:?}"));
+    }
+    let Some(vd) = &desc.vertex_descriptor else {
+        return Err("missing vertex_descriptor".into());
+    };
+    let Some(l1) = vd.layouts.get(&1) else {
+        return Err("missing layout[1]".into());
+    };
+    if l1.stride != Some(48) || l1.step_function != VertexStepFunction::PerVertex || l1.step_rate != 1 {
+        return Err(format!("invalid layout[1]: stride={:?} step={:?} rate={}", l1.stride, l1.step_function, l1.step_rate));
+    }
+    let check_attr = |idx: u32, fmt: VertexFormat, off: u32| -> Result<(), String> {
+        let Some(a) = vd.attributes.get(&idx) else {
+            return Err(format!("missing attr[{idx}]"));
+        };
+        if a.format != fmt || a.offset != off || a.buffer_index != 1 {
+            return Err(format!("attr[{idx}]={:?}@{}/buf{}", a.format, a.offset, a.buffer_index));
+        }
+        Ok(())
+    };
+    check_attr(0, VertexFormat::Float4, 0)?;
+    check_attr(3, VertexFormat::Half4, 32)?;
+
+    let rp = translator
+        .compile_render_pipeline(desc, &Budget::default())
+        .map_err(|e| format!("compile_render_pipeline failed: {e}"))?;
+    let iface = &rp.interface;
+    if iface.reads_unbound_resources
+        || iface.writes_unbound_resources
+        || iface.writes_memory
+        || !iface.texture_writing_stages.is_empty()
+        || iface.needs_handle_translation
+        || iface.reaches_command_buffers
+    {
+        return Err("unsafe live interface".into());
+    }
+    if rp.stages.len() != 2
+        || rp.stages[0].stage != metal2vulkan::vk::ShaderStage::VERTEX
+        || rp.stages[1].stage != metal2vulkan::vk::ShaderStage::FRAGMENT
+    {
+        return Err("non-standard render stages".into());
+    }
+    let (vstage, fstage) = (&rp.stages[0], &rp.stages[1]);
+    if vstage.constant_blob.is_some() || fstage.constant_blob.is_some() || !fstage.rounded_colors.is_empty() {
+        return Err("constant_blob or rounded_colors present".into());
+    }
+
+    let mut has_vbuf2 = false;
+    let mut has_vbuf3_16 = false;
+    let mut has_fbuf2_4 = false;
+    let mut has_ftex3 = false;
+    let mut has_fsam0 = false;
+    let mut frag_slot_count = 0usize;
+    for (slot, si) in &iface.slots {
+        match (slot.stage, slot.class, slot.index) {
+            (Stage::Vertex, SlotClass::Buffer, 1) => {}
+            (Stage::Vertex, SlotClass::Buffer, 2) => {
+                let SlotInterface::Buffer(bs) = si else { return Err("V:Buf2 not buffer".into()); };
+                if !matches!(bs.window, Window::Bounded { start: 0, len: 64 }) || bs.access.write {
+                    return Err(format!("V:Buf2 window={:?}", bs.window));
+                }
+                has_vbuf2 = true;
+            }
+            (Stage::Vertex, SlotClass::Buffer, 3) => {
+                let SlotInterface::Buffer(bs) = si else { return Err("V:Buf3 not buffer".into()); };
+                if !matches!(bs.window, Window::Bounded { start: 0, len: 16 }) || bs.access.write {
+                    return Err(format!("V:Buf3 window={:?}", bs.window));
+                }
+                has_vbuf3_16 = true;
+            }
+            (Stage::Fragment, SlotClass::Buffer, 2) => {
+                let SlotInterface::Buffer(bs) = si else { return Err("F:Buf2 not buffer".into()); };
+                if !matches!(bs.window, Window::Bounded { start: 0, len: 4 }) || bs.access.write {
+                    return Err(format!("F:Buf2 window={:?}", bs.window));
+                }
+                has_fbuf2_4 = true;
+                frag_slot_count += 1;
+            }
+            (Stage::Fragment, SlotClass::Texture, 3) => {
+                let SlotInterface::Texture(ts) = si else { return Err("F:Tex3 not texture".into()); };
+                if ts.texture_type != TextureType::Type2D
+                    || ts.depth_compare
+                    || ts.storage
+                    || !ts.access.sample
+                    || ts.access.read
+                    || ts.access.write
+                {
+                    return Err(format!("F:Tex3 unsupported {ts:?}"));
+                }
+                has_ftex3 = true;
+                frag_slot_count += 1;
+            }
+            (Stage::Fragment, SlotClass::Sampler, 0) => {
+                has_fsam0 = true;
+                frag_slot_count += 1;
+            }
+            _ => return Err(format!("unexpected live slot {slot:?}")),
+        }
+    }
+    if !has_vbuf2 {
+        return Err("missing V:Buf2(0..64)".into());
+    }
+    if frag_slot_count == 0 && !has_vbuf3_16 {
+        if blend != RpsBlendKind::OpaqueOverwrite {
+            return Err("solid non-opaque".into());
+        }
+        verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv)?;
+        return Ok((QuadFastKind::VfxXc, false));
+    }
+    if frag_slot_count == 3 && has_vbuf3_16 && has_fbuf2_4 && has_ftex3 && has_fsam0 {
+        check_attr(1, VertexFormat::Float2, 16)?;
+        verify_fixed_lpf_spirv_tex1(&vstage.spirv, &fstage.spirv)?;
+        return Ok((QuadFastKind::TimgXcIsrc, true));
+    }
+    Err(format!(
+        "slot mismatch: frag_slots={frag_slot_count} v3={has_vbuf3_16} f2={has_fbuf2_4} t3={has_ftex3} s0={has_fsam0}"
+    ))
 }
 
 /// Static shader reflection + compiler-proven live `PipelineInterface` guard executed once at
@@ -2165,6 +2711,7 @@ fn decode_1to1_blit_quad(
     index_type: IndexType,
     mat_bytes: &[u8],
     uv_scale_bytes: &[u8],
+    require_float4_zero_offset: bool,
     vp: Viewport,
     scissor: Option<(u32, u32, u32, u32)>,
     src_w: u32,
@@ -2173,13 +2720,21 @@ fn decode_1to1_blit_quad(
     dst_h: u32,
     min_pixels: u64,
 ) -> Option<([u32; 3], [u32; 3], [u32; 3], bool)> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || uv_scale_bytes.len() < 8 {
+    let min_uv_bytes = if require_float4_zero_offset { 16 } else { 8 };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || uv_scale_bytes.len() < min_uv_bytes {
         return None;
     }
     let uv_sx = read_f32_le(uv_scale_bytes, 0) as f64;
     let uv_sy = read_f32_le(uv_scale_bytes, 4) as f64;
     if !uv_sx.is_finite() || !uv_sy.is_finite() || uv_sx <= 0.0 || uv_sy <= 0.0 {
         return None;
+    }
+    if require_float4_zero_offset {
+        let uv_ox = read_f32_le(uv_scale_bytes, 8);
+        let uv_oy = read_f32_le(uv_scale_bytes, 12);
+        if uv_ox != 0.0 || uv_oy != 0.0 {
+            return None;
+        }
     }
     let verts = decode_quad_verts(vb, ib, index_type)?;
     // `TimgXc_Isrc` multiplies sampled color by vertex `half4`; require exact identity white
@@ -3300,6 +3855,7 @@ const MAX_TEX_POOL_ENTRIES: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TexPoolKey {
+    storage_mode: StorageMode,
     pixel_format: PixelFormat,
     texture_type: TextureType,
     width: u32,
@@ -3313,13 +3869,14 @@ struct TexPoolKey {
 
 impl TexPoolKey {
     fn from_desc(desc: &TextureDescriptor) -> Option<Self> {
-        if desc.storage_mode != StorageMode::Private
+        if !matches!(desc.storage_mode, StorageMode::Private | StorageMode::Shared)
             || desc.swizzle != TextureSwizzleChannels::DEFAULT
             || tex_bytes(desc) > MAX_TEX_POOL_SINGLE_BYTES
         {
             return None;
         }
         Some(Self {
+            storage_mode: desc.storage_mode,
             pixel_format: desc.pixel_format,
             texture_type: desc.texture_type,
             width: desc.width,
@@ -4275,6 +4832,7 @@ impl State {
                     self.elision_pso.remove(&id);
                     self.pending_gpu_written_bufs.remove(&id);
                     self.opaque_tex.borrow_mut().remove(&id);
+                    let was_backing_buf = self.sync.backing_buf(id).is_some();
                     self.sync.on_obj_del(id);
                     let was_view = if let Some(view_root) = self.tex_view_parent.remove(&id) {
                         if let Some(cnt) = self.tex_child_views.get_mut(&view_root) {
@@ -4311,8 +4869,9 @@ impl State {
                         && !was_view
                         && !has_children
                         && !was_helper_written
+                        && !was_backing_buf
                     {
-                        if let (Some(Obj::Tex(tex)), Some((Kind::TexPrivate, bytes))) = (removed_obj, removed_kind) {
+                        if let (Some(Obj::Tex(tex)), Some((Kind::TexPrivate | Kind::TexShared, bytes))) = (removed_obj, removed_kind) {
                             if let Some(key) = TexPoolKey::from_desc(tex.descriptor()) {
                                 self.tex_pool_park(key, tex, held.take(), bytes);
                             }
@@ -4988,7 +5547,12 @@ impl State {
                     } else {
                         self.idx.remove(&id);
                     }
-                    self.kinds.insert(id, (Kind::TexPrivate, entry.bytes));
+                    let k = if key.storage_mode == StorageMode::Private {
+                        Kind::TexPrivate
+                    } else {
+                        Kind::TexShared
+                    };
+                    self.kinds.insert(id, (k, entry.bytes));
                     let rid = entry.tex.gpu_resource_id().to_bits();
                     self.objs.insert(id, Obj::Tex(entry.tex));
                     self.set_tex_opaque_alpha(id, false);
@@ -5437,6 +6001,35 @@ impl State {
         } else {
             if meta.single_color_only {
                 meta.vfx_pos_stride48 = verify_vfx_vertex_bounds_reflection(&names, &desc);
+            }
+            if meta.single_color_only
+                && !meta.may_write_texture
+                && &*names == "fixed_vert_lpf_spc/fixed_frag_lpf_cpf"
+            {
+                static FIXED_LPF_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                match verify_fixed_lpf_quad_rps(&desc, self.device.translator(), meta.blend) {
+                    Ok((qk, frag_buf2_used)) => {
+                        meta.quad_kind = qk;
+                        meta.frag_buf1 = QuadFragBufCheck::Unused;
+                        meta.frag_buf2_used = frag_buf2_used;
+                        meta.vfx_pos_stride48 = true;
+                        meta.uv_matrix_is_float4 = true;
+                        if FIXED_LPF_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                            eprintln!(
+                                "mtlvk: fixed_lpf quad_fast verified conn{} pso={:#x} ({names}): kind={qk:?} blend={:?} frag_buf2_used={frag_buf2_used}",
+                                self.conn, id, meta.blend
+                            );
+                        }
+                    }
+                    Err(reason) => {
+                        if FIXED_LPF_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                            eprintln!(
+                                "mtlvk: fixed_lpf quad_fast rejected conn{} pso={:#x} ({names}): {reason}",
+                                self.conn, id
+                            );
+                        }
+                    }
+                }
             }
             if meta.single_color_only && !meta.preserves_opaque_alpha {
                 static SKIA_QUAD_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5953,7 +6546,7 @@ impl State {
         }
         let tg = self.tex_gen_state.borrow();
         let dst_root = tg.root_of(ap.color0_id);
-        if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate, _)))
+        if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate | Kind::TexShared, _)))
             || tg.external.contains(&dst_root)
             || tg.gen_of_root(dst_root) == 0
         {
@@ -6854,6 +7447,7 @@ impl State {
             it,
             mat,
             uv_scale,
+            meta.uv_matrix_is_float4,
             vp,
             active_pass.scissor,
             src_desc.width,
@@ -10716,6 +11310,7 @@ mod tests {
             IndexType::UInt16,
             &mat804,
             &uv_texel,
+            false,
             vp804,
             Some((0, 0, 804, 1748)),
             832,
@@ -10744,6 +11339,7 @@ mod tests {
             IndexType::UInt16,
             &mat804,
             &uv_norm,
+            false,
             vp804,
             Some((4, 10, 804, 1556)),
             804,
@@ -10816,11 +11412,17 @@ mod tests {
             ([804.0, 1556.0, 0.0, 1.0], [1.0, 1.0], black_col),
             ([0.0, 1556.0, 0.0, 1.0], [0.0, 1.0], black_col),
         ]);
-        assert!(decode_1to1_blit_quad(&vb_tinted, &ib16, IndexType::UInt16, &mat804, &uv_norm, vp804, None, 804, 1556, 804, 1748, 65_536).is_none());
+        assert!(decode_1to1_blit_quad(&vb_tinted, &ib16, IndexType::UInt16, &mat804, &uv_norm, false, vp804, None, 804, 1556, 804, 1748, 65_536).is_none());
         // 2x scaled (src 402x778 -> dst 804x1556) must be rejected.
-        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_norm, vp804, None, 402, 778, 804, 1748, 65_536).is_none());
+        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_norm, false, vp804, None, 402, 778, 804, 1748, 65_536).is_none());
         // Small tile below min_pixels must be rejected.
-        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_norm, vp804, Some((0, 0, 128, 64)), 804, 1556, 804, 1748, 65_536).is_none());
+        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_norm, false, vp804, Some((0, 0, 128, 64)), 804, 1556, 804, 1748, 65_536).is_none());
+        // Float4 texture_matrix guard (fixed_vert_lpf_spc): requires 16 bytes with ox=0, oy=0.
+        let uv_f4_ok: Vec<u8> = [1.0f32, 1.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let uv_f4_shifted: Vec<u8> = [1.0f32, 1.0, 0.25, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_norm, true, vp804, None, 804, 1556, 804, 1748, 65_536).is_none());
+        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_f4_shifted, true, vp804, None, 804, 1556, 804, 1748, 65_536).is_none());
+        assert!(decode_1to1_blit_quad(&vb_sub, &ib16, IndexType::UInt16, &mat804, &uv_f4_ok, true, vp804, None, 804, 1556, 804, 1748, 65_536).is_some());
 
         // 5. Render-pass lookahead helpers.
         let cmds: Vec<(u32, &[u8])> = vec![
@@ -10977,8 +11579,8 @@ mod tests {
         }
         let ib16: Vec<u8> = [0u16, 1, 2, 2, 3, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uv_norm: Vec<u8> = [1.0f32, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
-        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, vp402, None, 402, 484, 402, 874, 131_072).is_some());
-        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, vp402, None, 402, 484, 402, 874, 200_000).is_none());
+        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, false, vp402, None, 402, 484, 402, 874, 131_072).is_some());
+        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, false, vp402, None, 402, 484, 402, 874, 200_000).is_none());
     }
 
     #[test]
@@ -11308,12 +11910,26 @@ mod tests {
             "reusing a pooled Private texture must not call vkCreateImageView"
         );
 
-        // 3. Shared textures must never enter tex_pool.
+        // 3. Non-external Shared textures (used by direct-vkmtl backboardd) also pool independently
+        // keyed by storage_mode, without colliding with Private textures.
         assert_eq!(&s.handle(TEX_NEW, &make_tex_req(12, 0x00).0, None).unwrap()[..4], &[0; 4]);
         let mut del_shared = Wr::default();
         del_shared.u64(12);
         assert!(s.handle(OBJ_DEL, &del_shared.0, None).is_none());
-        assert_eq!(s.tex_pool_parks, 1, "Shared textures must not be parked in tex_pool");
+        assert_eq!(s.tex_pool_parks, 2, "non-external Shared textures should park in tex_pool");
+        // Allocating Private must NOT hit the parked Shared entry.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(13, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        assert_eq!(s.tex_pool_hits, 1, "Private allocation must not reuse Shared pool entry");
+        let views_before_shared_reuse = device.counters().metrics().image_view_creates.count;
+        // Allocating identical Shared texture hits the Shared pool with 0 new VkImageViews.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(14, 0x00).0, None).unwrap()[..4], &[0; 4]);
+        assert_eq!(s.tex_pool_hits, 2);
+        assert_eq!(
+            device.counters().metrics().image_view_creates.count,
+            views_before_shared_reuse,
+            "reusing a pooled Shared texture must not call vkCreateImageView"
+        );
+        assert_eq!(s.kinds.get(&14).map(|(k, _)| *k), Some(Kind::TexShared));
     }
 
     #[test]
@@ -11512,9 +12128,153 @@ mod tests {
         s.cb_commit(1, 14, &mut Rd::new(&build_clear_cb_body(200, 2, 0.25).0)).unwrap();
         assert_eq!(s.unchanged_subpasses_elided.get(), 2);
 
-        // Pass 6 & 7: Shared texture 201 (non-Private) must NEVER be elided.
+        // Pass 6 & 7: Non-external Shared texture 201 (direct-vkmtl backboardd offscreen target)
+        // IS elided on repeated identical clear, while an external texture must NEVER be elided.
         s.cb_commit(1, 15, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
-        s.cb_commit(1, 16, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
         assert_eq!(s.unchanged_subpasses_elided.get(), 2);
+        s.cb_commit(1, 16, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 3);
+
+        // Marking 201 external (IOSurface / BrokerPlane / TexOverBuf) must block elision.
+        s.tex_gen_state.borrow_mut().external.insert(201);
+        s.cb_commit(1, 17, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 3);
+    }
+
+    #[test]
+    fn fixed_lpf_spirv_verifier_accepts_pure_and_rejects_unsafe_specializations() {
+        fn inst(op: u16, ops: &[u32]) -> Vec<u32> {
+            let mut v = Vec::with_capacity(1 + ops.len());
+            v.push((((1 + ops.len()) as u32) << 16) | (op as u32));
+            v.extend_from_slice(ops);
+            v
+        }
+        fn module(body: &[Vec<u32>]) -> Vec<u32> {
+            let mut w = vec![SpirvView::MAGIC, 0x0001_0500, 0, 100, 0];
+            for b in body {
+                w.extend_from_slice(b);
+            }
+            w
+        }
+        // Standard vertex module: Input(Loc 3, id=10) -> OpLoad(20) -> OpFConvert(21) -> Output(Loc 2, id=11).
+        let vert_ok = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 3]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FCONVERT, &[7, 21, 20]),
+            inst(SpirvView::OP_STORE, &[11, 21]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        // 1. Pure solid fragment (pso=0xa): Input(Loc 2, id=10) -> OpLoad(20) -> Output(Loc 0, id=11).
+        let frag_solid_ok = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_STORE, &[11, 20]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_ok).is_ok());
+
+        // 2. Pure 1-tex fragment (pso=0x12) with SpecKey OpPhi reconvergence of two OpImageSample* arms.
+        let frag_tex1_ok = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_EXPLICIT_LOD, &[6, 31, 50, 51]),
+            inst(SpirvView::OP_LABEL, &[7]),
+            inst(SpirvView::OP_PHI, &[6, 32, 30, 5, 31, 6]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 33, 32, 20]),
+            inst(SpirvView::OP_STORE, &[11, 33]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_ok).is_ok());
+
+        // 3. Reject A8Unorm alpha-broadcast glyph mask (pso=0x1150: .aaaa via OpCompositeConstruct(a,a,a,a)).
+        let frag_a8_broadcast = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[8, 31, 30, 3]),
+            inst(SpirvView::OP_COMPOSITE_CONSTRUCT, &[6, 32, 31, 31, 31, 31]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 33, 32, 20]),
+            inst(SpirvView::OP_STORE, &[11, 33]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_broadcast).is_err());
+
+        // 4. Reject force-opaque a=1.0 (OpCompositeConstruct(s.0, s.1, s.2, Const(1.0))).
+        let frag_force_opaque = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[8, 31, 30, 0]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[8, 32, 30, 1]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[8, 33, 30, 2]),
+            inst(SpirvView::OP_COMPOSITE_CONSTRUCT, &[6, 34, 31, 32, 33, 99]),
+            inst(SpirvView::OP_STORE, &[11, 34]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_force_opaque).is_err());
+
+        // 5. Reject inline premultiply / extra OpFMul + reject OpKill.
+        let frag_premul = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_FMUL, &[6, 31, 30, 30]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 32, 31, 20]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_premul).is_err());
+
+        let frag_kill = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_KILL, &[]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_STORE, &[11, 20]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_kill).is_err());
     }
 }
