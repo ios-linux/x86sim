@@ -60,12 +60,14 @@ int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
 static bool tlv_w0_supported(u32 w0) {
     return w0 == 0xd503237fu || w0 == 0xd503245fu ||
            (w0 & 0xffffffe0u) == 0xd53bd060u ||
+           (w0 & 0xffffffe0u) == 0xb9400800u ||
            (w0 & 0xffffffe0u) == 0xf9400400u ||
            (w0 & 0xffff83e0u) == 0xa9408000u;
 }
 
 static bool dispatch_once_w0_supported(u32 w0) {
     return w0 == 0xd503237fu || w0 == 0xd503245fu ||
+           w0 == 0xf9400822u ||
            (w0 & 0xffffffe0u) == 0xc8dffc00u ||
            (w0 & 0xffffffe0u) == 0xf9400000u ||
            (w0 & 0xffc003ffu) == 0xd10003ffu ||
@@ -307,7 +309,14 @@ void native_objc_prepare(const std::string &cache_path) {
                     const size_t hi = std::min(nwords, i + 9);
                     size_t ldr_idx = nwords;
                     u32 reg_key = 32;
+                    bool is_compact32 = false;
                     for (size_t j = lo; j < hi; j++) {
+                        if ((dw[j] & 0xffffffe0u) == 0xb9400800u) {
+                            ldr_idx = j;
+                            reg_key = dw[j] & 31u;
+                            is_compact32 = true;
+                            break;
+                        }
                         if ((dw[j] & 0xffffffe0u) == 0xf9400400u || (dw[j] & 0xffff83e0u) == 0xa9408000u) {
                             ldr_idx = j;
                             reg_key = dw[j] & 31u;
@@ -316,6 +325,7 @@ void native_objc_prepare(const std::string &cache_path) {
                     }
                     if (ldr_idx == nwords) continue;
                     bool has_tsd_load = false;
+                    bool has_offset32 = !is_compact32;
                     const size_t hi2 = std::min(nwords, i + 10);
                     for (size_t k = lo; k < hi2; k++) {
                         const u32 wk = dw[k];
@@ -323,9 +333,10 @@ void native_objc_prepare(const std::string &cache_path) {
                                                 ((wk >> 5) & 31u) == reg_tsd && ((wk >> 16) & 31u) == reg_key;
                         const bool is_add_tsd = (wk & 0xffe0fc00u) == 0x8b000c00u &&
                                                 ((wk >> 5) & 31u) == reg_tsd && ((wk >> 16) & 31u) == reg_key;
-                        if (is_ldr_tsd || is_add_tsd) { has_tsd_load = true; break; }
+                        if (is_ldr_tsd || is_add_tsd) has_tsd_load = true;
+                        if (is_compact32 && (wk & 0xffffffe0u) == 0xb9400c00u) has_offset32 = true;
                     }
-                    if (!has_tsd_load) continue;
+                    if (!has_tsd_load || !has_offset32) continue;
                     size_t start = std::min(i, ldr_idx);
                     for (int back = 0; back < 2 && start > 0; back++) {
                         if (dw[start - 1] == 0xd503237fu || dw[start - 1] == 0xd503245fu) start--;
