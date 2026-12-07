@@ -501,6 +501,9 @@ struct Knobs {
     /// MTLVK_SCOPED_RENDER_AREA: scope `VkRenderingInfo::renderArea` on Load-only render passes to
     /// the proven union of draw/scissor rects (default true; "0" disables)
     scoped_render_area: bool,
+    /// MTLVK_TEX_POOL: reuse retired `Kind::TexPrivate` textures on `Conn` to avoid Lavapipe
+    /// `lvp_CreateImageView` queue-lock stalls (default true; "0" disables)
+    tex_pool: bool,
     /// MTLVK_QUAD_DIAG: 1-shot diagnostic logger for QuartzCore `VfxU10/TimgXc_Isrc` & `Vfx/Xc` draws
     quad_diag: bool,
     /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
@@ -529,6 +532,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let elide_empty_passes = elide_empty_passes_for(var("MTLVK_ELIDE_EMPTY_PASSES").as_deref());
     let quad_blit_bypass = quad_blit_bypass_for(var("MTLVK_QUAD_BLIT_BYPASS").as_deref());
     let scoped_render_area = var("MTLVK_SCOPED_RENDER_AREA").as_deref() != Some("0");
+    let tex_pool = var("MTLVK_TEX_POOL").as_deref() != Some("0");
     let quad_diag = set("MTLVK_QUAD_DIAG");
     let any_render_debug = log_passes
         || dump_dir.is_some()
@@ -555,6 +559,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         elide_empty_passes,
         quad_blit_bypass,
         scoped_render_area,
+        tex_pool,
         quad_diag,
         any_render_debug,
     }
@@ -2841,6 +2846,63 @@ pub struct State {
     quad_uniforms_rejected: Cell<u64>,
     scoped_render_areas: Cell<u64>,
     scoped_render_area_saved_px: Cell<u64>,
+    /// Investigation 145: immediate per-connection LRU reuse pool for retired `Kind::TexPrivate`
+    /// non-IOSurface/non-view textures so transient offscreen targets avoid Lavapipe
+    /// `lvp_CreateImageView` queue-lock contention.
+    tex_pool: HashMap<TexPoolKey, Vec<PooledTex>>,
+    tex_pool_bytes: u64,
+    tex_pool_count: usize,
+    tex_pool_seq: u64,
+    tex_pool_hits: u64,
+    tex_pool_parks: u64,
+    tex_view_parent: IdMap<u64>,
+    tex_child_views: IdMap<u32>,
+}
+
+const MAX_TEX_POOL_SINGLE_BYTES: u64 = 16 << 20;
+const MAX_TEX_POOL_TOTAL_BYTES: u64 = 32 << 20;
+const MAX_TEX_POOL_ENTRIES: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TexPoolKey {
+    pixel_format: PixelFormat,
+    texture_type: TextureType,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mipmap_level_count: u32,
+    array_length: u32,
+    sample_count: u32,
+    usage: TextureUsage,
+}
+
+impl TexPoolKey {
+    fn from_desc(desc: &TextureDescriptor) -> Option<Self> {
+        if desc.storage_mode != StorageMode::Private
+            || desc.swizzle != TextureSwizzleChannels::DEFAULT
+            || tex_bytes(desc) > MAX_TEX_POOL_SINGLE_BYTES
+        {
+            return None;
+        }
+        Some(Self {
+            pixel_format: desc.pixel_format,
+            texture_type: desc.texture_type,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth,
+            mipmap_level_count: desc.mipmap_level_count,
+            array_length: desc.array_length,
+            sample_count: desc.sample_count,
+            usage: desc.usage,
+        })
+    }
+}
+
+struct PooledTex {
+    tex: Texture,
+    index: Option<Arc<HeldIndex>>,
+    bytes: u64,
+    last_used_seq: u64,
 }
 
 #[derive(Default)]
@@ -2954,7 +3016,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -2963,7 +3025,9 @@ impl State {
             self.quad_hole_blits_bypassed.get(),
             self.quad_uniforms_rejected.get(),
             self.scoped_render_areas.get(),
-            self.scoped_render_area_saved_px.get() as f64 / 1_000_000.0
+            self.scoped_render_area_saved_px.get() as f64 / 1_000_000.0,
+            self.tex_pool_hits,
+            self.tex_pool_parks
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -3165,6 +3229,14 @@ impl State {
             quad_uniforms_rejected: Cell::new(0),
             scoped_render_areas: Cell::new(0),
             scoped_render_area_saved_px: Cell::new(0),
+            tex_pool: HashMap::new(),
+            tex_pool_bytes: 0,
+            tex_pool_count: 0,
+            tex_pool_seq: 0,
+            tex_pool_hits: 0,
+            tex_pool_parks: 0,
+            tex_view_parent: IdMap::default(),
+            tex_child_views: IdMap::default(),
         })
     }
 
@@ -3728,23 +3800,37 @@ impl State {
                             flush_helper = true;
                         }
                     }
-                    self.objs.remove(&id);
+                    let removed_obj = self.objs.remove(&id);
                     self.queue_helper_epoch.remove(&id);
                     self.mirrors.remove(&id);
-                    self.proxies.remove(&id);
-                    self.proxy_views.remove(&id);
+                    let was_proxy = self.proxies.remove(&id).is_some();
+                    let was_proxy_view = self.proxy_views.remove(&id).is_some();
                     self.buf_keys.remove(&id);
-                    self.broker_planes.remove(&id);
+                    let was_broker = self.broker_planes.remove(&id).is_some();
                     // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
                     self.lib_bytes.remove(&id);
                     self.func_src.remove(&id);
-                    self.kinds.remove(&id);
+                    let removed_kind = self.kinds.remove(&id);
                     self.pso_names.remove(&id);
                     self.rps_meta.remove(&id);
                     self.opaque_tex.borrow_mut().remove(&id);
                     self.sync.on_obj_del(id);
+                    let was_view = if let Some(view_root) = self.tex_view_parent.remove(&id) {
+                        if let Some(cnt) = self.tex_child_views.get_mut(&view_root) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.tex_child_views.remove(&view_root);
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let has_children = self.tex_child_views.get(&id).copied().unwrap_or(0) > 0;
                     let mut held = self.idx.remove(&id);
-                    if let Some(k) = self.proxy_keys.remove(&id) {
+                    let removed_proxy_key = self.proxy_keys.remove(&id);
+                    let was_helper_written = self.helper_written_tex.contains(&id);
+                    if let Some(k) = removed_proxy_key {
                         match self.proxy_keys.iter().find(|(_, o)| **o == k).map(|(o, _)| *o) {
                             // the shared VRAM texture lives on in another proxy: its index goes with it
                             Some(other) => {
@@ -3754,6 +3840,19 @@ impl State {
                             }
                             None => {
                                 self.shared_vram.remove(&k);
+                            }
+                        }
+                    } else if KNOBS.tex_pool
+                        && !was_proxy
+                        && !was_proxy_view
+                        && !was_broker
+                        && !was_view
+                        && !has_children
+                        && !was_helper_written
+                    {
+                        if let (Some(Obj::Tex(tex)), Some((Kind::TexPrivate, bytes))) = (removed_obj, removed_kind) {
+                            if let Some(key) = TexPoolKey::from_desc(tex.descriptor()) {
+                                self.tex_pool_park(key, tex, held.take(), bytes);
                             }
                         }
                     }
@@ -4365,8 +4464,76 @@ impl State {
         }
     }
 
+    fn tex_pool_park(&mut self, key: TexPoolKey, tex: Texture, index: Option<Arc<HeldIndex>>, bytes: u64) {
+        if bytes > MAX_TEX_POOL_SINGLE_BYTES {
+            return;
+        }
+        while self.tex_pool_count >= MAX_TEX_POOL_ENTRIES
+            || self.tex_pool_bytes.saturating_add(bytes) > MAX_TEX_POOL_TOTAL_BYTES
+        {
+            let oldest = self
+                .tex_pool
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(i, e)| (*k, i, e.last_used_seq))
+                })
+                .min_by_key(|(_, _, seq)| *seq);
+            let Some((ek, ei, _)) = oldest else { break };
+            if let Some(vec) = self.tex_pool.get_mut(&ek) {
+                let evicted = vec.swap_remove(ei);
+                self.tex_pool_bytes = self.tex_pool_bytes.saturating_sub(evicted.bytes);
+                self.tex_pool_count = self.tex_pool_count.saturating_sub(1);
+                if vec.is_empty() {
+                    self.tex_pool.remove(&ek);
+                }
+            }
+        }
+        if self.tex_pool_count >= MAX_TEX_POOL_ENTRIES
+            || self.tex_pool_bytes.saturating_add(bytes) > MAX_TEX_POOL_TOTAL_BYTES
+        {
+            return;
+        }
+        self.tex_pool_seq = self.tex_pool_seq.wrapping_add(1);
+        let seq = self.tex_pool_seq;
+        self.tex_pool.entry(key).or_default().push(PooledTex {
+            tex,
+            index,
+            bytes,
+            last_used_seq: seq,
+        });
+        self.tex_pool_bytes = self.tex_pool_bytes.saturating_add(bytes);
+        self.tex_pool_count += 1;
+        self.tex_pool_parks += 1;
+    }
+
     fn tex_new(&mut self, id: u64, r: &mut Rd) -> Res<u64> {
         let desc = Self::texdesc(r)?;
+        if KNOBS.tex_pool {
+            if let Some(key) = TexPoolKey::from_desc(&desc) {
+                if let Some(entry) = self.tex_pool.get_mut(&key).and_then(Vec::pop) {
+                    if self.tex_pool.get(&key).is_some_and(Vec::is_empty) {
+                        self.tex_pool.remove(&key);
+                    }
+                    self.tex_pool_bytes = self.tex_pool_bytes.saturating_sub(entry.bytes);
+                    self.tex_pool_count = self.tex_pool_count.saturating_sub(1);
+                    self.tex_pool_hits += 1;
+                    if let Some(held) = entry.index {
+                        self.idx.insert(id, held);
+                    } else {
+                        self.idx.remove(&id);
+                    }
+                    self.kinds.insert(id, (Kind::TexPrivate, entry.bytes));
+                    let rid = entry.tex.gpu_resource_id().to_bits();
+                    self.objs.insert(id, Obj::Tex(entry.tex));
+                    self.set_tex_opaque_alpha(id, false);
+                    self.sync.on_tex_new(id);
+                    return Ok(rid);
+                }
+            }
+        }
         let t = self.indexed(id, desc.pixel_format, desc.usage, |s, i| s.device.new_texture(&desc, i).map_err(err("new_texture")))?;
         if self.log {
             eprintln!(
@@ -4598,6 +4765,7 @@ impl State {
         if self.proxies.contains_key(&root) {
             self.proxy_views.insert(id, root);
         }
+        let view_root = *self.tex_view_parent.get(&parent).unwrap_or(&parent);
         if self.helper_written_tex.contains(&parent) || self.helper_written_tex.contains(&root) {
             if !self.helper_written_tex.contains(&id) {
                 self.helper_written_tex.push(id);
@@ -4653,6 +4821,8 @@ impl State {
         }
         self.objs.insert(id, Obj::Tex(v));
         self.kinds.insert(id, (Kind::TexView, 0));
+        self.tex_view_parent.insert(id, view_root);
+        *self.tex_child_views.entry(view_root).or_insert(0) += 1;
         self.sync.on_tex_view(id, parent);
         Ok(rid)
     }
@@ -9950,5 +10120,55 @@ mod tests {
         assert_eq!(&reply[32..48], row1.as_slice());
         assert!(s.pending_helper.is_none());
         assert_eq!(s.helper_epoch, 1, "two uploads committed in exactly one helper epoch");
+    }
+
+    #[test]
+    fn tex_pool_reuses_private_texture_without_new_image_view() {
+        let Ok((device, _)) = crate::open_device() else { return };
+        let mut s = Conn::new(device.clone(), false).unwrap();
+
+        let make_tex_req = |id: u64, storage_opts: u64| {
+            let mut td = Wr::default();
+            td.u64(id)
+                .u32(2) // Type2D
+                .u32(80) // BGRA8Unorm
+                .u64(64)
+                .u64(64)
+                .u64(1)
+                .u32(1)
+                .u32(1)
+                .u64(1)
+                .u64(storage_opts)
+                .u64(5) // ShaderRead | RenderTarget
+                .u32(0x05040302)
+                .u32(1);
+            td
+        };
+
+        // 1. Create and delete a Private texture -> parks in tex_pool.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(10, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        let views_after_first = device.counters().metrics().image_view_creates.count;
+        let mut del = Wr::default();
+        del.u64(10);
+        assert!(s.handle(OBJ_DEL, &del.0, None).is_none());
+        assert_eq!(s.tex_pool_parks, 1);
+        assert_eq!(s.tex_pool_count, 1);
+
+        // 2. Allocate identical Private texture -> reuses pooled texture with 0 new VkImageViews.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(11, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        assert_eq!(s.tex_pool_hits, 1);
+        assert_eq!(s.tex_pool_count, 0);
+        assert_eq!(
+            device.counters().metrics().image_view_creates.count,
+            views_after_first,
+            "reusing a pooled Private texture must not call vkCreateImageView"
+        );
+
+        // 3. Shared textures must never enter tex_pool.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(12, 0x00).0, None).unwrap()[..4], &[0; 4]);
+        let mut del_shared = Wr::default();
+        del_shared.u64(12);
+        assert!(s.handle(OBJ_DEL, &del_shared.0, None).is_none());
+        assert_eq!(s.tex_pool_parks, 1, "Shared textures must not be parked in tex_pool");
     }
 }
