@@ -45,6 +45,7 @@ echo "== payload (version $VERSION)"
 # our files, as committed (no gitignored Apple data can come along)
 git -C "$X" ls-files -z -- cli host linux tools/debug tools/dev tests docs/RELEASE.md README.md LICENSE* \
 	| (cd "$X" && xargs -0 cp -P --parents -t "$P" 2>/dev/null) || true
+[ -f "$X/host/metalhostd/arm64/libvkmtl.dylib" ] && cp -P "$X/host/metalhostd/arm64/libvkmtl.dylib" "$P/host/metalhostd/arm64/libvkmtl.dylib"
 rm -rf "$P/linux/mtlvk/src" "$P/tests/metal/shaders"
 # build outputs at the paths the scripts and the launcher expect (repo-relative)
 mkdir -p "$P/linux/mtlvk/target/release" "$P/tools/launcher/target/release"

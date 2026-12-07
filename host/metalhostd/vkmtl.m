@@ -43,7 +43,11 @@
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
+static int g_direct_mode;
+static int g_present_on_complete;
 #define VKTRACE(...) do { if (g_verbose) VKLOG(__VA_ARGS__); } while (0)
+
+void VKMTLSetDirectMode(int on) { g_direct_mode = on; }
 
 // Platforms 1: the same libSystem symbol under another name (tvOS/watchOS headers mark syscall() unavailable)
 extern int x86sim_syscall(int, ...) __asm("_syscall");
@@ -234,7 +238,7 @@ static void* vk_reader(void* arg) {
 	// device and fall back to software rendering (see metalhostd.m).
 	// (exit on the main queue: an _exit() from this thread while others were inside darlingserver calls made
 	// darlingserver abort in Thread::setPendingCall and took the whole simulator down)
-	if (!getenv("X86SIM_VKMTL_KEEP_ON_LOSS")) dispatch_async(dispatch_get_main_queue(), ^{ exit(2); });
+	if (!g_direct_mode && !getenv("X86SIM_VKMTL_KEEP_ON_LOSS")) dispatch_async(dispatch_get_main_queue(), ^{ exit(2); });
 	pthread_mutex_lock(&g_plock);
 	g_sock = -1;
 	pthread_cond_broadcast(&g_pcond);
@@ -255,7 +259,9 @@ static int vk_connect(void) {
 	struct sockaddr_un a;
 	VKMTLSocketAddress(&a);
 	const char* full = a.sun_path;
-	for (int attempt = 0; attempt < 50; attempt++) {
+	int max_attempts = g_direct_mode ? 10 : 50;
+	useconds_t retry_us = g_direct_mode ? 50000 : 100000;
+	for (int attempt = 0; attempt < max_attempts; attempt++) {
 		int s = socket(AF_UNIX, SOCK_STREAM, 0);
 		// x86Sim: a write to a peer that went away fails with EPIPE (vk_send_parts shuts the socket down, the reader sees
 		// the loss) instead of raising SIGPIPE, whose default action terminates metalhostd and every client's Metal with it
@@ -269,7 +275,8 @@ static int vk_connect(void) {
 		}
 		if (attempt == 0) VKLOG("connect %s: errno %d (retrying)", full, errno);
 		close(s);
-		usleep(100000);
+		if (g_direct_mode && errno == EACCES) break;
+		usleep(retry_us);
 	}
 	VKLOG("no mtlvk at %s", full);
 	return -1;
@@ -1029,6 +1036,8 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	wb_pass _openAt;
 	// x86Sim: _copied buffers in WriteSet(CB) U exposed_copied to pull on completion (nil when none).
 	NSMutableArray* _pullCopied;
+	// x86Sim (direct mode): drawables registered via presentDrawable: (presented right after vkSend).
+	NSMutableArray* _drawables;
 }
 - (void)vkSend;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
@@ -1909,7 +1918,7 @@ static _Atomic uint32_t* vk_pending(void) {
 		else free(_cmds.p);
 	}
 	if (_surfs && _surfs != _surfsInline) free(_surfs);
-	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_pullCopied release]; [_error release];
+	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_pullCopied release]; [_drawables release]; [_error release];
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
 }
@@ -2001,7 +2010,23 @@ static _Atomic uint32_t* vk_pending(void) {
 	[self addCommand:VKMTL_C_WAIT data:c size:sizeof(c)];
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v timeout:(uint64_t)t { (void)t; [self encodeWaitForEvent:e value:v]; }
-- (void)presentDrawable:(id<MTLDrawable>)d { (void)d; }
+- (void)presentDrawable:(id<MTLDrawable>)d {
+	if (!d) return;
+	@synchronized (self) {
+		if (!_drawables) _drawables = [[NSMutableArray alloc] init];
+		[_drawables addObject:d];
+	}
+}
+- (void)presentDrawable:(id<MTLDrawable>)d atTime:(CFTimeInterval)t { (void)t; [self presentDrawable:d]; }
+- (void)presentDrawable:(id<MTLDrawable>)d afterMinimumDuration:(CFTimeInterval)dur { (void)dur; [self presentDrawable:d]; }
+- (NSArray*)vkTakeDrawables {
+	NSArray* out = nil;
+	@synchronized (self) {
+		out = _drawables;
+		_drawables = nil;
+	}
+	return out;
+}
 - (void)addScheduledHandler:(MTLCommandBufferHandler)b {
 	if (!b) return;
 	@synchronized (self) {
@@ -2216,6 +2241,9 @@ static void vk_prepare_copied_sync(VKMTLCommandBuffer* cb) {
 	_surfs = NULL; _nsurfs = 0; _surfsCap = 0;
 	for (MTLCommandBufferHandler h in done) h((id<MTLCommandBuffer>)self);
 	[done release];
+	NSArray* drawables = [self vkTakeDrawables];
+	for (id<MTLDrawable> d in drawables) [d present];
+	[drawables release];
 	wb_recent_clear(&_kept);  // before _keep lets go of the objects it points to
 	[_keep removeAllObjects];
 	pthread_mutex_lock(&_lock);
@@ -2316,6 +2344,7 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 }
 // send the committed command buffers at the head of the enqueue order
 - (void)vkFlush {
+	NSMutableArray* toPresent = nil;
 	pthread_mutex_lock(&_olock);
 	while (_ohead && _ohead->_ready) {
 		// A fast completion can drop the inflight reference while vkSend still uses c.
@@ -2324,10 +2353,20 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 		if (!_ohead) _otail = nil;
 		c->_onext = nil; c->_enqueued = NO;
 		[c vkSend];
+		if (!g_present_on_complete) {
+			NSArray* ds = [c vkTakeDrawables];
+			if (ds.count) {
+				if (!toPresent) toPresent = [[NSMutableArray alloc] init];
+				[toPresent addObjectsFromArray:ds];
+			}
+			[ds release];
+		}
 		[c release];
 	}
 	if (_ohead) VKTRACE("queue %llu: cb %llu waits for cb %llu (enqueued before it, not committed)", _vkid, _otail->_vkid, _ohead->_vkid);
 	pthread_mutex_unlock(&_olock);
+	for (id<MTLDrawable> d in toPresent) [d present];
+	[toPresent release];
 }
 - (void)insertDebugCaptureBoundary {}
 - (void)setMaxCommandBufferCount:(NSUInteger)n { _max = n; }
@@ -2702,7 +2741,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	q->_vkid = vk_new_id();
 	q->_max = n;
 	vk_send(VKMTL_QUEUE_NEW, &q->_vkid, 8);
-	fprintf(stderr, "vkmtl: queue %llu -> guest pid %d\n", (unsigned long long)q->_vkid, (int)g_vkmtl_client_pid);
+	fprintf(stderr, "vkmtl: queue %llu -> guest pid %d\n", (unsigned long long)q->_vkid, (int)(g_vkmtl_client_pid ?: getpid()));
 	return (id<MTLCommandQueue>)q;
 }
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor*)d {
@@ -2784,6 +2823,118 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return d ? (id<MTLLibrary>)[[VKMTLLibrary alloc] initWithBytes:d.bytes length:d.length error:error] : nil;
 }
 - (id<MTLLibrary>)newLibraryWithFile:(NSString*)path error:(NSError**)error { return [self newLibraryWithURL:[NSURL fileURLWithPath:path] error:error]; }
+- (id<MTLLibrary>)newDefaultLibrary {
+	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];
+}
+- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle*)bundle error:(NSError**)error {
+	NSURL* url = [(bundle ?: [NSBundle mainBundle]) URLForResource:@"default" withExtension:@"metallib"];
+	if (!url) {
+		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, "default.metallib not found", 26);
+		return nil;
+	}
+	return [self newLibraryWithURL:url error:error];
+}
+
+// x86Sim (direct mode): compile MSL source via Metal.framework's in-runtime _MTLDevice / MTLCompilerService.xpc
+// into AIR metallib bytes ("MTLB") and wrap them in VKMTLLibrary.
+static __thread dispatch_data_t g_captured_air;
+static id vk_compiler_capture_data(id self, SEL _cmd, dispatch_data_t data, NSError** error) {
+	(void)self; (void)_cmd; (void)error;
+	if (data && !g_captured_air) {
+		dispatch_retain(data);
+		g_captured_air = data;
+	}
+	return nil;
+}
+static id vk_compiler_device(void) {
+	static id dev;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, ^{
+		Class base = objc_getClass("_MTLDevice");
+		if (!base) return;
+		Class cls = objc_allocateClassPair(base, "_VKMTLCompilerDevice", 0);
+		if (cls) {
+			class_addMethod(cls, @selector(newLibraryWithData:error:), (IMP)vk_compiler_capture_data, "@@:@@^@");
+			objc_registerClassPair(cls);
+			dev = [[cls alloc] init];
+		}
+	});
+	return dev;
+}
+static dispatch_data_t vk_extract_air_from_library(id lib) {
+	if (!lib) return nil;
+	SEL ldSel = sel_registerName("libraryData");
+	id ld = [lib respondsToSelector:ldSel] ? ((id (*)(id, SEL))objc_msgSend)(lib, ldSel) : nil;
+	if (!ld) {
+		Ivar iv = class_getInstanceVariable(object_getClass(lib), "_libraryData");
+		if (iv) ld = object_getIvar(lib, iv);
+	}
+	if (!ld) return nil;
+	SEL bcSel = sel_registerName("bitcodeData");
+	if ([ld respondsToSelector:bcSel]) {
+		id data = ((id (*)(id, SEL))objc_msgSend)(ld, bcSel);
+		if (data) {
+			if ([data isKindOfClass:[NSData class]]) {
+				NSData* nd = (NSData*)data;
+				return dispatch_data_create(nd.bytes, nd.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+			}
+			dispatch_retain((dispatch_data_t)data);
+			return (dispatch_data_t)data;
+		}
+	}
+	Ivar contIv = class_getInstanceVariable(object_getClass(ld), "_container");
+	id cont = contIv ? object_getIvar(ld, contIv) : nil;
+	if (cont) {
+		Ivar dataIv = class_getInstanceVariable(object_getClass(cont), "_data");
+		id cdata = dataIv ? object_getIvar(cont, dataIv) : nil;
+		if (cdata) {
+			dispatch_retain((dispatch_data_t)cdata);
+			return (dispatch_data_t)cdata;
+		}
+	}
+	VKLOG("newLibraryWithSource: could not extract AIR from %s (libraryData=%s)",
+		object_getClassName(lib), ld ? object_getClassName(ld) : "nil");
+	return nil;
+}
+- (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error {
+	id comp = vk_compiler_device();
+	if (!comp) {
+		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "MTLCompiler device unavailable", 30);
+		return nil;
+	}
+	g_captured_air = nil;
+	NSError* compErr = nil;
+	id rawLib = [comp newLibraryWithSource:source options:options error:&compErr];
+	dispatch_data_t air = g_captured_air;
+	g_captured_air = nil;
+	if (!air && rawLib) {
+		air = vk_extract_air_from_library(rawLib);
+	}
+	[rawLib release];
+	if (!air) {
+		if (error) *error = compErr ?: vk_error(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "MSL compile returned no AIR data", 32);
+		return nil;
+	}
+	id<MTLLibrary> out = [self newLibraryWithData:air error:error];
+	dispatch_release(air);
+	return out;
+}
+- (void)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+	NSString* srcCopy = [source copy];
+	MTLCompileOptions* optCopy = [options copy];
+	MTLNewLibraryCompletionHandler h = [completionHandler copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			NSError* err = nil;
+			id<MTLLibrary> lib = [self newLibraryWithSource:srcCopy options:optCopy error:&err];
+			if (h) h(lib, err);
+			[lib release];
+			[srcCopy release];
+			[optCopy release];
+			[h release];
+		}
+	});
+}
 - (id<MTLComputePipelineState>)vkComputeWithFunction:(id<MTLFunction>)f maxTotal:(NSUInteger)maxTotal multiple:(BOOL)multiple icb:(BOOL)icb
 	label:(NSString*)label error:(NSError**)error {
 	return [self vkComputeWithFunction:f maxTotal:maxTotal multiple:multiple icb:icb stageInput:nil label:label error:error];
@@ -3320,7 +3471,7 @@ static void vk_dump_shared(void) {
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static void vk_make_device(void) {
-	{
+	if (!g_direct_mode) {
 		signal(SIGUSR2, SIG_IGN);
 		static dispatch_source_t src;
 		src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0, dispatch_get_global_queue(0, 0));
@@ -3329,6 +3480,7 @@ static void vk_make_device(void) {
 	}
 	g_verbose = getenv("X86SIM_VKMTL_LOG") != NULL;
 	g_dump_libs = getenv("X86SIM_VKMTL_DUMP") != NULL;
+	g_present_on_complete = getenv("X86SIM_VKMTL_PRESENT_ON_COMPLETE") != NULL;
 	vk_hook_constant_values();
 	vk_borrow_device_methods();
 	g_completion_queue = dispatch_queue_create("vkmtl.completion", DISPATCH_QUEUE_SERIAL);
