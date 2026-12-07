@@ -82,6 +82,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "xcode-provisioning", places: &[Place::Shims("swiftbuild")], run: xb::helpers::provisioning_main },
     Tool { name: "ld@swiftbuild", places: &[Place::Shims("swiftbuild-bin")], run: xb::helpers::ld_main },
     Tool { name: "codesign@lines", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::codesign_lines },
+    Tool { name: "actool@lines", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::actool_lines },
     Tool { name: "appintentsmetadataprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::metadata_lines },
     Tool { name: "appintentsnltrainingprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::nltraining_lines },
     Tool { name: "exutil", places: &[Place::Shims("apple-tool-lines"), Place::SdkDeveloper, Place::SdkPlatforms, Place::Bin], run: xb::helpers::exutil_main },

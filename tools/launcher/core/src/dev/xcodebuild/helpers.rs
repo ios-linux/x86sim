@@ -39,12 +39,53 @@ pub fn cocoapods_shims() -> Result<PathBuf> {
     tools::ready(Place::Shims("cocoapods"))
 }
 
-/// the Apple tool lines' dir (codesign, appintentsmetadataprocessor, appintentsnltrainingprocessor, exutil)
+/// the Apple tool lines' dir (codesign, actool, appintentsmetadataprocessor, appintentsnltrainingprocessor, exutil)
 fn tool_lines_dir() -> Result<PathBuf> {
-    for n in ["codesign@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor", "exutil"] {
+    for n in ["codesign@lines", "actool@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor", "exutil"] {
         shim("apple-tool-lines", n)?;
     }
     Ok(tools::dirs(Place::Shims("apple-tool-lines"))[0].clone())
+}
+
+/// Resolves our patched Linux `actool` binary, ignoring SweetPad's cached multi-call symlink (`.../SweetPad/Tools/*/actool`).
+pub(crate) fn resolve_patched_actool() -> Option<PathBuf> {
+    for var in ["XTOOL_ACTOOL", "ACTOOL_BIN"] {
+        if let Some(p) = env(var).map(PathBuf::from).filter(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
+    let built = crate::dev::setup::sdk::actool_bin();
+    if built.is_file() {
+        return Some(built);
+    }
+    None
+}
+
+/// Atomically replaces any cached `.../SweetPad/Tools/<hash>/actool` symlink with our `actool@lines` wrapper
+/// so Swift Build invokes the patched `actool` even when `sweetpad` passes an explicit tool path (#55).
+fn replace_sweetpad_cached_actool(dir: &Path, wrapper: &Path) -> bool {
+    let target = dir.join("actool");
+    if std::fs::symlink_metadata(&target).is_err() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(wrapper) else { return false };
+    let tmp = dir.join(format!(".actool.x86sim.{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    if std::fs::rename(&tmp, &target).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
+
+/// Public helper for `passthrough()` to obtain the `actool@lines` wrapper path when a patched `actool` exists.
+pub(crate) fn actool_wrapper_path() -> Option<PathBuf> {
+    resolve_patched_actool()?;
+    shim("apple-tool-lines", "actool@lines").ok()
 }
 
 // ------------------------------------------------------------------------------------------------ swbuild-events
@@ -77,6 +118,39 @@ pub fn swbuild_events_main(argv: Vec<OsString>) -> Result<i32> {
     // Apple's tools' own lines around sweetpad's stand-ins: first on swbuild's PATH
     if env("X86SIM_SWBUILD_TOOL_LINES").unwrap_or("1".into()) == "1" {
         if let Ok(d) = tool_lines_dir() {
+            // Also override any cached SweetPad/Tools/<hash>/actool symlink with our wrapper (#55).
+            if resolve_patched_actool().is_some() {
+                let actool_wrap = d.join("actool");
+                if actool_wrap.is_file() {
+                    let mut tool_dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                        .filter(|p| p.to_string_lossy().contains("SweetPad/Tools/"))
+                        .collect();
+                    if let Some(req) = args.iter().position(|a| a == "--buildRequestFile").and_then(|i| args.get(i + 1)) {
+                        if let Ok(txt) = std::fs::read_to_string(req) {
+                            let mut rest = txt.as_str();
+                            while let Some(idx) = rest.find("SweetPad/Tools/") {
+                                let start = rest[..idx].rfind('"').map(|i| i + 1).unwrap_or(0);
+                                let tail = &rest[idx..];
+                                let end = tail.find('"').unwrap_or(tail.len());
+                                let full = &rest[start..idx + end];
+                                let p = Path::new(full);
+                                let dir = if p.file_name().is_some_and(|n| n == "actool") {
+                                    p.parent().unwrap_or(p)
+                                } else {
+                                    p
+                                };
+                                if dir.is_dir() && !tool_dirs.iter().any(|x| x == dir) {
+                                    tool_dirs.push(dir.to_path_buf());
+                                }
+                                rest = &rest[idx + 15..];
+                            }
+                        }
+                    }
+                    for td in tool_dirs {
+                        let _ = replace_sweetpad_cached_actool(&td, &actool_wrap);
+                    }
+                }
+            }
             cmd.env("PATH", std::env::join_paths(std::iter::once(d).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?);
         }
     }
@@ -374,6 +448,34 @@ pub fn codesign_lines(a: Vec<OsString>) -> Result<i32> {
     tool_lines_main("codesign", a)
 }
 
+/// `x86sim tool actool@lines`: delegates directly to our patched Linux `actool` (`$XTOOL_ACTOOL`, `$ACTOOL_BIN`,
+/// `sdk::actool_bin()`, or SDK `Developer/usr/bin/actool`), bypassing SweetPad's stale cached `actool` (#55).
+pub fn actool_lines(argv: Vec<OsString>) -> Result<i32> {
+    let here = tools::dirs(Place::Shims("apple-tool-lines"))[0].clone();
+    let exe = resolve_patched_actool().or_else(|| {
+        let sdk = env("SWEETPAD_DARWIN_SDK")
+            .or_else(|| env("DARWIN_SDK_BUNDLE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::dev::xdg("XDG_CONFIG_HOME", ".config").join("swiftpm/swift-sdks/darwin.artifactbundle"));
+        for plat in ["iPhoneSimulator.platform", "iPhoneOS.platform", "MacOSX.platform"] {
+            let p = sdk.join("Developer/Platforms").join(plat).join("Developer/usr/bin/actool");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|d| d != &here && !d.to_string_lossy().contains("SweetPad/Tools/"))
+            .map(|d| d.join("actool"))
+            .find(|p| p.is_file())
+    });
+    let Some(exe) = exe else {
+        eprintln!("actool: no actool found on PATH or in Darwin SDK");
+        return Ok(127);
+    };
+    let e = Command::new(&exe).args(&argv).exec();
+    anyhow::bail!("{}: {e}", exe.display())
+}
+
 pub fn metadata_lines(a: Vec<OsString>) -> Result<i32> {
     tool_lines_main("appintentsmetadataprocessor", a)
 }
@@ -519,5 +621,23 @@ mod tests {
         let val = Value::from_file(&out).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(val, Value::Dictionary(plist::Dictionary::new()));
+    }
+
+    #[test]
+    fn replaces_sweetpad_cached_actool_symlink_atomically() {
+        let dir = std::env::temp_dir().join(format!("x86sim-actool-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools_dir = dir.join("DerivedData/Build/Intermediates.noindex/SweetPad/Tools/3431e045868cd24b");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let fake_sweetpad = dir.join("sweetpad");
+        std::fs::write(&fake_sweetpad, b"original-sweetpad-binary").unwrap();
+        std::os::unix::fs::symlink(&fake_sweetpad, tools_dir.join("actool")).unwrap();
+        let wrapper = dir.join("actool-wrapper");
+        std::fs::write(&wrapper, b"#!/bin/sh\nexec x86sim tool actool@lines \"$@\"\n").unwrap();
+
+        assert!(replace_sweetpad_cached_actool(&tools_dir, &wrapper));
+        assert_eq!(std::fs::read(tools_dir.join("actool")).unwrap(), b"#!/bin/sh\nexec x86sim tool actool@lines \"$@\"\n");
+        assert_eq!(std::fs::read(&fake_sweetpad).unwrap(), b"original-sweetpad-binary");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

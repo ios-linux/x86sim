@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace a64 {
 
@@ -50,6 +52,8 @@ u64 g_dispatch_once = 0;
 u32 g_dispatch_once_w0 = 0;
 u64 g_dispatch_once_f = 0;
 u32 g_dispatch_once_f_w0 = 0;
+u64 g_objc_exc_throw = 0;
+u32 g_objc_exc_w0 = 0;
 int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
 int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
 
@@ -184,6 +188,33 @@ void native_objc_prepare(const std::string &cache_path) {
             for (const char *w : kWantObjc)
                 if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
         }
+    }
+    // PR #77 (#60): hook _objc_exception_throw via MemoryReadCode SVC to capture thrown NSException name/reason.
+    const char *exc_env = getenv("X86SIM_A64_EXC_DIAG");
+    if (!exc_env || *exc_env != '0') {
+        u64 exc_addr = 0;
+        for (size_t i = 0; i < objc_names.size(); i++) {
+            if (objc_addrs[i] != ~0ull && objc_names[i] == "_objc_exception_throw") {
+                exc_addr = objc_addrs[i];
+                break;
+            }
+        }
+        if (exc_addr) {
+            std::vector<u32> ew;
+            std::vector<uint8_t> eok;
+            cache_read_words(cache_path, {exc_addr}, 1, ew, eok);
+            const u32 w0 = !eok.empty() && eok[0] ? ew[0] : 0;
+            const bool exc_ok = w0 == 0xd503237fu || w0 == 0xd503245fu ||
+                                (w0 & 0xffc003ffu) == 0xd10003ffu ||
+                                (w0 & 0xffc003e0u) == 0xa98003e0u ||
+                                (w0 & 0xffe0ffe0u) == 0xaa0003e0u;
+            if (exc_ok) {
+                g_objc_exc_throw = exc_addr;
+                g_objc_exc_w0 = w0;
+            }
+        }
+    }
+    if (dump_arc) {
         for (size_t i = 0; i < dyld_names.size(); i++)
             if (dyld_addrs[i] != ~0ull && dyld_names[i] == "__tlv_get_addr")
                 g_arc_dump_syms.push_back({"__tlv_get_addr", dyld_addrs[i]});
@@ -628,6 +659,151 @@ void native_objc_stats() {
         logf("native objc (inline): hits %llu misses %llu msgsend %#lx",
              (unsigned long long)fixed_data().objc_hits, (unsigned long long)fixed_data().objc_misses,
              (unsigned long)g_msgsend);
+    }
+}
+
+namespace {
+
+static bool exc_safe_read(u64 addr, void *buf, size_t n) {
+    addr &= GuestThread::kTbi;
+    if (addr < 0x10000ull || addr >= 0x800000000000ull) return false;
+    iovec l{buf, n}, r{(void *)addr, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+
+static void exc_read_cstr(u64 addr, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!cap) return;
+    char tmp[192]{};
+    const size_t n = std::min(cap - 1, sizeof(tmp) - 1);
+    if (!exc_safe_read(addr, tmp, n)) {
+        // Retry byte-by-byte near page boundary.
+        size_t i = 0;
+        for (; i < n; i++) {
+            char c = 0;
+            if (!exc_safe_read(addr + i, &c, 1) || !c) break;
+            out[i] = (c >= 0x20 && c < 0x7f) ? c : '?';
+        }
+        out[i] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; i < n && tmp[i]; i++) out[i] = (tmp[i] >= 0x20 && tmp[i] < 0x7f) ? tmp[i] : '?';
+    out[i] = '\0';
+}
+
+static void exc_read_nsstring(u64 obj, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!obj || cap < 2) return;
+    // Tagged pointer string (MSB set): skip decoding obfuscated tag bits safely.
+    if ((int64_t)obj < 0) {
+        snprintf(out, cap, "<tagged:%#lx>", (unsigned long)obj);
+        return;
+    }
+    uint8_t raw[256]{};
+    if (!exc_safe_read(obj, raw, 64)) {
+        snprintf(out, cap, "<unreadable:%#lx>", (unsigned long)obj);
+        return;
+    }
+    // Check CFString / __NSCFConstantString layout:
+    // +0x00 isa, +0x08 cfinfo (flags), +0x10 ptr (if not inline) or inline len+bytes, +0x18 len.
+    u64 w1 = 0, w2 = 0, w3 = 0;
+    memcpy(&w1, raw + 8, 8);
+    memcpy(&w2, raw + 16, 8);
+    memcpy(&w3, raw + 24, 8);
+    // Out-of-line immutable/constant string: w2 looks like a user pointer and w3 is reasonable length.
+    if (w2 >= 0x100000000ull && w2 < 0x800000000000ull && w3 > 0 && w3 < 4096) {
+        exc_read_cstr(w2, out, cap);
+        if (out[0]) return;
+    }
+    // Inline ASCII CFString: byte at +0x10 is length (when short) followed by ASCII bytes at +0x11.
+    const uint8_t ilen = raw[16];
+    if (ilen > 0 && ilen < 220 && exc_safe_read(obj, raw, std::min<size_t>(256, 17 + ilen))) {
+        bool printable = true;
+        for (size_t i = 0; i < ilen; i++) {
+            uint8_t c = raw[17 + i];
+            if (c < 0x09 || (c > 0x0d && c < 0x20) || c >= 0x7f) { printable = false; break; }
+        }
+        if (printable) {
+            const size_t cp = std::min<size_t>(ilen, cap - 1);
+            for (size_t i = 0; i < cp; i++) {
+                uint8_t c = raw[17 + i];
+                out[i] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
+            }
+            out[cp] = '\0';
+            return;
+        }
+    }
+    snprintf(out, cap, "<NSString:%#lx>", (unsigned long)obj);
+}
+
+static void exc_read_classname(u64 obj, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!obj || (int64_t)obj < 0) { snprintf(out, cap, "TaggedOrNil"); return; }
+    u64 isa = 0;
+    if (!exc_safe_read(obj, &isa, 8)) return;
+    u64 cls = isa & kIsaMask;
+    u64 data = 0;
+    if (!exc_safe_read(cls + 0x20, &data, 8)) return;
+    u64 rw = data & kIsaMask;
+    u64 flags = 0;
+    if (!exc_safe_read(rw, &flags, 8)) return;
+    u64 ro = rw;
+    if (flags & (1u << 31)) {
+        // REALIZED class_rw_t: ro_or_rw_ext at +0x08
+        u64 ro_or_ext = 0;
+        if (!exc_safe_read(rw + 8, &ro_or_ext, 8)) return;
+        if (ro_or_ext & 1) {
+            if (!exc_safe_read((ro_or_ext & ~1ull), &ro, 8)) return;
+        } else {
+            ro = ro_or_ext;
+        }
+    }
+    u64 name_ptr = 0;
+    if (exc_safe_read(ro + 0x18, &name_ptr, 8)) exc_read_cstr(name_ptr, out, cap);
+}
+
+}  // namespace
+
+std::optional<u32> objc_exc_read_code(u64 a) {
+    if (__builtin_expect(g_objc_exc_throw && (a & GuestThread::kTbi) == g_objc_exc_throw, 0))
+        return 0xd4000001u | (kObjcExcThrowSvc << 5);
+    return std::nullopt;
+}
+
+void objc_exc_step(GuestThread &t) {
+    const u64 obj = t.x(0);
+    char cls[64]{}, name[128]{}, reason[256]{};
+    exc_read_classname(obj, cls, sizeof cls);
+    u64 name_obj = 0, reason_obj = 0;
+    if (obj && (int64_t)obj > 0) {
+        if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
+        if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+    }
+    snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "%s: name='%s' reason='%s' obj=%#lx lr=%#lx",
+             cls[0] ? cls : "?", name, reason, (unsigned long)obj, (unsigned long)t.x(30));
+    if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+        logf("objc_exception_throw: %s", t.last_objc_exception);
+    }
+    // Replay verified w[0] of _objc_exception_throw; PC is already at entry + 4.
+    const u32 w0 = g_objc_exc_w0;
+    if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
+        // pacibsp / bti c
+    } else if ((w0 & 0xffc003ffu) == 0xd10003ffu) {
+        const u32 imm = (w0 >> 10) & 0xfffu;
+        t.set_x(31, t.sp() - imm);
+    } else if ((w0 & 0xffc003e0u) == 0xa98003e0u) {
+        const int rt = (int)(w0 & 31u);
+        const int rt2 = (int)((w0 >> 10) & 31u);
+        const int32_t simm7 = (int32_t)((w0 >> 15) << 25) >> 25;
+        const u64 sp = t.sp() + (int64_t)simm7 * 8;
+        t.set_x(31, sp);
+        GuestThread::wr<u64>(sp, rt == 31 ? 0 : t.x(rt));
+        GuestThread::wr<u64>(sp + 8, rt2 == 31 ? 0 : t.x(rt2));
+    } else if ((w0 & 0xffe0ffe0u) == 0xaa0003e0u) {
+        const int rd = (int)(w0 & 31u);
+        const int rm = (int)((w0 >> 16) & 31u);
+        if (rd != 31) t.set_x(rd, rm == 31 ? 0 : t.x(rm));
     }
 }
 

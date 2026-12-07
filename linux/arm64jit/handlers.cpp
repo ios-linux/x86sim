@@ -759,6 +759,7 @@ static void h_libkernel_init(GuestThread &t, u32) {
 // abort_with_payload(ns, code, payload, size, reason, flags) / abort_with_reason(ns, code, reason, flags): log first
 static void h_abort_with(GuestThread &t, u32 i) {
     const char *reason = (const char *)(g_thunks[i].name == "_abort_with_reason" ? t.x(2) : t.x(4));
+    if (t.last_objc_exception[0]) logf("last ObjC exception: %s", t.last_objc_exception);
     logf("%s: namespace %lu code %#lx: %s (lr %#lx)", g_thunks[i].name.c_str(), (unsigned long)t.x(0), (unsigned long)t.x(1),
          reason ? reason : "(null)", (unsigned long)t.x(30));
     h_generic(t, i);
@@ -830,6 +831,7 @@ static void h_stacksize(GuestThread &t, u32 i) {
 // pthread_kill/__pthread_kill/kill with SIGABRT (libc's abort): log the guest backtrace first
 static void h_kill_like(GuestThread &t, u32 i) {
     if (t.x(1) == 6) {
+        if (t.last_objc_exception[0]) logf("last ObjC exception: %s", t.last_objc_exception);
         logf("%s(SIGABRT): guest backtrace", g_thunks[i].name.c_str());
         guest_backtrace(t);
         // Speed 29 debug: X86SIM_A64_ABORT_MSG=<hex addr>[,...]: guest char* globals holding the abort message (e.g.
