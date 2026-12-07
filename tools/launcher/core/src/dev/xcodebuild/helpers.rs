@@ -61,14 +61,21 @@ pub(crate) fn resolve_patched_actool() -> Option<PathBuf> {
     None
 }
 
-/// Atomically replaces any cached `.../SweetPad/Tools/<hash>/actool` symlink with our `actool@lines` wrapper
-/// so Swift Build invokes the patched `actool` even when `sweetpad` passes an explicit tool path (#55).
-fn replace_sweetpad_cached_actool(dir: &Path, wrapper: &Path) -> bool {
+/// Formats a self-contained POSIX shell wrapper that execs `patched_actool` by absolute path so
+/// `env -i` invocations (e.g. Swift Build's `actool --print-asset-tag-combinations`) work without `HOME`/`ACTOOL_BIN`.
+fn actool_exec_wrapper_bytes(patched_actool: &Path) -> Vec<u8> {
+    let escaped = patched_actool.to_string_lossy().replace('\'', "'\\''");
+    format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n").into_bytes()
+}
+
+/// Atomically replaces any cached `.../SweetPad/Tools/<hash>/actool` symlink with a self-contained wrapper
+/// invoking our patched `actool` by absolute path so Swift Build uses it even under `env -i` (#55).
+fn replace_sweetpad_cached_actool(dir: &Path, patched_actool: &Path) -> bool {
     let target = dir.join("actool");
     if std::fs::symlink_metadata(&target).is_err() {
         return false;
     }
-    let Ok(bytes) = std::fs::read(wrapper) else { return false };
+    let bytes = actool_exec_wrapper_bytes(patched_actool);
     let tmp = dir.join(format!(".actool.x86sim.{}", std::process::id()));
     if std::fs::write(&tmp, &bytes).is_err() {
         return false;
@@ -82,10 +89,9 @@ fn replace_sweetpad_cached_actool(dir: &Path, wrapper: &Path) -> bool {
     false
 }
 
-/// Public helper for `passthrough()` to obtain the `actool@lines` wrapper path when a patched `actool` exists.
+/// Public helper for `passthrough()` to obtain the patched `actool` path directly (safe under `env -i`).
 pub(crate) fn actool_wrapper_path() -> Option<PathBuf> {
-    resolve_patched_actool()?;
-    shim("apple-tool-lines", "actool@lines").ok()
+    resolve_patched_actool()
 }
 
 // ------------------------------------------------------------------------------------------------ swbuild-events
@@ -118,37 +124,34 @@ pub fn swbuild_events_main(argv: Vec<OsString>) -> Result<i32> {
     // Apple's tools' own lines around sweetpad's stand-ins: first on swbuild's PATH
     if env("X86SIM_SWBUILD_TOOL_LINES").unwrap_or("1".into()) == "1" {
         if let Ok(d) = tool_lines_dir() {
-            // Also override any cached SweetPad/Tools/<hash>/actool symlink with our wrapper (#55).
-            if resolve_patched_actool().is_some() {
-                let actool_wrap = d.join("actool");
-                if actool_wrap.is_file() {
-                    let mut tool_dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                        .filter(|p| p.to_string_lossy().contains("SweetPad/Tools/"))
-                        .collect();
-                    if let Some(req) = args.iter().position(|a| a == "--buildRequestFile").and_then(|i| args.get(i + 1)) {
-                        if let Ok(txt) = std::fs::read_to_string(req) {
-                            let mut rest = txt.as_str();
-                            while let Some(idx) = rest.find("SweetPad/Tools/") {
-                                let start = rest[..idx].rfind('"').map(|i| i + 1).unwrap_or(0);
-                                let tail = &rest[idx..];
-                                let end = tail.find('"').unwrap_or(tail.len());
-                                let full = &rest[start..idx + end];
-                                let p = Path::new(full);
-                                let dir = if p.file_name().is_some_and(|n| n == "actool") {
-                                    p.parent().unwrap_or(p)
-                                } else {
-                                    p
-                                };
-                                if dir.is_dir() && !tool_dirs.iter().any(|x| x == dir) {
-                                    tool_dirs.push(dir.to_path_buf());
-                                }
-                                rest = &rest[idx + 15..];
+            // Also override any cached SweetPad/Tools/<hash>/actool symlink with a self-contained wrapper (#55).
+            if let Some(patched_actool) = resolve_patched_actool() {
+                let mut tool_dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .filter(|p| p.to_string_lossy().contains("SweetPad/Tools/"))
+                    .collect();
+                if let Some(req) = args.iter().position(|a| a == "--buildRequestFile").and_then(|i| args.get(i + 1)) {
+                    if let Ok(txt) = std::fs::read_to_string(req) {
+                        let mut rest = txt.as_str();
+                        while let Some(idx) = rest.find("SweetPad/Tools/") {
+                            let start = rest[..idx].rfind('"').map(|i| i + 1).unwrap_or(0);
+                            let tail = &rest[idx..];
+                            let end = tail.find('"').unwrap_or(tail.len());
+                            let full = &rest[start..idx + end];
+                            let p = Path::new(full);
+                            let dir = if p.file_name().is_some_and(|n| n == "actool") {
+                                p.parent().unwrap_or(p)
+                            } else {
+                                p
+                            };
+                            if dir.is_dir() && !tool_dirs.iter().any(|x| x == dir) {
+                                tool_dirs.push(dir.to_path_buf());
                             }
+                            rest = &rest[idx + 15..];
                         }
                     }
-                    for td in tool_dirs {
-                        let _ = replace_sweetpad_cached_actool(&td, &actool_wrap);
-                    }
+                }
+                for td in tool_dirs {
+                    let _ = replace_sweetpad_cached_actool(&td, &patched_actool);
                 }
             }
             cmd.env("PATH", std::env::join_paths(std::iter::once(d).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?);
@@ -632,11 +635,14 @@ mod tests {
         let fake_sweetpad = dir.join("sweetpad");
         std::fs::write(&fake_sweetpad, b"original-sweetpad-binary").unwrap();
         std::os::unix::fs::symlink(&fake_sweetpad, tools_dir.join("actool")).unwrap();
-        let wrapper = dir.join("actool-wrapper");
-        std::fs::write(&wrapper, b"#!/bin/sh\nexec x86sim tool actool@lines \"$@\"\n").unwrap();
+        let fake_patched = dir.join("patched-actool");
+        std::fs::write(&fake_patched, b"patched-actool-binary").unwrap();
 
-        assert!(replace_sweetpad_cached_actool(&tools_dir, &wrapper));
-        assert_eq!(std::fs::read(tools_dir.join("actool")).unwrap(), b"#!/bin/sh\nexec x86sim tool actool@lines \"$@\"\n");
+        assert!(replace_sweetpad_cached_actool(&tools_dir, &fake_patched));
+        assert_eq!(
+            std::fs::read(tools_dir.join("actool")).unwrap(),
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", fake_patched.display()).into_bytes()
+        );
         assert_eq!(std::fs::read(&fake_sweetpad).unwrap(), b"original-sweetpad-binary");
         let _ = std::fs::remove_dir_all(&dir);
     }
