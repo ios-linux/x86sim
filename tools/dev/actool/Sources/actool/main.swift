@@ -118,7 +118,10 @@ if symbolFlags.contains(where: { options[$0] != nil }) {
         written.append(URL(fileURLWithPath: path))
     }
     if let path = option("--generate-swift-asset-symbols") {
-        try Data(AssetSymbols.swift(assets).utf8).write(to: URL(fileURLWithPath: path))
+        let extOpt = option("--generate-swift-asset-symbol-extensions")?.lowercased()
+        let generateExtensions = (extOpt == "yes" || extOpt == "true" || extOpt == "1")
+        try Data(AssetSymbols.swift(assets, generateExtensions: generateExtensions).utf8)
+            .write(to: URL(fileURLWithPath: path))
         written.append(URL(fileURLWithPath: path))
     }
     report(written.sorted { $0.path < $1.path })
