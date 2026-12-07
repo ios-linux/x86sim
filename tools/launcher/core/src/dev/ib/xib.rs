@@ -47,7 +47,24 @@ const FONT_STYLES: [(&str, &str, i64, f64); 5] = [
     ("UICTFontTextStyleTitle1", ".SFUI-Regular", 0, 25.0),
 ];
 
-pub const EVENT_MASKS: [(&str, i64); 2] = [("touchUpInside", 64), ("valueChanged", 4096)];
+pub const EVENT_MASKS: [(&str, i64); 16] = [
+    ("touchDown", 1),
+    ("touchDownRepeat", 2),
+    ("touchDragInside", 4),
+    ("touchDragOutside", 8),
+    ("touchDragEnter", 16),
+    ("touchDragExit", 32),
+    ("touchUpInside", 64),
+    ("touchUpOutside", 128),
+    ("touchCancel", 256),
+    ("valueChanged", 4096),
+    ("primaryActionTriggered", 8192),
+    ("menuActionTriggered", 16384),
+    ("editingDidBegin", 65536),
+    ("editingChanged", 131072),
+    ("editingDidEnd", 262144),
+    ("editingDidEndOnExit", 524288),
+];
 const LINE_BREAK_MODES: [(&str, i64); 6] = [("wordWrap", 0), ("characterWrap", 1), ("clip", 2), ("headTruncation", 3), ("tailTruncation", 4), ("middleTruncation", 5)];
 pub const RESIZE_FLAGS: [(&str, i64); 6] = [("widthSizable", 2), ("heightSizable", 16), ("flexibleMinX", 1), ("flexibleMaxX", 4), ("flexibleMinY", 8), ("flexibleMaxY", 32)];
 const BUTTON_STATES: [(&str, i64); 4] = [("normal", 0), ("highlighted", 1), ("disabled", 2), ("selected", 4)];
@@ -392,8 +409,8 @@ fn allowed_subs(shape: &str) -> &'static [&'static str] {
         "view" => &["frame", "autoresizingMask", "backgroundColor", "tintColor", "canvasLocation", "viewLayoutGuide", "subviews", "constraints", "userDefinedRuntimeAttributes", "connections"],
         "switch" => &["frame", "autoresizingMask", "onTintColor", "connections"],
         "slider" => &["frame", "autoresizingMask", "thumbTintColor", "connections", "constraints"],
-        "label" => &["frame", "fontDescription", "highlightedColor", "textColor", "canvasLocation", "userDefinedRuntimeAttributes", "constraints"],
-        "imageView" => &["frame", "constraints", "autoresizingMask", "tintColor", "userDefinedRuntimeAttributes"],
+        "label" => &["frame", "fontDescription", "highlightedColor", "textColor", "canvasLocation", "userDefinedRuntimeAttributes", "constraints", "connections"],
+        "imageView" => &["frame", "constraints", "autoresizingMask", "tintColor", "userDefinedRuntimeAttributes", "connections"],
         "placeholder" => &[],
         "tableViewCell" => &["frame", "autoresizingMask", "contentView", "connections", "canvasLocation", "userDefinedRuntimeAttributes"],
         "tableViewCellContentView" => &["frame", "autoresizingMask", "subviews", "constraints"],
@@ -404,8 +421,8 @@ fn allowed_subs(shape: &str) -> &'static [&'static str] {
         "collectionViewCellContentView" => &["frame", "autoresizingMask", "subviews", "constraints", "viewLayoutGuide"],
         "tableView" => &["frame", "autoresizingMask", "color", "sections", "prototypes", "connections", "rect"],
         "cell-label" => &["frame", "autoresizingMask", "fontDescription", "textColor", "highlightedColor"],
-        "stackView" => &["frame", "subviews", "autoresizingMask", "constraints", "userDefinedRuntimeAttributes"],
-        "textField" => &["frame", "autoresizingMask", "fontDescription", "textInputTraits", "constraints", "userDefinedRuntimeAttributes"],
+        "stackView" => &["frame", "subviews", "autoresizingMask", "constraints", "userDefinedRuntimeAttributes", "connections"],
+        "textField" => &["frame", "autoresizingMask", "fontDescription", "textInputTraits", "constraints", "userDefinedRuntimeAttributes", "connections"],
         "button" => &["frame", "autoresizingMask", "constraints", "fontDescription", "imageEdgeInsets", "contentEdgeInsets", "titleEdgeInsets", "tintColor", "normal", "highlighted", "disabled", "selected", "userDefinedRuntimeAttributes", "connections"],
         _ => &[],
     }
@@ -620,7 +637,7 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
         "label" => k.obj = build_label(b, el, where_, None, id_map)?.0,
         "imageView" => (k.obj, k.groups) = build_image_view(b, el, where_, id_map, res, in_cons)?,
         "stackView" => k = build_stack_view(b, el, where_, res, id_map)?,
-        "textField" => (k.obj, k.groups) = build_text_field(b, el, where_, id_map, in_cons)?,
+        "textField" => (k.obj, k.groups, k.outlets, k.events) = build_text_field(b, el, where_, id_map, in_cons)?,
         "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, id_map, in_cons)?,
         "view" => {
             let (o, decode, outlets, events, pairs) = build_view(b, el, where_, res, false, id_map)?;
@@ -795,12 +812,18 @@ fn content_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res
         match child.tag.as_str() {
             "label" => {
                 let role = roles.iter().find(|(id, _)| Some(*id) == cid).map(|(_, r)| *r);
-                kids.push(match role {
-                    Some(r) => cell_label(b, child, where_, res, r)?,
-                    None => build_label(b, child, where_, None, id_map)?.0,
-                });
-                if child.find("constraints").is_some() {
-                    refuse!("<label> with constraints not supported ({where_})");
+                match role {
+                    Some(r) => {
+                        kids.push(cell_label(b, child, where_, res, r)?);
+                        if child.find("constraints").is_some() {
+                            refuse!("<label> with constraints not supported ({where_})");
+                        }
+                    }
+                    None => {
+                        let (k, g) = build_label(b, child, where_, res, id_map)?;
+                        kids.push(k);
+                        tail.extend(g);
+                    }
                 }
                 pairs.extend(uda_pairs(child, *kids.last().unwrap()));
             }
@@ -1341,9 +1364,14 @@ pub fn constraints_block(
             b.add_i8(o, "NSSecondAttributeV2", attr_num(sa));
             b.add_i8(o, "NSSecondAttribute", num(ATTRIBUTES, margin_base(sa)).unwrap_or(0));
         }
-        if [Some(fa), c.get("secondAttribute")].iter().any(|a| a.is_some_and(|a| get(&MARGIN_V2, a).is_some())) {
-            refuse!("<constraint> margin attributes unverified in storyboard guide scenes ({where_})");
-        }
+        let off = |a: Option<&str>| match a {
+            Some("leadingMargin" | "topMargin") => 8.0,
+            Some("bottomMargin" | "trailingMargin") => -8.0,
+            _ => 0.0,
+        };
+        let (fo, so) = (off(Some(fa)), off(c.get("secondAttribute")));
+        let margin = fo != 0.0 || so != 0.0;
+        let legacy = so - fo;
         if c.get("symbolic") == Some("YES") {
             b.add_str(o, "NSSymbolicConstant", "NSSpace");
             b.add_bool(o, "NSShouldBeArchived", false);
@@ -1351,7 +1379,10 @@ pub fn constraints_block(
             let k = pf(Some(k))?;
             b.add_f64(o, "NSConstantV2", k);
             b.add_bool(o, "NSShouldBeArchived", false);
-            b.add_f64(o, "NSConstant", k);
+            b.add_f64(o, "NSConstant", if margin { k + legacy } else { k });
+        } else if margin {
+            b.add_bool(o, "NSShouldBeArchived", false);
+            b.add_f64(o, "NSConstant", legacy);
         } else {
             b.add_bool(o, "NSShouldBeArchived", false);
         }
@@ -1454,7 +1485,8 @@ fn does_not_translate(b: &mut B, o: usize, el: &El, in_cons: bool) {
     }
 }
 
-fn build_text_field(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, in_cons: bool) -> R<(usize, Vec<Vec<usize>>)> {
+#[allow(clippy::type_complexity)]
+fn build_text_field(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, in_cons: bool) -> R<(usize, Vec<Vec<usize>>, Vec<(usize, String, usize)>, Vec<Ev>)> {
     check_shape(el, where_, None)?;
     let cls = swift_class(&b.ctx, el);
     let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { "UITextField" });
@@ -1524,7 +1556,21 @@ fn build_text_field(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, in_cons:
         b.add_str(o, "UIClassName", &cls);
         b.add_str(o, "UIOriginalClassName", "UITextField");
     }
-    Ok((o, group))
+    let (mut outlets, mut events) = (vec![], vec![]);
+    if let Some(conns) = el.find("connections") {
+        for oc in conns.findall("outlet") {
+            let prop = oc.get("property").filter(|p| !p.is_empty());
+            let dst = oc.get("destination").and_then(|d| id_map.get(d).copied());
+            if let (Some(prop), Some(dst)) = (prop, dst) {
+                outlets.push((o, prop.to_string(), dst));
+            }
+        }
+        for ac in conns.findall("action") {
+            let sel = attr(ac, "selector", where_)?;
+            events.push([P::s(Some(sel)), P::s(Some(attr(ac, "destination", where_)?)), P::s(ac.get("eventType")), P::O(o)]);
+        }
+    }
+    Ok((o, group, outlets, events))
 }
 
 /// <button>: UIButton, or UIClassSwapper for a custom class. Returns (obj, constraint groups, events).
@@ -1876,6 +1922,7 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
     let (mut tops, mut proxies) = (vec![], vec![]);
     let mut main: Option<(usize, Vec<usize>)> = None;
     let (mut outlets, mut events, mut pairs) = (vec![], vec![], vec![]);
+    let mut root_ids: Ids = HashMap::new();
     for (i, el) in objects.kids.iter().enumerate() {
         let w = format!("{where_} object #{i}");
         if el.tag == "placeholder" {
@@ -1886,7 +1933,9 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
             }
             let p = b.proxy(ident);
             tops.push(p);
-            proxies.push((if ident == "IBFilesOwner" { "-1" } else { "-2" }, p));
+            let key = if ident == "IBFilesOwner" { "-1" } else { "-2" };
+            proxies.push((key, p));
+            root_ids.insert(key.to_string(), p);
             continue;
         }
         if main.is_some() {
@@ -1894,18 +1943,18 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
         }
         match el.tag.as_str() {
             "view" => {
-                let (o, decode, ol, ev, pr) = build_view(&mut b, el, &w, Some(&res), true, &mut HashMap::new())?;
+                let (o, decode, ol, ev, pr) = build_view(&mut b, el, &w, Some(&res), true, &mut root_ids)?;
                 main = Some((o, decode));
                 outlets = ol;
                 events = ev;
                 pairs = pr;
             }
             "label" => {
-                let o = build_label(&mut b, el, &w, None, &mut HashMap::new())?.0;
+                let o = build_label(&mut b, el, &w, None, &mut root_ids)?.0;
                 main = Some((o, vec![o]));
             }
             "tableViewCell" => {
-                let c = build_cell(&mut b, el, &w, Some(&res), &mut HashMap::new())?;
+                let c = build_cell(&mut b, el, &w, Some(&res), &mut root_ids)?;
                 main = Some((c.obj, c.decode));
                 outlets = c.outlets.into_iter().map(|(prop, dst)| (c.obj, prop, dst)).collect();
                 events = c.events;
@@ -1937,7 +1986,7 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
             b.add_str(c, "UILabel", &sel);
             b.add_ref(c, "UISource", src.obj()?);
             let d = match &dst {
-                P::S(Some(d)) => proxies.iter().find(|(k, _)| k == d).map(|(_, p)| *p),
+                P::S(Some(d)) => proxies.iter().find(|(k, _)| k == d).map(|(_, p)| *p).or_else(|| root_ids.get(d).copied()),
                 _ => None,
             };
             let Some(d) = d else { refuse!("{where_}: unparsable connection destination {}", dst.repr()) };

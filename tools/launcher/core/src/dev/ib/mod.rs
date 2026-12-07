@@ -947,10 +947,72 @@ pub(crate) fn strip_unsupported_sweetpad_design_tag(xml: &str, tag: &str) -> Str
     out
 }
 
+pub(crate) fn inject_sweetpad_system_color_fallback(xml: &str, name: &str) -> String {
+    let marker = format!(r#"<systemColor name="{name}""#);
+    if xml.contains(&marker) {
+        return xml.to_string();
+    }
+    let (r, g, b, a) = match name {
+        "systemBackgroundColor" => ("1", "1", "1", "1"),
+        "secondarySystemBackgroundColor" | "systemGroupedBackgroundColor" | "groupTableViewBackgroundColor" => {
+            ("0.94901960784313721", "0.94901960784313721", "0.96862745098039216", "1")
+        }
+        "tertiarySystemBackgroundColor" | "secondarySystemGroupedBackgroundColor" => ("1", "1", "1", "1"),
+        "tertiarySystemGroupedBackgroundColor" => ("0.94901960784313721", "0.94901960784313721", "0.96862745098039216", "1"),
+        "labelColor" | "darkTextColor" => ("0", "0", "0", "1"),
+        "secondaryLabelColor" => ("0.23529411764705882", "0.23529411764705882", "0.2627450980392157", "0.59999999999999998"),
+        "tertiaryLabelColor" | "placeholderTextColor" => {
+            ("0.23529411764705882", "0.23529411764705882", "0.2627450980392157", "0.29999999999999999")
+        }
+        "quaternaryLabelColor" => ("0.23529411764705882", "0.23529411764705882", "0.2627450980392157", "0.17999999999999999"),
+        "lightTextColor" => ("1", "1", "1", "0.59999999999999998"),
+        "separatorColor" => ("0.23529411764705882", "0.23529411764705882", "0.2627450980392157", "0.28999999999999998"),
+        "opaqueSeparatorColor" => ("0.77647058823529413", "0.77647058823529413", "0.78431372549019607", "1"),
+        "linkColor" | "systemBlueColor" => ("0", "0.47843137254901963", "1", "1"),
+        "systemRedColor" => ("1", "0.23137254901960785", "0.18823529411764706", "1"),
+        "systemGreenColor" => ("0.20392156862745098", "0.7803921568627451", "0.34901960784313724", "1"),
+        "systemOrangeColor" => ("1", "0.58431372549019611", "0", "1"),
+        "systemYellowColor" => ("1", "0.80000000000000004", "0", "1"),
+        "systemPinkColor" => ("1", "0.17647058823529413", "0.33333333333333331", "1"),
+        "systemPurpleColor" => ("0.68627450980392157", "0.32156862745098042", "0.87058823529411766", "1"),
+        "systemTealColor" => ("0.18823529411764706", "0.69019607843137254", "0.7803921568627451", "1"),
+        "systemIndigoColor" => ("0.34509803921568627", "0.33725490196078434", "0.83921568627450982", "1"),
+        "systemMintColor" => ("0", "0.7803921568627451", "0.74509803921568629", "1"),
+        "systemCyanColor" => ("0.19607843137254902", "0.67843137254901964", "0.90196078431372551", "1"),
+        "systemBrownColor" => ("0.63529411764705879", "0.51764705882352946", "0.36862745098039218", "1"),
+        "systemGrayColor" => ("0.55686274509803924", "0.55686274509803924", "0.57647058823529407", "1"),
+        "systemGray2Color" => ("0.68235294117647061", "0.68235294117647061", "0.69803921568627447", "1"),
+        "systemGray3Color" => ("0.7803921568627451", "0.7803921568627451", "0.80000000000000004", "1"),
+        "systemGray4Color" => ("0.81960784313725488", "0.81960784313725488", "0.83921568627450982", "1"),
+        "systemGray5Color" => ("0.89803921568627454", "0.89803921568627454", "0.91764705882352937", "1"),
+        "systemGray6Color" => ("0.94901960784313721", "0.94901960784313721", "0.96862745098039216", "1"),
+        _ => ("0.5", "0.5", "0.5", "1"),
+    };
+    let entry = format!(
+        "        <systemColor name=\"{name}\">\n            <color red=\"{r}\" green=\"{g}\" blue=\"{b}\" alpha=\"{a}\" colorSpace=\"custom\" customColorSpace=\"sRGB\"/>\n        </systemColor>\n"
+    );
+    if let Some(pos) = xml.rfind("</resources>") {
+        let mut out = String::with_capacity(xml.len() + entry.len());
+        out.push_str(&xml[..pos]);
+        out.push_str(&entry);
+        out.push_str(&xml[pos..]);
+        out
+    } else if let Some(pos) = xml.rfind("</document>") {
+        let block = format!("    <resources>\n{entry}    </resources>\n");
+        let mut out = String::with_capacity(xml.len() + block.len());
+        out.push_str(&xml[..pos]);
+        out.push_str(&block);
+        out.push_str(&xml[pos..]);
+        out
+    } else {
+        xml.to_string()
+    }
+}
+
 /// Retries a failed sweetpad xib/storyboard compile after stripping top-level `<barButtonItem>` objects,
 /// unresolved bar/nav/sub-element connection sources & destinations, and unsupported color spaces (e.g.
 /// `displayP3`), then re-injects real `UIBarButtonItem` / `UINavigationItem` objects into the output nib.
-fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String]) -> Option<i32> {
+fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String], initial_err: &str) -> Option<i32> {
     use std::os::unix::process::CommandExt;
     let (in_idx, out_path) = if let Some(pos) = argv.iter().position(|a| a == "--compile") {
         let out = argv.get(pos + 1)?;
@@ -984,6 +1046,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
     let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool \w+ yet").ok()?;
     let design_tag_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> in <[A-Za-z0-9_]+>[^'\n]*isn't something SweetPad's ibtool \w+ yet").ok()?;
+    let missing_sys_color_re = regex_lite::Regex::new(r"the system color ([A-Za-z0-9_]+) has no fallback in the document").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -1018,22 +1081,28 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
                 }
             }
         }
+        for cap in missing_sys_color_re.captures_iter(combined) {
+            let color = &cap[1];
+            let next = inject_sweetpad_system_color_fallback(cur, color);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
         found_any
     };
+
+    if strip_from_err(&mut stripped, initial_err) {
+        changed = true;
+    }
+    if !changed {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return None;
+    }
 
     let mut succeeded = false;
     let mut last_err = String::new();
     for _attempt in 0..32 {
-        if !changed {
-            // Probe once on original XML only if needed to discover missing connection IDs or unsupported color spaces.
-            let out = std::process::Command::new(real).arg0("ibtool").args(argv).output().ok()?;
-            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            if !strip_from_err(&mut stripped, &combined) {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return None;
-            }
-            changed = true;
-        }
         std::fs::write(&tmp, &stripped).ok()?;
         let out = std::process::Command::new(real).arg0("ibtool").args(&retry_argv).output().ok()?;
         if out.status.success() {
@@ -1103,15 +1172,19 @@ fn fallback(argv: &[String], err: &str) -> Option<i32> {
     let exec = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
     let sp = cands.into_iter().find(exec)?;
     eprintln!("warning: ibtool: {err}; compiled with sweetpad's ibtool instead (loads in UIKit, not byte-identical to Apple's ibtool)");
-    // sweetpad is one binary for its tools: it acts as the one argv[0] names
+    // sweetpad is one binary for its tools: it acts as the one argv[0] names.
+    // Capture output first so a recovered retry never emits stale `error:` lines to Swift Build.
     let real = std::fs::canonicalize(&sp).unwrap_or(sp);
-    let st = std::process::Command::new(&real).arg0("ibtool").args(argv).status().ok()?;
-    let code = st.code().unwrap_or_else(|| 256 - st.signal().unwrap_or(0)) & 0xff;
+    let out = std::process::Command::new(&real).arg0("ibtool").args(argv).output().ok()?;
+    let code = out.status.code().unwrap_or_else(|| 256 - out.status.signal().unwrap_or(0)) & 0xff;
     if code != 0 {
-        if let Some(rc) = retry_sweetpad_without_top_level_bar_button_items(&real, argv) {
+        let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if let Some(rc) = retry_sweetpad_without_top_level_bar_button_items(&real, argv, &combined) {
             return Some(rc);
         }
     }
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), &out.stdout);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
     Some(code)
 }
 

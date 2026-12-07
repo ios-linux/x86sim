@@ -507,8 +507,17 @@ fn textfield_clips_subviews_and_lenient_cosmetic_fallback() {
                     <rect key="frame" x="8" y="4" width="200" height="36"/>
                     <fontDescription key="fontDescription" type="system" pointSize="14"/>
                     <textInputTraits key="textInputTraits" autocapitalizationType="none"/>
+                    <connections>
+                        <outlet property="delegate" destination="-1" id="del-1"/>
+                        <action selector="textChanged:" destination="v-1" eventType="editingChanged" id="act-1"/>
+                    </connections>
                 </textField>
             </subviews>
+            <viewLayoutGuide key="safeArea" id="sa-1"/>
+            <constraints>
+                <constraint firstItem="tf-1" firstAttribute="leading" secondItem="v-1" secondAttribute="leadingMargin" constant="4" id="c-1"/>
+                <constraint firstItem="tf-1" firstAttribute="top" secondItem="sa-1" secondAttribute="top" id="c-2"/>
+            </constraints>
         </view>
     </objects>
 </document>"#;
@@ -516,9 +525,52 @@ fn textfield_clips_subviews_and_lenient_cosmetic_fallback() {
     std::fs::write(&tmp, xib).unwrap();
     // Strict mode still refuses unknown attributes.
     assert!(compile_xib(&ctx(None), tmp.to_str().unwrap()).is_err());
-    // Lenient fallback ignores cosmetic attributes and still encodes textField clipsSubviews.
+    // Lenient fallback ignores cosmetic attributes and still encodes textField clipsSubviews, connections, and margin constraints.
     let raw = with_lenient_shape(|| compile_xib(&ctx(None), tmp.to_str().unwrap())).expect("lenient xib should compile");
     let _ = std::fs::remove_file(&tmp);
     let arch = Archive::parse(&raw).unwrap();
     assert!(arch.keys.iter().any(|k| k == "UIClipsToBounds"));
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeOutletConnection").count(), 1);
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeEventConnection").count(), 1);
+}
+
+#[test]
+fn cell_label_constraints_and_system_color_fallback_injection() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <tableViewCell contentMode="scaleToFill" selectionStyle="default" indentationWidth="10" id="cell-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+            <autoresizingMask key="autoresizingMask"/>
+            <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" tableViewCell="cell-1" id="cv-1">
+                <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+                <autoresizingMask key="autoresizingMask"/>
+                <subviews>
+                    <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="Page 1" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="lbl-1">
+                        <rect key="frame" x="16" y="12" width="60" height="20"/>
+                        <constraints>
+                            <constraint firstAttribute="height" constant="20" id="c-h"/>
+                        </constraints>
+                        <fontDescription key="fontDescription" type="system" pointSize="15"/>
+                        <color key="textColor" systemColor="systemGrayColor"/>
+                        <nil key="highlightedColor"/>
+                    </label>
+                </subviews>
+            </tableViewCellContentView>
+        </tableViewCell>
+    </objects>
+</document>"#;
+    let injected = inject_sweetpad_system_color_fallback(xib, "systemGrayColor");
+    assert!(injected.contains(r#"<systemColor name="systemGrayColor">"#));
+    assert!(super::super::xmltree::parse(injected.as_bytes()).is_ok());
+
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-cell-lbl-{}.xib", std::process::id()));
+    std::fs::write(&tmp, &injected).unwrap();
+    let out = compile_xib(&ctx(None), tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    let raw = out.expect("tableViewCellContentView label with constraints and systemColor should compile natively");
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "NSLayoutConstraint"));
 }
