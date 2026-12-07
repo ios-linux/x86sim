@@ -214,6 +214,57 @@ extension Registry {
             try expect(img.hasPrefix("image "), d2)
             return d2
         })
+        // MARK: PhotosUI: PHPicker .compatible + loadFileRepresentation("public.image") + security-scoped copyItem
+        c.append(check("PhotosUI", "input-picker-file-compatible", timeout: 120) {
+            let wait = p25InputWait
+            guard wait > 0 else { return "no input (SDKCOV_INPUT_WAIT unset: no selection awaited)" }
+            final class D: NSObject, PHPickerViewControllerDelegate, @unchecked Sendable {
+                var results: [PHPickerResult]?
+                func picker(_ p: PHPickerViewController, didFinishPicking r: [PHPickerResult]) { results = r; p.dismiss(animated: false) }
+            }
+            let d = D()
+            let done = try await onMain { () throws -> () -> Void in
+                var cfg = PHPickerConfiguration()
+                cfg.selectionLimit = 1
+                cfg.filter = .any(of: [.images])
+                cfg.preferredAssetRepresentationMode = .compatible
+                let pk = PHPickerViewController(configuration: cfg); pk.delegate = d; pk.modalPresentationStyle = .fullScreen
+                let vc = UIViewController(); vc.view.backgroundColor = .white
+                let (_, close) = try p6Show(vc)
+                vc.present(pk, animated: false)
+                return close
+            }
+            defer { Task { @MainActor in done() } }
+            let picked = await p3Wait(wait + 20) { await onMain { d.results != nil } }
+            let res = await onMain { d.results ?? [] }
+            try expect(picked && res.count == 1, "picker results \(picked ? "\(res.count)" : "never")")
+            let p = res[0].itemProvider
+            let types = p.registeredTypeIdentifiers
+            let outcome = await withCheckedContinuation { (k: CheckedContinuation<String, Never>) in
+                p.loadFileRepresentation(forTypeIdentifier: "public.image") { url, err in
+                    if let err = err as NSError? {
+                        let u = (err.userInfo[NSUnderlyingErrorKey] as? NSError).map { " underlying=\($0.domain):\($0.code)(\($0.localizedDescription))" } ?? ""
+                        k.resume(returning: "load-error \(err.domain):\(err.code)(\(err.localizedDescription))\(u)")
+                        return
+                    }
+                    guard let src = url else { k.resume(returning: "load-error nil-url"); return }
+                    let scoped = src.startAccessingSecurityScopedResource()
+                    defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                    let dst = FileManager.default.temporaryDirectory.appendingPathComponent("p25-\(UUID().uuidString)-\(src.lastPathComponent)")
+                    do {
+                        try FileManager.default.copyItem(at: src, to: dst)
+                        let sz = (try? FileManager.default.attributesOfItem(atPath: dst.path)[.size] as? Int) ?? -1
+                        try? FileManager.default.removeItem(at: dst)
+                        k.resume(returning: "copied \(sz)B scoped=\(scoped) src=\(src.lastPathComponent)")
+                    } catch let ce as NSError {
+                        k.resume(returning: "copy-error \(ce.domain):\(ce.code)(\(ce.localizedDescription)) scoped=\(scoped) src=\(src.path)")
+                    }
+                }
+            }
+            let detail = "types=\(types.prefix(4)) \(outcome)"
+            try expect(outcome.hasPrefix("copied ") && !outcome.hasPrefix("copied 0B") && !outcome.hasPrefix("copied -1B"), detail)
+            return detail
+        })
         #endif
         // MARK: WidgetKit: the app's control placed in Control Center by the user (inputs.sh control's pre: Control
         // Center opened, +, Add a Control, search "sdkcov", the control; ref-mac.sh PRE= the same touches), then tapped

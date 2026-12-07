@@ -475,6 +475,12 @@ impl Boot {
         if inside.len() > 103 {
             warn!("Metal will be off in this phone: its GPU helper's socket path is {} bytes in the phone (more than 103): {inside}", inside.len());
         }
+        // On-disk binaries for cache-only frameworks hosting XPCServices/*.xpc (Metal, MediaConversionService,
+        // PhotoLibraryServicesCore, ImageIO, FileProviderResolver, DocumentManagerCore, FileBrowsingServices)
+        // so CFBundle / xpc_bundle can resolve their embedded XPC services on both Metal and non-Metal boots.
+        if let Err(e) = prep::extract_xpc_frameworks(&self.runtime, scratch) {
+            warn!("XPC frameworks: {e:#}; pipelines or embedded XPC services may not resolve");
+        }
         if !self.metal() {
             return None;
         }
@@ -492,10 +498,6 @@ impl Boot {
                 Some(_) => self.cfg.set("A64_MTLVK_SOCKET", sock(&w).to_string_lossy()),
                 None => info!("no mtlvk at {} after 30 s: starting this boot's own", w.display()),
             }
-        }
-        // On-disk Metal binary so xpc_bundle can find MTLCompilerService.xpc
-        if let Err(e) = prep::metal_framework(&self.runtime, scratch) {
-            warn!("Metal.framework: {e:#}; pipelines will not compile");
         }
         let bin = PathBuf::from(self.cfg.or("MTLVK", &self.cfg.var("X86SIM_MTLVK")));
         let shared = self.cfg.var("A64_MTLVK_SOCKET");
