@@ -39,7 +39,7 @@ struct State<'a> {
     legacy_guide_objs: Vec<usize>,
 }
 
-const DEVICE_SIZES: [(&str, (f64, f64)); 9] = [
+const DEVICE_SIZES: [(&str, (f64, f64)); 19] = [
     ("retina4", (320.0, 568.0)),
     ("retina4_0", (320.0, 480.0)),
     ("retina4_7", (375.0, 667.0)),
@@ -48,8 +48,30 @@ const DEVICE_SIZES: [(&str, (f64, f64)); 9] = [
     ("retina6_1", (414.0, 896.0)),
     ("retina6_3", (393.0, 852.0)),
     ("retina6_5", (414.0, 896.0)),
+    ("retina6_7", (428.0, 926.0)),
+    ("retina6_9", (440.0, 956.0)),
     ("retina6_12", (393.0, 852.0)),
+    ("ipad7_9", (744.0, 1133.0)),
+    ("ipad9_7", (768.0, 1024.0)),
+    ("ipad10_2", (810.0, 1080.0)),
+    ("ipad10_5", (834.0, 1112.0)),
+    ("ipad10_9", (820.0, 1180.0)),
+    ("ipad11_0", (834.0, 1194.0)),
+    ("ipad12_9", (1024.0, 1366.0)),
+    ("ipad13_0", (1032.0, 1376.0)),
 ];
+
+fn resolve_device_size(dev_el: Option<&El>, path: &str) -> R<Option<(f64, f64)>> {
+    let Some(d) = dev_el else { return Ok(None) };
+    let orient = d.get("orientation").unwrap_or("portrait");
+    if !matches!(orient, "portrait" | "landscape") {
+        refuse!("{path}: device {} unsupported", repr_dict(&d.attrs));
+    }
+    let Some((w, h)) = d.get("id").and_then(|i| get(&DEVICE_SIZES, i)) else {
+        refuse!("{path}: device {} unsupported", repr_dict(&d.attrs));
+    };
+    Ok(Some(if orient == "landscape" { (h, w) } else { (w, h) }))
+}
 const VC_ORIGINAL_CLASS: [(&str, &str); 3] = [("viewController", "UIViewController"), ("tableViewController", "UITableViewController"), ("collectionViewController", "UICollectionViewController")];
 const SPLIT_RELATIONSHIPS: [&str; 3] = ["masterViewController", "supplementaryViewController", "detailViewController"];
 const BLUR_MATERIALS: [(&str, (i64, i64, i64)); 1] = [("systemUltraThinMaterial", (6, 4, 1))];
@@ -1724,24 +1746,29 @@ struct TableData<'a> {
     subview_uda: Vec<(&'a El, usize)>,
 }
 
-fn table_view<'a>(b: &mut B<'a>, tv: &'a El, where_: &str, res: &'a Res, id_map: &mut Ids<'a>, device: Option<&str>) -> R<TableData<'a>> {
+fn table_view<'a>(b: &mut B<'a>, tv: &'a El, where_: &str, res: &'a Res, id_map: &mut Ids<'a>, device_size: Option<(f64, f64)>) -> R<TableData<'a>> {
     let unknown = tv.unknown_attrs(TABLE_ATTRS);
     if !unknown.is_empty() {
         refuse!("<tableView> has unsupported attribute(s) {} ({where_})", repr_list(&unknown));
     }
     let mode = attr(tv, "dataMode", where_)?.to_string();
-    if tv.get("style").unwrap_or("plain") != "insetGrouped" {
-        refuse!("<tableView> style={} not supported ({where_})", repr_opt(tv.get("style")));
-    }
-    if tv.get("separatorStyle").unwrap_or("default") != "default" {
-        refuse!("<tableView> separatorStyle={} not supported ({where_})", repr_opt(tv.get("separatorStyle")));
-    }
+    let (tv_style, ui_style) = match tv.get("style").unwrap_or("plain") {
+        "plain" => (0, 0),
+        "grouped" => (1, 1),
+        "insetGrouped" => (2, 1),
+        _ => refuse!("<tableView> style={} not supported ({where_})", repr_opt(tv.get("style"))),
+    };
+    let sep_style = match tv.get("separatorStyle").unwrap_or("default") {
+        "none" => 0,
+        "default" | "singleLine" => 1,
+        _ => refuse!("<tableView> separatorStyle={} not supported ({where_})", repr_opt(tv.get("separatorStyle"))),
+    };
     if let Some(x) = tv.kids.iter().find(|x| !["rect", "autoresizingMask", "color", "sections", "prototypes", "connections", "view"].contains(&x.tag.as_str())) {
         refuse!("<tableView> has unsupported <{}> ({where_})", x.tag);
     }
     let o = b.new_obj("UITableView");
     // the scroll-view base: a root table compiles at the full device size
-    let (bounds, c) = match device.and_then(|d| get(&DEVICE_SIZES, d)) {
+    let (bounds, c) = match device_size {
         Some((w, h)) => ([0.0, 0.0, w, h], [w / 2.0, h / 2.0]),
         None => bounds_center(tv)?,
     };
@@ -1786,7 +1813,7 @@ fn table_view<'a>(b: &mut B<'a>, tv: &'a El, where_: &str, res: &'a Res, id_map:
         b.add_bool(o, "UIAlwaysBounceVertical", false);
     }
     b.add_i8(o, "UIScrollViewContentInsetAdjustmentBehavior", 0);
-    for (k, v) in [("UITableViewStyle", 2), ("UIStyle", 1), ("UISeparatorStyle", 1), ("UISeparatorStyleIOS5AndLater", 1)] {
+    for (k, v) in [("UITableViewStyle", tv_style), ("UIStyle", ui_style), ("UISeparatorStyle", sep_style), ("UISeparatorStyleIOS5AndLater", sep_style)] {
         b.add_i8(o, k, v);
     }
     b.add_bool(o, "UIPrefetchingEnabled", false);
@@ -1987,7 +2014,7 @@ fn embedded_table_cell(ctx: &Ctx, cell_el: &El, where_: &str, res: &Res) -> R<Ve
 }
 
 /// A table view controller scene's view nib
-fn scene_table_view_nib(ctx: &Ctx, vc: &El, view: &El, where_: &str, res: &Res, device: Option<&str>) -> R<Vec<u8>> {
+fn scene_table_view_nib(ctx: &Ctx, vc: &El, view: &El, where_: &str, res: &Res, device_size: Option<(f64, f64)>) -> R<Vec<u8>> {
     let mut b = B::new(ctx);
     let root = b.new_obj("NSObject");
     let top = b.new_obj("NSArray");
@@ -1995,7 +2022,7 @@ fn scene_table_view_nib(ctx: &Ctx, vc: &El, view: &El, where_: &str, res: &Res, 
     let fr = b.proxy("IBFirstResponder");
     let up = b.proxy("UpstreamPlaceholder-1");
     let mut ids: Ids = HashMap::new();
-    let d = table_view(&mut b, view, where_, res, &mut ids, device)?;
+    let d = table_view(&mut b, view, where_, res, &mut ids, device_size)?;
     // decode: proxies, table, data source; a static table adds footer, sections, footer tail, swappers, subtrees, tails
     let mut tops = vec![fo, fr, up, d.tv];
     tops.extend(d.ds);
@@ -2127,13 +2154,7 @@ fn write_nib(dir: &str, name: &str, data: &[u8]) -> R<()> {
 
 pub fn compile(ctx: &mut Ctx, doc: &El, path: &str, dir: &str) -> R<String> {
     let res = xib::color_resources(doc, path)?;
-    let dev_el = doc.find("device");
-    let device = dev_el.and_then(|d| d.get("id"));
-    if let Some(d) = dev_el {
-        if d.get("orientation") != Some("portrait") || device.is_none_or(|i| get(&DEVICE_SIZES, i).is_none()) {
-            refuse!("{path}: device {} unsupported", repr_dict(&d.attrs));
-        }
-    }
+    let device_size = resolve_device_size(doc.find("device"), path)?;
     let scenes = doc.findall("scenes/scene");
     if scenes.is_empty() {
         refuse!("{path}: no scenes");
@@ -2220,8 +2241,8 @@ pub fn compile(ctx: &mut Ctx, doc: &El, path: &str, dir: &str) -> R<String> {
         let Some(vc_id) = id(vc) else { refuse!("{where_}: viewController has no id") };
         let view_nib = format!("{vc_id}-view-{}", view.get("id").unwrap());
         let varch = match view.tag.as_str() {
-            "tableView" => scene_table_view_nib(ctx, vc, view, &where_, &res, device.filter(|_| vc.find("simulatedNavigationBarMetrics").is_some()))?,
-            "view" | "collectionView" => scene_view_nib(ctx, vc, view, &where_, &res, device.and_then(|d| get(&DEVICE_SIZES, d)))?,
+            "tableView" => scene_table_view_nib(ctx, vc, view, &where_, &res, device_size.filter(|_| vc.find("simulatedNavigationBarMetrics").is_some()))?,
+            "view" | "collectionView" => scene_view_nib(ctx, vc, view, &where_, &res, device_size)?,
             t => refuse!("{where_}: unsupported view kind <{t}>"),
         };
         write_nib(&sbc, &view_nib, &varch)?;

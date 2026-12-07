@@ -156,9 +156,16 @@ pub fn passthrough(x: &Ctx) -> Result<Vec<String>> {
         out.push(format!("OTHER_SWIFT_FLAGS=-load-plugin-executable {}#SwiftUIMacros $(inherited)", oam.display()));
     }
     // Xcode's previews engine (XOJIT): a Debug app's code in <Name>.debug.dylib loaded by a stub executable, as Xcode
-    // 27 builds it (sweetpad asks for the older dynamic-replacement previews); off for optimized builds and archives
-    if !out.iter().any(|s| matches!(key(s).as_str(), "ENABLE_PREVIEWS" | "ENABLE_XOJIT_PREVIEWS")) {
-        out.extend(["ENABLE_XOJIT_PREVIEWS=YES".into(), "ENABLE_PREVIEWS=NO".into()]);
+    // 27 builds it (sweetpad asks for the older dynamic-replacement previews); off for optimized builds and archives.
+    // ld64.lld cannot yet link .debug.dylib alias symbols (kind 3) in app extensions, so disable debug dylibs when the
+    // project contains an app-extension target unless the caller explicitly asked for previews/debug dylibs.
+    if !out.iter().any(|s| matches!(key(s).as_str(), "ENABLE_PREVIEWS" | "ENABLE_XOJIT_PREVIEWS" | "ENABLE_DEBUG_DYLIB")) {
+        let has_appex = a.project_files().iter().any(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains("com.apple.product-type.app-extension")));
+        if has_appex {
+            out.extend(["ENABLE_DEBUG_DYLIB=NO".into(), "ENABLE_XOJIT_PREVIEWS=NO".into(), "ENABLE_PREVIEWS=NO".into()]);
+        } else {
+            out.extend(["ENABLE_XOJIT_PREVIEWS=YES".into(), "ENABLE_PREVIEWS=NO".into()]);
+        }
     }
     match (a.opt("-xcconfig"), std::env::var("XCODE_XCCONFIG_FILE").ok().filter(|v| !v.is_empty())) {
         (Some(c), _) => out.extend(["-xcconfig".into(), c.into()]),
@@ -353,9 +360,17 @@ pub fn build_with_retries(x: &mut Ctx, cmd: &[&str], before: Option<&dyn Fn()>) 
             say(&format!("raising deployment targets the SDK no longer supports (Xcode stops here; XCODEBUILD_STRICT=1 does too): {}", dt.join(" ")));
             more.extend(dt);
         }
-        if r.diags.contains("appintentsmetadataprocessor") && !extra.iter().any(|e| e == "LM_SKIP_METADATA_EXTRACTION=YES") {
+        if (r.diags.contains("appintentsmetadataprocessor")
+            || r.diags.contains("appintentsnltrainingprocessor")
+            || r.diags.contains("appintents-phrases.json"))
+            && !extra.iter().any(|e| e == "LM_SKIP_METADATA_EXTRACTION=YES")
+        {
             say("the Linux App Intents processor refused this project's App Intents (above); building without their metadata (LM_SKIP_METADATA_EXTRACTION=YES): the app runs, its App Shortcuts are not registered");
             more.push("LM_SKIP_METADATA_EXTRACTION=YES".into());
+        }
+        if r.diags.contains("support aliasing to symbols of kind 3") && !extra.iter().any(|e| e.starts_with("ENABLE_DEBUG_DYLIB=")) {
+            say("ld64.lld hit unsupported kind-3 alias symbols in a .debug.dylib target; retrying with ENABLE_DEBUG_DYLIB=NO");
+            more.extend(["ENABLE_DEBUG_DYLIB=NO".into(), "ENABLE_XOJIT_PREVIEWS=NO".into(), "ENABLE_PREVIEWS=NO".into()]);
         }
         // a Clang module a Swift package builds, needed by importers of the package's Swift modules further down the
         // graph: Xcode finds its generated module map there, Swift Build only for direct dependents
@@ -414,7 +429,7 @@ pub fn settings(x: &Ctx, target: Option<&str>) -> IndexMap<String, IndexMap<Stri
 /// -showBuildSettings [-json]
 pub fn show_build_settings(x: &Ctx) -> Result<i32> {
     let a = &x.a;
-    let targets = match settings_show(x, None)? {
+    let targets = match settings_show(x, a.opt("-target"))? {
         Ok(t) => t,
         Err(text) => {
             if text.contains("no target matched scheme") && a.flag("-skipUnavailableActions") {
