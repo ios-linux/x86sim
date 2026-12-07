@@ -87,6 +87,19 @@ static const uint32_t kAssertOwner[] = {0xd53bd068u, 0xb9401909u, 0xb940000au, 0
 };
 static const uint32_t kMainNp[] = {0xd53bd068u, 0xf94bf909u, 0xb4000089u, 0xf100053fu, 0x1a9f17e0u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u
 };
+// PR #74: voucher_mach_msg fast paths (45,227 SVC calls in Qualification L3; VOUCHER_MACH_MSG_STATE_UNCHANGED = ~0ul).
+// _voucher_mach_msg_revert(state): cmn x0, #1; b.ne 9f; ret; 9: svc #0; ret
+static const uint32_t kVoucherRevert[] = {
+    0xb100041fu, 0x54000041u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+};
+// _voucher_mach_msg_adopt(msg): ldr w8, [x0]; tst w8, #0x1f0000; b.ne 9f; mov x0, #-1; ret; 9: svc #0; ret
+static const uint32_t kVoucherAdopt[] = {
+    0xb9400008u, 0x7210111fu, 0x54000061u, 0x92800000u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+};
+// _voucher_mach_msg_clear(msg): ldr w8, [x0]; tst w8, #0x1f0000; b.ne 9f; ret; 9: svc #0; ret
+static const uint32_t kVoucherClear[] = {
+    0xb9400008u, 0x7210111fu, 0x54000041u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+};
 
 struct GuestFn { const char *name; const uint32_t *code; size_t n; };
 static const GuestFn kFns[] = {
@@ -107,6 +120,10 @@ static const GuestFn kFns[] = {
     {"_kdebug_is_enabled", kKdebugZero, sizeof kKdebugZero / 4},
     {"_os_unfair_lock_assert_owner", kAssertOwner, sizeof kAssertOwner / 4},
     {"_pthread_main_np", kMainNp, sizeof kMainNp / 4},
+    {"_voucher_mach_msg_revert", kVoucherRevert, sizeof kVoucherRevert / 4},
+    {"_voucher_mach_msg_adopt", kVoucherAdopt, sizeof kVoucherAdopt / 4},
+    {"_voucher_mach_msg_clear", kVoucherClear, sizeof kVoucherClear / 4},
+    {"_voucher_mach_msg_set", kKdebugZero, sizeof kKdebugZero / 4},
 };
 
 static const GuestFn *find(const std::string &n) {

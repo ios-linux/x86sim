@@ -107,8 +107,8 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //   0x18 RSB on
 //   0x17 Swift scan steps found per runtime
 //   0x15 Speed 20: lock-free exclusive monitor
-//   0x48 PR #73: inline x86-64 ObjC ARC entry blocks (retain/release/*ReturnValue) + guest rec_tryunlock4objc
-constexpr u64 kCodegenVersion = 0x00000048ull;
+//   0x49 PR #74: inline x86-64 platform memmove/memcpy/bzero, msgSend nil PopRSBHint, voucher/malloc_opt fast paths
+constexpr u64 kCodegenVersion = 0x00000049ull;
 // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
 // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
 // layout instead, see LoadPersistentCache).
@@ -349,6 +349,7 @@ void jitcache_prepare(const std::string &cache_path, const std::string &exe) {
               (u64)strict_monitor() << 19 | (u64)memcheck() << 20 |  // CNTFRQ and the Swift deadline patch are in the code
               (u64)device_conf_key_bits() << 21;  // code-shaping settings from <device>/translator.conf (host.cpp)
     if (!on("X86SIM_A64_INLINE_ARC", true)) g_build ^= (1ull << 31);
+    if (!on("X86SIM_A64_INLINE_MEM", true)) g_build ^= (1ull << 30);
     if (u32 ph = placement_load(g_dir)) {
         g_build |= (u64)ph << 32;
         if (getenv("X86SIM_A64_STATS")) logf("placement: %zu files, table %08x", g_place.size(), ph);

@@ -310,6 +310,9 @@ size_t emit_guest_code(const std::string &name, uint32_t *out, u32 slow_thunk); 
 constexpr u64 kStubBase = 0x2FFF00000ull, kStubSlot = 0x40000ull;
 u64 stub_code_hash();
 u64 stub_fixed_address(const char *install);  // 0: anywhere (X86SIM_A64_STUB_FIXED=0)
+u64 stub_platform_memmove();
+u64 stub_platform_memcpy();
+u64 stub_platform_bzero();
 void *gheap_thread_cache();  // Perf 16: this thread's gheap Cache (guest-code malloc fast paths)
 bool gheap_zeroes();
 void gheap_set_default_zone(u64 z);

@@ -140,6 +140,7 @@ const std::map<std::string, const void *> &guest_data() {
 }
 
 std::vector<StubLib> g_libs;
+u64 g_platform_memmove_pc = 0, g_platform_memcpy_pc = 0, g_platform_bzero_pc = 0;
 // Platforms 1: the dyld cache's platform (its header's platform field: 7 iOS, 8 tvOS, 9 watchOS simulator). dyld_sim
 // refuses a dylib built for another platform ("incompatible platform (have 'iOS-simulator', need 'tvOS-simulator')"),
 // so the stubs carry the cache's own. Set by cache_exports, which every stub's export list comes from.
@@ -288,6 +289,11 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
             data.push_back({name, it->second, true}); ndata++; continue;
         }
         u64 at = kCodeStart + code.size() * 4;
+        if (const u64 fbase = (install == "/usr/lib/system/libsystem_platform.dylib") ? stub_fixed_address(install.c_str()) : 0) {
+            if (name == "__platform_memmove") g_platform_memmove_pc = fbase + at;
+            else if (name == "__platform_memcpy") g_platform_memcpy_pc = fbase + at;
+            else if (name == "__platform_bzero") g_platform_bzero_pc = fbase + at;
+        }
         if (is_guest_code_export(name)) {
             const void *nat = dsym(name.c_str() + 1);  // slow path of guest-code fast paths
             uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, h_generic, nat) : 0);
@@ -398,6 +404,9 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
 }
 
 u64 stub_code_hash() { return g_stub_code_hash; }
+u64 stub_platform_memmove() { return g_platform_memmove_pc; }
+u64 stub_platform_memcpy() { return g_platform_memcpy_pc; }
+u64 stub_platform_bzero() { return g_platform_bzero_pc; }
 
 const char *stub_path_for_fd(int fd) {
     struct stat a, b;
