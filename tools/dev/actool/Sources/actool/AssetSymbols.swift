@@ -44,6 +44,18 @@ enum AssetSymbols {
         name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     }
 
+    private static let swiftKeywords: Set<String> = [
+        // Declarations
+        "associatedtype", "class", "deinit", "enum", "extension", "fileprivate", "func", "import",
+        "init", "inout", "internal", "let", "open", "operator", "private", "precedencegroup",
+        "protocol", "public", "rethrows", "static", "struct", "subscript", "typealias", "var",
+        // Statements
+        "break", "case", "catch", "continue", "default", "defer", "do", "else", "fallthrough",
+        "for", "guard", "if", "in", "repeat", "return", "switch", "throw", "where", "while",
+        // Expressions & types
+        "Any", "as", "await", "false", "is", "nil", "self", "Self", "super", "throws", "true", "try",
+    ]
+
     /// "Dot" -> "dot", "brand-blue" -> "brandBlue", "URL" -> "url".
     static func swiftName(_ name: String) -> String {
         let parts = words(name)
@@ -51,6 +63,11 @@ enum AssetSymbols {
         let head = first == first.uppercased() ? first.lowercased() : first.prefix(1).lowercased() + first.dropFirst()
         let name = head + parts.dropFirst().map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined()
         return name.first?.isNumber == true ? "_" + name : name
+    }
+
+    static func escapedSwiftName(_ name: String) -> String {
+        let ident = swiftName(name)
+        return swiftKeywords.contains(ident) ? "`\(ident)`" : ident
     }
 
     /// "Dot" -> "Dot", "brand-blue" -> "BrandBlue".
@@ -83,7 +100,7 @@ enum AssetSymbols {
             for asset in group {
                 let what = isColor ? "color" : "image"
                 out += "    /// The \"\(asset.name)\" asset catalog \(what) resource.\n"
-                out += "    static let \(swiftName(asset.name)) = DeveloperToolsSupport.\(kind)"
+                out += "    static let \(escapedSwiftName(asset.name)) = DeveloperToolsSupport.\(kind)"
                 out += "(name: \"\(asset.name)\", bundle: resourceBundle)\n\n"
             }
             out += "}\n\n"
