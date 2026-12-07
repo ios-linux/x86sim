@@ -33,9 +33,19 @@ namespace a64 {
 
 namespace {
 
-enum Slot : int { kHdrAt = 0, kPathAt = 1, kUnwind = 2, kGetSect = 3, kGetSeg = 4, kNumSlots = 5 };
+enum Slot : int {
+    kHdrAt = 0,
+    kPathAt = 1,
+    kUnwind = 2,
+    kGetSect = 3,
+    kGetSeg = 4,
+    kProgSdkAtLeast = 5,
+    kGetProgSdkVer = 6,
+    kNumSlots = 7,
+};
 constexpr u32 kSlotSvc[kNumSlots] = {
     kDyldApiHdrAtSvc, kDyldApiPathAtSvc, kDyldApiUnwindSvc, kDyldApiGetSectSvc, kDyldApiGetSegSvc,
+    kDyldApiProgSdkAtLeastSvc, kDyldApiGetProgSdkVerSvc,
 };
 constexpr const char *kSlotExport[kNumSlots] = {
     "_dyld_image_header_containing_address",
@@ -43,6 +53,8 @@ constexpr const char *kSlotExport[kNumSlots] = {
     "__dyld_find_unwind_sections",
     "_getsectiondata",
     "_getsegmentdata",
+    "_dyld_program_sdk_at_least",
+    "_dyld_get_program_sdk_version",
 };
 
 u64 g_entry[kNumSlots] = {};
@@ -161,6 +173,7 @@ struct ImageMeta {
     u32 ncmds = 0, sizeofcmds = 0;
     u64 dwarf_addr = 0, dwarf_len = 0;
     u64 unwind_addr = 0, unwind_len = 0;
+    u32 build_platform = 0, build_sdk = 0, build_ver_count = 0;
     std::vector<SegEntry> segs;
     std::vector<SectEntry> sects;
 };
@@ -248,10 +261,61 @@ std::shared_ptr<const ImageMeta> parse_image_meta(u64 mh) {
                 }
                 m->sects.push_back(sc);
             }
+        } else if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(build_version_command)) {
+            const auto *bv = (const build_version_command *)lc;
+            m->build_ver_count++;
+            if (m->build_ver_count == 1) {
+                m->build_platform = bv->platform;
+                m->build_sdk = bv->sdk;
+            }
         }
         off += lc->cmdsize;
     }
     return m;
+}
+
+// Apple dyld Platform::basePlatform() mapping for single-platform simulator binaries:
+// iOSSimulator(7)->iOS(2), tvOSSimulator(8)->tvOS(3), watchOSSimulator(9)->watchOS(4),
+// visionOSSimulator(12)->visionOS(11). Returns 0 for unknown/wildcard/Catalyst platforms so callers
+// fall back to guest libdyld.dylib (which handles dyld_*_os_versions version sets and zippered apps).
+u32 known_base_platform(u32 p) {
+    switch (p) {
+        case 1: return 1;            // macOS
+        case 2: case 7: return 2;    // iOS / iOS Simulator
+        case 3: case 8: return 3;    // tvOS / tvOS Simulator
+        case 4: case 9: return 4;    // watchOS / watchOS Simulator
+        case 11: case 12: return 11; // visionOS / visionOS Simulator
+        default: return 0;
+    }
+}
+
+struct MainSdkCache {
+    u32 platform = 0;
+    u32 base_platform = 0;
+    u32 sdk = 0;
+    bool valid = false;
+};
+
+MainSdkCache g_main_sdk{};
+std::once_flag g_main_sdk_once;
+
+const MainSdkCache &main_sdk_info() {
+    std::call_once(g_main_sdk_once, [] {
+        u64 gen = 0, arr_ptr = 0, main_mh = 0, dyld_mh = 0;
+        u32 count = 0;
+        a64_raw_image_entries(gen, count, arr_ptr, main_mh, dyld_mh);
+        if (!main_mh) return;
+        auto meta = parse_image_meta(main_mh);
+        if (!meta || meta->build_ver_count != 1 || meta->build_sdk == 0) return;
+        // Restrict fast-path to single-platform simulator executables (7/8/9/12).
+        const u32 p = meta->build_platform;
+        if (p != 7 && p != 8 && p != 9 && p != 12) return;
+        g_main_sdk.platform = p;
+        g_main_sdk.base_platform = known_base_platform(p);
+        g_main_sdk.sdk = meta->build_sdk;
+        g_main_sdk.valid = (g_main_sdk.base_platform != 0);
+    });
+    return g_main_sdk;
 }
 
 std::shared_ptr<const ImageMeta> meta_for_mh(u64 mh) {
@@ -467,6 +531,23 @@ void dyldapi_step(GuestThread &t, u32 swi) {
             }
             handled = true;
         }
+    } else if (slot == kProgSdkAtLeast) {
+        const auto &sdk = main_sdk_info();
+        if (sdk.valid) {
+            const u32 in_platform = (u32)(x0 & 0xffffffffu);
+            const u32 in_version = (u32)(x0 >> 32);
+            const u32 in_base = known_base_platform(in_platform);
+            if (in_base != 0) {
+                ret = (in_base == sdk.base_platform && sdk.sdk >= in_version) ? 1 : 0;
+                handled = true;
+            }
+        }
+    } else if (slot == kGetProgSdkVer) {
+        const auto &sdk = main_sdk_info();
+        if (sdk.valid) {
+            ret = sdk.sdk;
+            handled = true;
+        }
     }
 
     if (!handled) {
@@ -482,7 +563,8 @@ void dyldapi_step(GuestThread &t, u32 swi) {
         u64 gret = 0;
         g_armed[slot].store(false, std::memory_order_release);
         if (t.jit) t.jit->InvalidateCacheRange(g_entry[slot], 4);
-        if (slot == kHdrAt || slot == kPathAt) gret = t.call(g_entry[slot], {x0});
+        if (slot == kHdrAt || slot == kPathAt || slot == kProgSdkAtLeast) gret = t.call(g_entry[slot], {x0});
+        else if (slot == kGetProgSdkVer) gret = t.call(g_entry[slot], {});
         else if (slot == kUnwind) gret = t.call(g_entry[slot], {x0, (u64)&guw});
         else if (slot == kGetSect) gret = t.call(g_entry[slot], {x0, x1, x2, (u64)&gsize_buf});
         else if (slot == kGetSeg) gret = t.call(g_entry[slot], {x0, x1, (u64)&gsize_buf});
@@ -491,6 +573,8 @@ void dyldapi_step(GuestThread &t, u32 swi) {
         bool diff = false;
         if (slot == kUnwind) diff = ((gret & 1) != ret) || memcmp(&uw, &guw, sizeof uw) != 0;
         else if (slot == kGetSect || slot == kGetSeg) diff = (gret != ret) || (gsize_buf != out_size);
+        else if (slot == kProgSdkAtLeast) diff = ((gret & 1) != ret);
+        else if (slot == kGetProgSdkVer) diff = ((u32)gret != (u32)ret);
         else diff = (gret != ret);
         if (diff) {
             g_verify_mismatches.fetch_add(1, std::memory_order_relaxed);
@@ -514,12 +598,14 @@ void dyldapi_step(GuestThread &t, u32 swi) {
 
 void dyldapi_stats() {
     if (!stats_on() && mode() != 2) return;
-    logf("dyldapi stats: hdr=%llu/%llu path=%llu/%llu unwind=%llu/%llu sect=%llu/%llu seg=%llu/%llu rebuilds=%llu verify=%llu(bad=%llu)",
+    logf("dyldapi stats: hdr=%llu/%llu path=%llu/%llu unwind=%llu/%llu sect=%llu/%llu seg=%llu/%llu sdk_at_least=%llu/%llu sdk_ver=%llu/%llu rebuilds=%llu verify=%llu(bad=%llu)",
          (unsigned long long)g_hits[kHdrAt].load(), (unsigned long long)g_fallbacks[kHdrAt].load(),
          (unsigned long long)g_hits[kPathAt].load(), (unsigned long long)g_fallbacks[kPathAt].load(),
          (unsigned long long)g_hits[kUnwind].load(), (unsigned long long)g_fallbacks[kUnwind].load(),
          (unsigned long long)g_hits[kGetSect].load(), (unsigned long long)g_fallbacks[kGetSect].load(),
          (unsigned long long)g_hits[kGetSeg].load(), (unsigned long long)g_fallbacks[kGetSeg].load(),
+         (unsigned long long)g_hits[kProgSdkAtLeast].load(), (unsigned long long)g_fallbacks[kProgSdkAtLeast].load(),
+         (unsigned long long)g_hits[kGetProgSdkVer].load(), (unsigned long long)g_fallbacks[kGetProgSdkVer].load(),
          (unsigned long long)g_rebuilds.load(), (unsigned long long)g_verify_checks.load(),
          (unsigned long long)g_verify_mismatches.load());
 }

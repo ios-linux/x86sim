@@ -519,6 +519,14 @@ impl Boot {
             _ => {
                 mtlvk::stop(&m, Some(prefix));
                 if is_exec(&bin) {
+                    // Persist Mesa's compiled Vulkan/LLVM shader cache across warm boots and paired legs
+                    // so llvmpipe avoids multi-second cold shader compile stalls on every restart.
+                    if self.cfg.var("MESA_SHADER_CACHE_DIR").is_empty() && self.cfg.var("MESA_SHADER_CACHE_DISABLE") != "true" {
+                        let cache_dir = scratch.join("mesa-shader-cache");
+                        if std::fs::create_dir_all(&cache_dir).is_ok() {
+                            self.cfg.set("MESA_SHADER_CACHE_DIR", cache_dir.to_string_lossy());
+                        }
+                    }
                     mtlvk::start(&bin, &m, &self.cfg.pairs(), false);
                 }
             }

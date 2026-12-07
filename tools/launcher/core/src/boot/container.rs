@@ -66,11 +66,22 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
     // an earlier boot of this device (its 90 s AOT check, its watcher) outlived the stop and the launcher showed the
     // phone "starting" while one ran: those of this device end (not this process), with their children but an mtlvk
     let me = std::process::id();
+    let mut stopped_earlier_boot = false;
     for b in super::boots().into_iter().filter(|b| b.pid != me && proc::same_path(&b.device, dev)) {
+        stopped_earlier_boot = true;
         for c in Proc::all().filter(|c| c.ppid() == b.pid && c.comm() != "mtlvk") {
             proc::kill(c.0, libc::SIGTERM);
         }
         proc::kill(b.pid, libc::SIGTERM);
+    }
+    // Fast path for a virgin/already-stopped prefix: skip spawning `darling shutdown` and polling.
+    if pids.is_empty()
+        && !stopped_earlier_boot
+        && !prefix.join(".init.pid").exists()
+        && !prefix.join(".darlingserver.sock").exists()
+        && leftovers(prefix).is_empty()
+    {
+        return;
     }
     let _ = crate::devlife::run_within(Command::new(darling).arg("shutdown").env("DPREFIX", prefix).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()), Duration::from_secs(30));
     for i in 0..50 {

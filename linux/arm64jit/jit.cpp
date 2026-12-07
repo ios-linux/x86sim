@@ -1211,7 +1211,7 @@ void GuestThread::CallSVC(uint32_t swi) {
     if (swi == kAstcSvc) { astc_step(*this); return; }
     if (swi == kLzfseSvcA || swi == kLzfseSvcB) { lzfse_step(*this, swi == kLzfseSvcB); return; }
     if (swi >= kLzfseSvcDestroy && swi <= kLzfseSvcInit) { lzfse_stream_step(*this, swi); return; }
-    if (swi >= kDyldApiGetSegSvc && swi <= kDyldApiHdrAtSvc) { dyldapi_step(*this, swi); return; }
+    if ((swi >= kDyldApiGetSegSvc && swi <= kDyldApiHdrAtSvc) || swi == kDyldApiProgSdkAtLeastSvc || swi == kDyldApiGetProgSdkVerSvc) { dyldapi_step(*this, swi); return; }
     if (swi == kObjcExcThrowSvc) { objc_exc_step(*this); return; }
     if (swi == kBlWatchSvc) {  // X86SIM_A64_BLWATCH: the original b / bl at svc's address, logged and made
         const u64 site = pc0 - 4;
