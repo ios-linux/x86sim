@@ -1002,6 +1002,7 @@ GuestThread::GuestThread() {
         c.inline_pthread_mutex_trylock = stub_pthread_mutex_trylock();
     }
     native_objc_configure_jit(c);
+    inline_hooks_configure_jit(c);
     // Per-thread caches (X86SIM_A64_SHARED=0): a full cache is cleared, which also drops its block metadata (in
     // glibc malloc, ~3x the code). 16 MB bounds a thread at ~60 MB.
     c.code_cache_size = (getenv("X86SIM_A64_CODECACHE_MB") ? atoi(getenv("X86SIM_A64_CODECACHE_MB")) : 16) << 20;

@@ -321,6 +321,8 @@ u64 stub_platform_bzero();
 u64 stub_pthread_mutex_lock();
 u64 stub_pthread_mutex_unlock();
 u64 stub_pthread_mutex_trylock();
+void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind);
+void inline_hooks_configure_jit(Dynarmic::A64::UserConfig &c);
 void *gheap_thread_cache();  // Perf 16: this thread's gheap Cache (guest-code malloc fast paths)
 bool gheap_zeroes();
 void gheap_set_default_zone(u64 z);

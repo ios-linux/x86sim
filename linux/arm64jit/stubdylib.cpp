@@ -142,6 +142,29 @@ const std::map<std::string, const void *> &guest_data() {
 std::vector<StubLib> g_libs;
 u64 g_platform_memmove_pc = 0, g_platform_memcpy_pc = 0, g_platform_bzero_pc = 0;
 u64 g_pthread_mutex_lock_pc = 0, g_pthread_mutex_unlock_pc = 0, g_pthread_mutex_trylock_pc = 0;
+
+// PR #81: unified dynamic table of inline x86-64 hooks (os_unfair_lock + gheap malloc/free).
+constexpr size_t kMaxInlineHooks = 128;
+static Dynarmic::A64::UserConfig::InlineHookEntry g_inline_hooks[kMaxInlineHooks];
+static size_t g_inline_hook_count = 0;
+static std::mutex g_inline_hook_mu;
+
+void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind) {
+    if (!entry_pc || !slow_pc || kind == Dynarmic::A64::UserConfig::InlineHookKind::None) return;
+    std::lock_guard g(g_inline_hook_mu);
+    for (size_t i = 0; i < g_inline_hook_count; i++) {
+        if (g_inline_hooks[i].entry_pc == entry_pc) return;
+    }
+    if (g_inline_hook_count >= kMaxInlineHooks) return;
+    g_inline_hooks[g_inline_hook_count] = {entry_pc, slow_pc, kind};
+    __atomic_store_n(&g_inline_hook_count, g_inline_hook_count + 1, __ATOMIC_RELEASE);
+}
+
+void inline_hooks_configure_jit(Dynarmic::A64::UserConfig &c) {
+    if (getenv("X86SIM_A64_INLINE_ARC") && atoi(getenv("X86SIM_A64_INLINE_ARC")) == 0) return;
+    c.inline_hooks = g_inline_hooks;
+    c.inline_hook_count = &g_inline_hook_count;
+}
 // Platforms 1: the dyld cache's platform (its header's platform field: 7 iOS, 8 tvOS, 9 watchOS simulator). dyld_sim
 // refuses a dylib built for another platform ("incompatible platform (have 'iOS-simulator', need 'tvOS-simulator')"),
 // so the stubs carry the cache's own. Set by cache_exports, which every stub's export list comes from.
@@ -302,8 +325,25 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
         }
         if (is_guest_code_export(name)) {
             const void *nat = dsym(name.c_str() + 1);  // slow path of guest-code fast paths
-            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, h_generic, nat) : 0);
+            Handler gh = (name.find("trylock") != std::string::npos || name.find("tryunlock") != std::string::npos)
+                       ? h_generic_bool : h_generic;
+            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, gh, nat) : 0);
             code.insert(code.end(), buf, buf + n);
+            if (const u64 fbase = (install == "/usr/lib/system/libsystem_platform.dylib") ? stub_fixed_address(install.c_str()) : 0) {
+                using HK = Dynarmic::A64::UserConfig::InlineHookKind;
+                HK hk = HK::None;
+                if (name == "_os_unfair_lock_lock" || name == "_os_unfair_lock_lock_with_options") hk = HK::UnfairLock;
+                else if (name == "_os_unfair_lock_trylock") hk = HK::UnfairTrylock;
+                else if (name == "_os_unfair_lock_unlock") hk = HK::UnfairUnlock;
+                else if (name == "_os_unfair_lock_assert_owner") hk = HK::UnfairAssertOwner;
+                else if (name == "_os_unfair_recursive_lock_lock_with_options") hk = HK::RecLock;
+                else if (name == "_os_unfair_recursive_lock_trylock") hk = HK::RecTrylock;
+                else if (name == "_os_unfair_recursive_lock_unlock") hk = HK::RecUnlock;
+                else if (name == "_os_unfair_recursive_lock_tryunlock4objc") hk = HK::RecTryUnlock4Objc;
+                if (hk != HK::None && n >= 2) {
+                    inline_hook_register(fbase + at, fbase + at + (n - 2) * 4, hk);
+                }
+            }
             entries.push_back({name, 0, at}); nfunc++; continue;
         }
         int nfixed = 0; const char *native_name = nullptr;
