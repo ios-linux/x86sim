@@ -945,10 +945,21 @@ GuestThread::GuestThread() {
     // exit is reached on its own too): CPU and translation time within noise of off.
     // Translate 2 (2026-11-25): tiered translation: a block runs in dynarmic's small A64 interpreter (a64_interp.cpp:
     // integer code, loads/stores, branches) its first N times and is translated after that. Most of what a process
-    // translates while starting runs a few times. X86SIM_A64_INTERP=N (0: off). Default 2: an iPhone 18 Pro boot
-    // without the cache, SpringBoard's CPU 13.6 -> ~12.0 s (thresholds 1-3 alike, 8 worse: blocks that turn hot pay
-    // their interpreted runs first); with the AOT image almost nothing misses, so nothing changes there.
-    c.interpret_threshold = [] { const char *e = getenv("X86SIM_A64_INTERP"); return e ? (size_t)atoi(e) : (size_t)2; }();
+    // translates while starting runs a few times. X86SIM_A64_INTERP=N (0: off) overrides globally. Default 2 for
+    // daemons/system apps (preserves cold-boot speed); user .app/ bundles default to X86SIM_A64_INTERP_APP (default 1)
+    // to halve first-interaction burst warmup without hurting cold daemon boot.
+    c.interpret_threshold = [] {
+        if (const char *e = getenv("X86SIM_A64_INTERP")) return (size_t)std::max(0, atoi(e));
+        const char *exe = getenv("X86SIM_A64_EXE");
+        const bool user_app = exe && strstr(exe, ".app/") && !strstr(exe, ".appex/") &&
+                              strncmp(exe, "/System/", 8) != 0 && strncmp(exe, "/Applications/", 14) != 0 &&
+                              strncmp(exe, "/Library/", 9) != 0;
+        if (user_app) {
+            const char *ae = getenv("X86SIM_A64_INTERP_APP");
+            return ae ? (size_t)std::max(0, atoi(ae)) : (size_t)1;
+        }
+        return (size_t)2;
+    }();
     c.max_side_exits = [] { const char *e = getenv("X86SIM_A64_SIDE_EXITS"); return e ? (size_t)atoi(e) : (size_t)0; }();
     // Speed 17: guarded direct links for import stubs (X86SIM_A64_STUBLINK=0: off)
     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
