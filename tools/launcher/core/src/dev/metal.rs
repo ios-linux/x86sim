@@ -60,16 +60,42 @@ pub fn toolchain_dir() -> Option<PathBuf> {
 }
 
 /// Resolves the `darling` executable for running macOS x86_64 host tools.
+///
+/// Works even when invoked under a stripped environment (e.g. Swift Build's `env -i`
+/// where `X86SIM_ROOT`, `X86SIM_DARLING`, and `PATH` are cleared) by also checking
+/// `current_exe()`'s AppImage payload/data ancestors and `$XDG_DATA_HOME/x86sim`.
 pub(crate) fn darling_bin() -> Result<PathBuf> {
     if let Some(p) = var("X86SIM_DARLING").map(PathBuf::from).filter(|p| p.is_file()) {
         return Ok(p);
     }
-    for cand in [
-        repo_root().join("darling-prefix/bin/darling"),
-        PathBuf::from(crate::setup::OPT_DARLING).join("bin/darling"),
-        PathBuf::from("/usr/local/bin/darling"),
-        PathBuf::from("/usr/bin/darling"),
-    ] {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(p) = var("X86SIM_PREFIX").map(PathBuf::from) {
+        cands.push(p.join("bin/darling"));
+    }
+    let rr = repo_root();
+    cands.push(rr.join("darling-prefix/bin/darling"));
+    cands.push(rr.join("darling-userns/bin/darling"));
+    cands.push(rr.join("darling-nonroot/bin/darling"));
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(8) {
+            cands.push(anc.join("darling-prefix/bin/darling"));
+            cands.push(anc.join("darling-userns/bin/darling"));
+            cands.push(anc.join("darling-nonroot/bin/darling"));
+        }
+    }
+    if let Some(d) = var("X86SIM_DATA").map(PathBuf::from) {
+        cands.push(d.join("darling-prefix/bin/darling"));
+    }
+    if let Some(xdg) = var("XDG_DATA_HOME").map(PathBuf::from) {
+        cands.push(xdg.join("x86sim/darling-prefix/bin/darling"));
+    }
+    if let Some(home) = var("HOME").map(PathBuf::from) {
+        cands.push(home.join(".local/share/x86sim/darling-prefix/bin/darling"));
+    }
+    cands.push(PathBuf::from(crate::setup::OPT_DARLING).join("bin/darling"));
+    cands.push(PathBuf::from("/usr/local/bin/darling"));
+    cands.push(PathBuf::from("/usr/bin/darling"));
+    for cand in cands {
         if cand.is_file() {
             return Ok(cand);
         }
