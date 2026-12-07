@@ -1435,6 +1435,14 @@ pub fn uda_build(b: &mut B, el: &El, target: usize, res: Option<&Res>) -> R<Vec<
     for a in u.findall("userDefinedRuntimeAttribute") {
         let (t, kp) = (a.get("type"), a.get("keyPath"));
         let w = format!("userDefinedRuntimeAttribute {}", repr_opt(kp));
+        let unsupported = match t {
+            Some("color") | Some("number") | Some("boolean") | Some("string") => false,
+            Some("image") => a.get("catalog") != Some("system"),
+            _ => true,
+        };
+        if unsupported && super::lenient_shape() {
+            continue;
+        }
         let p = b.new_obj("UINibKeyValuePair");
         let v = match t {
             Some("color") => color_el(b, a.find("color[@key='value']"), &w, res)?,
@@ -1445,10 +1453,20 @@ pub fn uda_build(b: &mut B, el: &El, target: usize, res: Option<&Res>) -> R<Vec<
                 b.image_placeholder(attr(a, "value", &w)?)
             }
             Some("number") => {
-                let Some(iv) = a.find("integer[@key='value']") else { refuse!("{w}: number needs <integer>") };
-                let n = pi(Some(attr(iv, "value", &w)?))?;
                 let v = b.new_obj("NSNumber");
-                b.add_i8(v, "NS.intval", n);
+                if let Some(iv) = a.find("integer[@key='value']") {
+                    let n = pi(Some(attr(iv, "value", &w)?))?;
+                    b.add_int_fit(v, "NS.intval", n);
+                } else if let Some(rv) = a
+                    .find("real[@key='value']")
+                    .or_else(|| a.find("double[@key='value']"))
+                    .or_else(|| a.find("float[@key='value']"))
+                {
+                    let d = pf(Some(attr(rv, "value", &w)?))?;
+                    b.add_f64(v, "NS.dblval", d);
+                } else {
+                    refuse!("{w}: number needs <integer> or <real>");
+                }
                 v
             }
             Some("boolean") => {

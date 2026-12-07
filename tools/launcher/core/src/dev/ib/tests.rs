@@ -574,3 +574,57 @@ fn cell_label_constraints_and_system_color_fallback_injection() {
     let arch = Archive::parse(&raw).unwrap();
     assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "NSLayoutConstraint"));
 }
+
+#[test]
+fn uda_real_number_and_storyboard_top_level_scene_switch_strip() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <userDefinedRuntimeAttributes>
+                <userDefinedRuntimeAttribute type="number" keyPath="cornerRadius">
+                    <real key="value" value="4.5"/>
+                </userDefinedRuntimeAttribute>
+            </userDefinedRuntimeAttributes>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-uda-real-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let raw = compile_xib(&ctx(None), tmp.to_str().unwrap()).expect("UDRA <real> number should compile natively");
+    let _ = std::fs::remove_file(&tmp);
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.keys.iter().any(|k| k == "NS.dblval"));
+
+    let sb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <scenes>
+        <scene sceneID="sc-1">
+            <objects>
+                <viewController id="vc-1">
+                    <view key="view" id="v-root">
+                        <subviews>
+                            <switch id="sw-sub"/>
+                        </subviews>
+                    </view>
+                    <connections>
+                        <outlet property="detachedSwitch" destination="sw-top" id="out-1"/>
+                    </connections>
+                </viewController>
+                <switch opaque="NO" contentMode="scaleToFill" id="sw-top">
+                    <rect key="frame" x="0.0" y="0.0" width="51" height="31"/>
+                </switch>
+            </objects>
+        </scene>
+    </scenes>
+</document>"#;
+    let stripped = strip_unsupported_sweetpad_scene_object(sb, "switch");
+    assert!(!stripped.contains(r#"id="sw-top""#));
+    assert!(!stripped.contains(r#"destination="sw-top""#));
+    assert!(stripped.contains(r#"id="sw-sub""#));
+    assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
+}

@@ -947,6 +947,41 @@ pub(crate) fn strip_unsupported_sweetpad_design_tag(xml: &str, tag: &str) -> Str
     out
 }
 
+pub(crate) fn strip_unsupported_sweetpad_scene_object(xml: &str, tag: &str) -> String {
+    let Ok(doc) = super::xmltree::parse(xml.as_bytes()) else {
+        return xml.to_string();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for objects in doc.iter_tag("objects") {
+        for child in &objects.kids {
+            if child.tag == tag {
+                if let Some(id) = child.get("id").filter(|s| !s.is_empty()) {
+                    if !ids.iter().any(|x| x == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return xml.to_string();
+    }
+    let etag = regex_lite::escape(tag);
+    let mut out = xml.to_string();
+    for id in &ids {
+        let eid = regex_lite::escape(id);
+        if let Ok(sc) = regex_lite::Regex::new(&format!(r#"<{etag}\b[^>]*\bid="{eid}"[^>]*/\s*>"#)) {
+            out = sc.replace_all(&out, "").into_owned();
+        }
+        if let Ok(pair) = regex_lite::Regex::new(&format!(r#"(?s)<{etag}\b[^>]*\bid="{eid}"[^>]*>.*?</{etag}>"#)) {
+            out = pair.replace_all(&out, "").into_owned();
+        }
+        out = strip_connection_id(&out, id);
+        out = strip_element_connections(&out, id);
+    }
+    out
+}
+
 pub(crate) fn inject_sweetpad_system_color_fallback(xml: &str, name: &str) -> String {
     let marker = format!(r#"<systemColor name="{name}""#);
     if xml.contains(&marker) {
@@ -1047,6 +1082,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool \w+ yet").ok()?;
     let design_tag_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> in <[A-Za-z0-9_]+>[^'\n]*isn't something SweetPad's ibtool \w+ yet").ok()?;
     let missing_sys_color_re = regex_lite::Regex::new(r"the system color ([A-Za-z0-9_]+) has no fallback in the document").ok()?;
+    let unsupported_scene_obj_re = regex_lite::Regex::new(r"unsupported scene object <([A-Za-z0-9_]+)>").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -1084,6 +1120,14 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         for cap in missing_sys_color_re.captures_iter(combined) {
             let color = &cap[1];
             let next = inject_sweetpad_system_color_fallback(cur, color);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
+        for cap in unsupported_scene_obj_re.captures_iter(combined) {
+            let tag = &cap[1];
+            let next = strip_unsupported_sweetpad_scene_object(cur, tag);
             if next != *cur {
                 *cur = next;
                 found_any = true;
