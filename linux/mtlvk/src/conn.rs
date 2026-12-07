@@ -5178,6 +5178,7 @@ impl State {
         body: &[u8],
         dirty_bufs: &IdSet,
         min_pixels: u64,
+        dst_is_clear_zero: bool,
     ) -> Option<QuadBlitPlan> {
         let meta = self.rps_meta.get(&qstate.rps_id)?;
         if meta.quad_kind != QuadFastKind::TimgXcIsrc
@@ -5215,7 +5216,9 @@ impl State {
         let src_alpha = self.tex_alpha_state(src_id);
         let blend_ok = match meta.blend {
             RpsBlendKind::OpaqueOverwrite => true,
-            RpsBlendKind::PremulSrcOver => matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)),
+            RpsBlendKind::PremulSrcOver => {
+                dst_is_clear_zero || matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..))
+            }
             RpsBlendKind::Other => false,
         };
         if !blend_ok {
@@ -5277,37 +5280,45 @@ impl State {
             active_pass.pass_h,
             min_pixels,
         )?;
-        // Map any `OpaqueWithHole` from src coords into dst coords (only needed for `PremulSrcOver`).
-        let hole_dst = match (meta.blend, src_alpha) {
-            (RpsBlendKind::PremulSrcOver, TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)) => {
-                let rdx = src_origin[0] as i64 - dst_origin[0] as i64;
-                let rdy = src_origin[1] as i64 - dst_origin[1] as i64;
-                let dx0 = dst_origin[0] as i64;
-                let dy0 = dst_origin[1] as i64;
-                let dx1 = dx0 + extent[0] as i64;
-                let dy1 = dy0 + extent[1] as i64;
-                let dhx0 = (hx0 as i64 - rdx).clamp(dx0, dx1) as u32;
-                let dhy0 = (hy0 as i64 - rdy).clamp(dy0, dy1) as u32;
-                let dhx1 = (hx1 as i64 - rdx).clamp(dx0, dx1) as u32;
-                let dhy1 = (hy1 as i64 - rdy).clamp(dy0, dy1) as u32;
-                if dhx0 < dhx1 && dhy0 < dhy1 {
-                    let total_px = (extent[0] as u64).saturating_mul(extent[1] as u64);
-                    let hole_px = ((dhx1 - dhx0) as u64).saturating_mul((dhy1 - dhy0) as u64);
-                    if total_px.saturating_sub(hole_px) < min_pixels {
-                        return None;
+        // Map any `OpaqueWithHole` from src coords into dst coords (only needed for `PremulSrcOver`
+        // when dst is not freshly cleared to `(0, 0, 0, 0)`; over zero dst, PremulSrcOver == Copy).
+        let hole_dst = if dst_is_clear_zero {
+            None
+        } else {
+            match (meta.blend, src_alpha) {
+                (RpsBlendKind::PremulSrcOver, TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)) => {
+                    let rdx = src_origin[0] as i64 - dst_origin[0] as i64;
+                    let rdy = src_origin[1] as i64 - dst_origin[1] as i64;
+                    let dx0 = dst_origin[0] as i64;
+                    let dy0 = dst_origin[1] as i64;
+                    let dx1 = dx0 + extent[0] as i64;
+                    let dy1 = dy0 + extent[1] as i64;
+                    let dhx0 = (hx0 as i64 - rdx).clamp(dx0, dx1) as u32;
+                    let dhy0 = (hy0 as i64 - rdy).clamp(dy0, dy1) as u32;
+                    let dhx1 = (hx1 as i64 - rdx).clamp(dx0, dx1) as u32;
+                    let dhy1 = (hy1 as i64 - rdy).clamp(dy0, dy1) as u32;
+                    if dhx0 < dhx1 && dhy0 < dhy1 {
+                        let total_px = (extent[0] as u64).saturating_mul(extent[1] as u64);
+                        let hole_px = ((dhx1 - dhx0) as u64).saturating_mul((dhy1 - dhy0) as u64);
+                        if total_px.saturating_sub(hole_px) < min_pixels {
+                            return None;
+                        }
+                        Some((dhx0, dhy0, dhx1, dhy1))
+                    } else {
+                        None
                     }
-                    Some((dhx0, dhy0, dhx1, dhy1))
-                } else {
-                    None
                 }
+                _ => None,
             }
-            _ => None,
         };
         // Every pixel copied by the fast path (all of `D` when `Opaque`, or `D \ H` when
-        // `OpaqueWithHole` + `PremulSrcOver`) has `src_alpha == 1.0`. For `OpaqueOverwrite` on
-        // `NonOpaque`, pass `alpha_is_one = false` so `premultiply == 1` is safely rejected.
+        // `OpaqueWithHole` + `PremulSrcOver` over non-zero dst) has `src_alpha == 1.0`.
+        // When `dst_is_clear_zero` bypasses `NonOpaque` or an un-holed `OpaqueWithHole`, pass
+        // `alpha_is_one = false` so any `premultiply == 1` uniform is safely rejected.
         let copy_alpha_is_one = matches!(src_alpha, TexAlphaState::Opaque)
-            || (meta.blend == RpsBlendKind::PremulSrcOver && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..)));
+            || (!dst_is_clear_zero
+                && meta.blend == RpsBlendKind::PremulSrcOver
+                && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..)));
         if !self.check_quad_frag_uniforms(meta, qstate, copy_alpha_is_one, dirty_bufs) {
             return None;
         }
@@ -5391,9 +5402,19 @@ impl State {
             if kind == C_RE_DRAW_INDEXED {
                 let will_split = pass_opened && has_remaining_draws(cmds, k + 1, end_idx);
                 let min_pixels = if will_split { 131_072 } else { 65_536 };
-                if let Some(plan) =
-                    self.try_decode_1to1_blit(&qstate, active_pass, body, dirty_bufs, min_pixels)
-                {
+                let dst_is_clear_zero = !any_emitted
+                    && !pass_opened
+                    && pending_clear.is_some_and(|c| {
+                        c.red == 0.0 && c.green == 0.0 && c.blue == 0.0 && c.alpha == 0.0
+                    });
+                if let Some(plan) = self.try_decode_1to1_blit(
+                    &qstate,
+                    active_pass,
+                    body,
+                    dirty_bufs,
+                    min_pixels,
+                    dst_is_clear_zero,
+                ) {
                     let prior_pass_alpha = active_pass.pass_alpha;
                     if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
                         // Stage C optimal 1-RP ordering: render ONLY the tiny hole `H` first
@@ -5520,15 +5541,18 @@ impl State {
                     }
                     if plan.is_full_target {
                         active_pass.pass_alpha = if plan.src_alpha == TexAlphaState::Opaque
-                            || matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..))
+                            || (!dst_is_clear_zero && matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..)))
                         {
-                            // `hole_dst` was `None`, so the copied region had zero hole intersection.
+                            // `hole_dst` was `None` over non-zero dst, so the copied region had zero hole intersection.
                             TexAlphaState::Opaque
+                        } else if dst_is_clear_zero && plan.src_origin == plan.dst_origin {
+                            plan.src_alpha
                         } else {
                             TexAlphaState::NonOpaque
                         };
                     } else if prior_pass_alpha == TexAlphaState::Opaque
-                        && matches!(plan.src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..))
+                        && (plan.src_alpha == TexAlphaState::Opaque
+                            || (!dst_is_clear_zero && matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..))))
                     {
                         active_pass.pass_alpha = TexAlphaState::Opaque;
                     } else {

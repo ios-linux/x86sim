@@ -75,6 +75,25 @@ static void test_iosurf_shm_control_plane(void) {
 	assert(atomic_load_explicit(&slot->useCount, memory_order_acquire) == 0);
 
 	// Hash collision (sid + 4096) must leave older active surface untouched and return NULL.
+	assert(iosurf_shm_is_alive(tbl, 42));
+	assert(!iosurf_shm_is_alive(tbl, 9999));
+
+	// Bulk attachments SHM cache: empty -> scalar -> fallback.
+	IosurfBulkSnapshot bulk = {0};
+	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == slot);
+	assert(bulk.state == IOSURF_BULK_EMPTY && bulk.mask == 0);
+	iosurf_shm_set_bulk_scalar(slot, 8, IOSURF_VAL_UINT64, 3);
+	double gamma = 2.2;
+	uint64_t gbits = 0;
+	memcpy(&gbits, &gamma, sizeof gbits);
+	iosurf_shm_set_bulk_scalar(slot, 3, IOSURF_VAL_DOUBLE, gbits);
+	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == slot);
+	assert(bulk.state == IOSURF_BULK_SCALAR);
+	assert((bulk.mask & (1u << 8)) && bulk.kind[8] == IOSURF_VAL_UINT64 && bulk.val[8] == 3);
+	assert((bulk.mask & (1u << 3)) && bulk.kind[3] == IOSURF_VAL_DOUBLE && bulk.val[3] == gbits);
+	iosurf_shm_mark_bulk_fallback(slot);
+	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == NULL);
+
 	SurfaceState st2 = st;
 	st2.id = 42 + IOSURF_SHM_SLOTS;
 	assert(iosurf_shm_publish(tbl, st2.id, &st2, NULL, 0) == NULL);
@@ -83,6 +102,7 @@ static void test_iosurf_shm_control_plane(void) {
 
 	// Unpublish clears slot and allows reuse by colliding ID.
 	iosurf_shm_unpublish(slot);
+	assert(!iosurf_shm_is_alive(tbl, 42));
 	assert(iosurf_shm_read_snapshot(tbl, 42, &snap, -1, NULL, &seq) == NULL);
 	IosurfShmSlot* slot2 = iosurf_shm_publish(tbl, st2.id, &st2, NULL, 1);
 	assert(slot2 == slot);

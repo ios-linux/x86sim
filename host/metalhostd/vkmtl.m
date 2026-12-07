@@ -36,6 +36,8 @@
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
+#import <time.h>
+#include "iosurfaced_shm.h"
 #include "vkmtl_send.h"
 #include "vkmtl_cmd.h"
 
@@ -1854,8 +1856,6 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 // x86Sim: implicit IOSurface GPU sync (see host/iosurfaced: a Lock without kIOSurfaceLockAvoidSync waits until the
 // surface's count is 0). Every committed command buffer counts once for each IOSurface whose texture it uses, until
 // mtlvk reports it done: then a CPU reader in any process sees what the GPU wrote, as with Apple's driver.
-#define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
-#define IOSURF_PENDING_N 65536
 static _Atomic uint32_t* vk_pending(void) {
 	static _Atomic(uintptr_t) table;
 	uintptr_t cached = atomic_load_explicit(&table, memory_order_acquire);
@@ -2884,22 +2884,101 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	free(r);
 	return (id<MTLSamplerState>)s;
 }
-enum { VK_IOSURF_CACHE_MAX = 64, VK_IOSURF_TEX_CACHE_MAX = 8 };
+enum { VK_IOSURF_CACHE_MAX = 16, VK_IOSURF_TEX_CACHE_MAX = 8, VK_IOSURF_PIN_MAX = 6 };
+static const uint64_t VK_IOSURF_PIN_IDLE_NS = 2000000000ULL;
 typedef struct {
 	uint32_t sid;
+	uint32_t hits;
 	uint64_t lru;
+	uint64_t last_ns;
 	VKMTLBuffer* buf;
 	NSMutableArray* texs;
+	IOSurfaceRef pinned;
 } vk_iosurf_cache_entry;
 static vk_iosurf_cache_entry g_iosurf_cache[VK_IOSURF_CACHE_MAX];
 static uint64_t g_iosurf_lru_seq = 0;
+static int g_iosurf_pin_count = 0;
 static pthread_mutex_t g_iosurf_buf_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t vk_mono_ns(void) {
+	struct timespec ts = { 0, 0 };
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static const IosurfShmTable* vk_iosurf_shm_get(void) {
+	static _Atomic(uintptr_t) shm_ptr;
+	uintptr_t cached = atomic_load_explicit(&shm_ptr, memory_order_acquire);
+	if (cached) return (const IosurfShmTable*)cached;
+	static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&shm_lock);
+	cached = atomic_load_explicit(&shm_ptr, memory_order_relaxed);
+	if (!cached) {
+		int fd = open(IOSURF_SHM_PATH, O_RDONLY);
+		if (fd >= 0) {
+			struct stat st;
+			if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(IosurfShmTable)) {
+				void* m = mmap(NULL, sizeof(IosurfShmTable), PROT_READ, MAP_SHARED, fd, 0);
+				if (m != MAP_FAILED) {
+					const IosurfShmTable* tbl = (const IosurfShmTable*)m;
+					if (atomic_load_explicit(&tbl->magic, memory_order_acquire) == IOSURF_SHM_MAGIC
+						&& tbl->version == IOSURF_SHM_VERSION
+						&& tbl->slotCount == IOSURF_SHM_SLOTS) {
+						atomic_store_explicit(&shm_ptr, (uintptr_t)tbl, memory_order_release);
+						cached = (uintptr_t)tbl;
+					} else {
+						munmap(m, sizeof(IosurfShmTable));
+					}
+				}
+			}
+			close(fd);
+		}
+	}
+	pthread_mutex_unlock(&shm_lock);
+	return (const IosurfShmTable*)cached;
+}
 
 static vk_iosurf_cache_entry* vk_iosurf_find_locked(uint32_t sid) {
 	for (int i = 0; i < VK_IOSURF_CACHE_MAX; i++) {
 		if (g_iosurf_cache[i].buf && g_iosurf_cache[i].sid == sid) return &g_iosurf_cache[i];
 	}
 	return NULL;
+}
+
+typedef struct {
+	id objs[VK_IOSURF_CACHE_MAX * 2 + 4];
+	int n_objs;
+	IOSurfaceRef surfs[VK_IOSURF_CACHE_MAX + 2];
+	int n_surfs;
+} vk_iosurf_garbage;
+
+static void vk_iosurf_garbage_release(vk_iosurf_garbage* g) {
+	for (int i = 0; i < g->n_objs; i++) [g->objs[i] release];
+	for (int i = 0; i < g->n_surfs; i++) CFRelease(g->surfs[i]);
+	g->n_objs = 0;
+	g->n_surfs = 0;
+}
+
+static void vk_iosurf_sweep_locked(const IosurfShmTable* shm, uint64_t now_ns, uint32_t keep_sid, vk_iosurf_garbage* g) {
+	for (int i = 0; i < VK_IOSURF_CACHE_MAX; i++) {
+		vk_iosurf_cache_entry* e = &g_iosurf_cache[i];
+		if (!e->buf) continue;
+		if (e->pinned && e->sid != keep_sid && now_ns > e->last_ns && (now_ns - e->last_ns) >= VK_IOSURF_PIN_IDLE_NS) {
+			g->surfs[g->n_surfs++] = e->pinned;
+			e->pinned = NULL;
+			if (g_iosurf_pin_count > 0) g_iosurf_pin_count--;
+		}
+		if (!e->pinned && e->sid != keep_sid && shm && !iosurf_shm_is_alive(shm, e->sid)) {
+			if (e->texs) g->objs[g->n_objs++] = e->texs;
+			g->objs[g->n_objs++] = e->buf;
+			e->buf = nil;
+			e->texs = nil;
+			e->sid = 0;
+			e->hits = 0;
+			e->lru = 0;
+			e->last_ns = 0;
+		}
+	}
 }
 
 // x86Sim: stage 5
@@ -2922,28 +3001,41 @@ static vk_iosurf_cache_entry* vk_iosurf_find_locked(uint32_t sid) {
 	if (!base || !alloc) { VKLOG("IOSurface %u: no memory (emulated IOSurfaces are per-process: is iosurfaced running?)", sid); return nil; }
 	// Bounded LRU keyed by monotonic IOSurfaceGetID(s) (iosurfaced never recycles IDs) so transient IOSurfaceRef
 	// wrappers do not drop VKMTLBuffer/BrokerPlane between frames and trigger per-frame BUF_IMPORT + vkCreateImageView stalls.
+	// Broker-plane buffers are imported by memfd in mtlvk and never dereference metalhostd's VA, so remapping the same
+	// live sid at a different VA still hits the cached buffer and texture views without rebuilding them.
+	const IosurfShmTable* shm = vk_iosurf_shm_get();
+	uint64_t now_ns = vk_mono_ns();
 	VKMTLBuffer* b = nil;
+	vk_iosurf_garbage garbage = { .n_objs = 0, .n_surfs = 0 };
 	pthread_mutex_lock(&g_iosurf_buf_lock);
+	vk_iosurf_sweep_locked(shm, now_ns, sid, &garbage);
 	vk_iosurf_cache_entry* hit = vk_iosurf_find_locked(sid);
-	if (hit && hit->buf->_contents == base && hit->buf->_length == alloc && !hit->buf->_copied) {
+	if (hit && !hit->buf->_copied && hit->buf->_length == alloc && (hit->buf->_brokerPlane || hit->buf->_contents == base)) {
 		hit->lru = ++g_iosurf_lru_seq;
+		hit->last_ns = now_ns;
+		if (hit->hits < UINT32_MAX) hit->hits++;
+		if (!hit->pinned && hit->hits >= 2 && g_iosurf_pin_count < VK_IOSURF_PIN_MAX) {
+			hit->pinned = (IOSurfaceRef)CFRetain(s);
+			g_iosurf_pin_count++;
+		}
 		b = [hit->buf retain];
 	}
 	pthread_mutex_unlock(&g_iosurf_buf_lock);
+	vk_iosurf_garbage_release(&garbage);
 	if (!b) {
 		b = [[VKMTLBuffer alloc] initWithPointer:base length:alloc options:MTLResourceStorageModeShared owned:0];
 		if (!b) return nil;
 		if (b->_copied) {
 			VKLOG("IOSurface %u: mtlvk could not import its pages: the texture is a copy", sid);
 		} else {
-			VKMTLBuffer* old_buf = nil;
-			NSMutableArray* old_texs = nil;
-			VKMTLBuffer* dup_buf = nil;
 			pthread_mutex_lock(&g_iosurf_buf_lock);
+			vk_iosurf_sweep_locked(shm, now_ns, sid, &garbage);
 			vk_iosurf_cache_entry* slot = vk_iosurf_find_locked(sid);
-			if (slot && slot->buf->_contents == base && slot->buf->_length == alloc && !slot->buf->_copied) {
+			if (slot && !slot->buf->_copied && slot->buf->_length == alloc && (slot->buf->_brokerPlane || slot->buf->_contents == base)) {
 				slot->lru = ++g_iosurf_lru_seq;
-				dup_buf = b;
+				slot->last_ns = now_ns;
+				if (slot->hits < UINT32_MAX) slot->hits++;
+				garbage.objs[garbage.n_objs++] = b;
 				b = [slot->buf retain];
 			} else {
 				if (!slot) {
@@ -2953,17 +3045,22 @@ static vk_iosurf_cache_entry* vk_iosurf_find_locked(uint32_t sid) {
 						if (g_iosurf_cache[i].lru < slot->lru) slot = &g_iosurf_cache[i];
 					}
 				}
-				old_buf = slot->buf;
-				old_texs = slot->texs;
+				if (slot->texs) garbage.objs[garbage.n_objs++] = slot->texs;
+				if (slot->buf) garbage.objs[garbage.n_objs++] = slot->buf;
+				if (slot->pinned) {
+					garbage.surfs[garbage.n_surfs++] = slot->pinned;
+					slot->pinned = NULL;
+					if (g_iosurf_pin_count > 0) g_iosurf_pin_count--;
+				}
 				slot->sid = sid;
+				slot->hits = 1;
 				slot->lru = ++g_iosurf_lru_seq;
+				slot->last_ns = now_ns;
 				slot->buf = [b retain];
 				slot->texs = nil;
 			}
 			pthread_mutex_unlock(&g_iosurf_buf_lock);
-			[dup_buf release];
-			[old_texs release];
-			[old_buf release];
+			vk_iosurf_garbage_release(&garbage);
 		}
 	}
 	VKMTLTexture* t = nil;
