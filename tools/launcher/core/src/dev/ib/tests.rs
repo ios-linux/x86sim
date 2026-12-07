@@ -541,7 +541,7 @@ fn cell_label_constraints_and_system_color_fallback_injection() {
     <objects>
         <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
         <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
-        <tableViewCell contentMode="scaleToFill" selectionStyle="default" indentationWidth="10" id="cell-1">
+        <tableViewCell contentMode="scaleToFill" selectionStyle="default" indentationWidth="10" customClass="NCViewerPDFSearchCell" id="cell-1">
             <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
             <autoresizingMask key="autoresizingMask"/>
             <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" tableViewCell="cell-1" id="cv-1">
