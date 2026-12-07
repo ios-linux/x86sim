@@ -2810,7 +2810,7 @@ fn build_elision_pso_info(
     translator: &metal2vulkan::device::Device,
     pso_gen: u64,
 ) -> Option<ElisionPsoInfo> {
-    if desc.vertex.is_none() || desc.fragment.is_none() {
+    if desc.fragment.is_none() {
         return None;
     }
     let rp = translator.compile_render_pipeline(desc, &Budget::default()).ok()?;
