@@ -66,7 +66,9 @@ public enum CatalogMerge {
                         skipped.append("\(where_): .\(format) images are not supported by AssetKit")
                     } else {
                         try place(child, at: target)
-                        try keyBitmapsAtOneX(target)
+                        if try normalizeImageSet(target, where_: where_, skipped: &skipped) {
+                            try keyBitmapsAtOneX(target)
+                        }
                     }
                 case "colorset":
                     if try !copyColorSet(child, to: target) {
@@ -78,6 +80,7 @@ public enum CatalogMerge {
                     let name = child.deletingPathExtension().lastPathComponent
                     if name == appIcon || includeAllAppIcons || alternateAppIcons.contains(name) {
                         try place(child, at: target)
+                        _ = try normalizeImageSet(target, where_: where_, skipped: &skipped)
                     }
                     // Deselected icon sets drop silently, like Apple's.
                 case "icon":
@@ -139,14 +142,117 @@ public enum CatalogMerge {
             return properties as NSDictionary
         }
 
-        /// The first source file extension AssetKit cannot read (it reads PNG, JPEG, SVG and PDF).
+        /// The first source file extension AssetKit cannot read (it reads PNG, JPEG, SVG, PDF, HEIC/HEIF,
+        /// plus PSD/TIFF/WebP/GIF/BMP transcoded to PNG during staging).
         func unsupportedImageFormat(_ imageSet: URL) -> String? {
             guard let data = try? Data(contentsOf: imageSet.appendingPathComponent("Contents.json")),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let images = json["images"] as? [[String: Any]] else { return nil }
             return images.compactMap { ($0["filename"] as? String).map { URL(fileURLWithPath: $0).pathExtension.lowercased() } }
-                // HEIC/HEIF decode through libheif's heif-convert.
-                .first { !["png", "jpg", "jpeg", "svg", "pdf", "heic", "heif"].contains($0) }
+                // HEIC/HEIF decode through libheif's heif-convert; PSD/TIFF/WebP/GIF/BMP transcode to PNG in normalizeImageSet.
+                .first { !["png", "jpg", "jpeg", "svg", "pdf", "heic", "heif", "psd", "tif", "tiff", "webp", "gif", "bmp"].contains($0) }
+        }
+
+        /// Sniffs actual container magic bytes for every referenced image in a staged `.imageset` or `.appiconset`.
+        /// Fixes misnamed assets (e.g. a Photoshop PSD `8BPS` or JPEG saved with a `.png` extension, #74) by
+        /// re-keying native containers or transcoding to real PNG, and gracefully drops unreadable entries with
+        /// a per-asset diagnostic instead of crashing `swift-png` with SIGILL.
+        func normalizeImageSet(_ setDir: URL, where_: String, skipped: inout [String]) throws -> Bool {
+            let contentsURL = setDir.appendingPathComponent("Contents.json")
+            guard let raw = try? Data(contentsOf: contentsURL),
+                  var contents = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                  let images = contents["images"] as? [[String: Any]] else {
+                return true
+            }
+            var outImages: [[String: Any]] = []
+            var hadAnyFile = false
+            var keptAnyFile = false
+            var changed = false
+
+            for entry in images {
+                guard let filename = entry["filename"] as? String, !filename.isEmpty else {
+                    outImages.append(entry)
+                    continue
+                }
+                hadAnyFile = true
+                let fileURL = setDir.appendingPathComponent(filename)
+                guard fm.fileExists(atPath: fileURL.path) else {
+                    skipped.append("\(where_)/\(filename): referenced image file is missing")
+                    changed = true
+                    continue
+                }
+                let ext = fileURL.pathExtension.lowercased()
+                let actual = CatalogMerge.sniffImageContainer(at: fileURL)
+
+                let matchesNative: Bool = switch actual {
+                case .png: ext == "png"
+                case .jpeg: ext == "jpg" || ext == "jpeg"
+                case .heif: ext == "heic" || ext == "heif"
+                case .pdf: ext == "pdf"
+                case .svg: ext == "svg"
+                default: false
+                }
+                if matchesNative {
+                    outImages.append(entry)
+                    keptAnyFile = true
+                    continue
+                }
+
+                // Misnamed native AssetKit container (e.g. JPEG saved with a `.png` extension): rename staged copy.
+                if let nativeExt = actual.nativeAssetKitExtension {
+                    let stem = fileURL.deletingPathExtension().lastPathComponent
+                    var newName = "\(stem).\(nativeExt)"
+                    if fm.fileExists(atPath: setDir.appendingPathComponent(newName).path) {
+                        newName = "\(stem)-\(UUID().uuidString.prefix(8)).\(nativeExt)"
+                    }
+                    let newURL = setDir.appendingPathComponent(newName)
+                    try fm.moveItem(at: fileURL, to: newURL)
+                    var updated = entry
+                    updated["filename"] = newName
+                    outImages.append(updated)
+                    keptAnyFile = true
+                    changed = true
+                    continue
+                }
+
+                // Non-native container (e.g. Photoshop PSD `8BPS`, TIFF, WebP, GIF, BMP) or mismatched magic:
+                // attempt to transcode to real PNG; if that fails, drop only this representation with a warning.
+                let tmpPNG = setDir.appendingPathComponent(".transcode-\(UUID().uuidString).png")
+                if CatalogMerge.transcodeToPNG(from: fileURL, to: tmpPNG) {
+                    if ext == "png" {
+                        try fm.removeItem(at: fileURL)
+                        try fm.moveItem(at: tmpPNG, to: fileURL)
+                        outImages.append(entry)
+                    } else {
+                        let stem = fileURL.deletingPathExtension().lastPathComponent
+                        var newName = "\(stem).png"
+                        if fm.fileExists(atPath: setDir.appendingPathComponent(newName).path) {
+                            newName = "\(stem)-\(UUID().uuidString.prefix(8)).png"
+                        }
+                        try fm.removeItem(at: fileURL)
+                        try fm.moveItem(at: tmpPNG, to: setDir.appendingPathComponent(newName))
+                        var updated = entry
+                        updated["filename"] = newName
+                        outImages.append(updated)
+                        changed = true
+                    }
+                    keptAnyFile = true
+                } else {
+                    try? fm.removeItem(at: tmpPNG)
+                    skipped.append("\(where_)/\(filename): \(actual.label) container (claimed .\(ext)) could not be decoded or transcoded to PNG")
+                    changed = true
+                }
+            }
+
+            if hadAnyFile && !keptAnyFile {
+                try? fm.removeItem(at: setDir)
+                return false
+            }
+            if changed {
+                contents["images"] = outImages
+                try JSONSerialization.data(withJSONObject: contents).write(to: contentsURL)
+            }
+            return true
         }
 
         /// A bitmap entry with no scale (Xcode's "Single Scale" set) gets "1x", as Apple's actool keys it: AssetKit
@@ -268,5 +374,117 @@ public enum CatalogMerge {
     ) -> IconComposerCompiler.Input? {
         guard let appIcon else { return nil }
         return IconComposerCompiler.Input(name: appIcon, directory: icon, idioms: [])
+    }
+
+    private enum ImageContainer {
+        case png, jpeg, heif, pdf, svg, psd, tiff, webp, gif, bmp
+        case unknown([UInt8])
+
+        var nativeAssetKitExtension: String? {
+            switch self {
+            case .png: return "png"
+            case .jpeg: return "jpg"
+            case .heif: return "heic"
+            case .pdf: return "pdf"
+            case .svg: return "svg"
+            default: return nil
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .png: return "PNG"
+            case .jpeg: return "JPEG"
+            case .heif: return "HEIF/HEIC"
+            case .pdf: return "PDF"
+            case .svg: return "SVG"
+            case .psd: return "Photoshop PSD (8BPS)"
+            case .tiff: return "TIFF"
+            case .webp: return "WebP"
+            case .gif: return "GIF"
+            case .bmp: return "BMP"
+            case .unknown(let bytes):
+                let hex = bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+                return "unrecognized [\(hex)]"
+            }
+        }
+    }
+
+    private static func sniffImageContainer(at url: URL) -> ImageContainer {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return .unknown([]) }
+        defer { try? fh.close() }
+        let bytes = [UInt8](fh.readData(ofLength: 64))
+        if bytes.count >= 8 && bytes.prefix(8).elementsEqual([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return .png
+        }
+        if bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return .jpeg
+        }
+        if bytes.count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            return .heif
+        }
+        if bytes.count >= 5 && bytes.prefix(5).elementsEqual([0x25, 0x50, 0x44, 0x46, 0x2D]) {
+            return .pdf
+        }
+        if bytes.count >= 4 && bytes.prefix(4).elementsEqual([0x38, 0x42, 0x50, 0x53]) {
+            return .psd
+        }
+        if bytes.count >= 4 && (bytes.prefix(4).elementsEqual([0x49, 0x49, 0x2A, 0x00]) ||
+                                bytes.prefix(4).elementsEqual([0x4D, 0x4D, 0x00, 0x2A])) {
+            return .tiff
+        }
+        if bytes.count >= 12 && bytes.prefix(4).elementsEqual([0x52, 0x49, 0x46, 0x46]) &&
+           bytes[8..<12].elementsEqual([0x57, 0x45, 0x42, 0x50]) {
+            return .webp
+        }
+        if bytes.count >= 6 && (bytes.prefix(6).elementsEqual([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+                                bytes.prefix(6).elementsEqual([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) {
+            return .gif
+        }
+        if bytes.count >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D {
+            return .bmp
+        }
+        // Check SVG text header (stripping optional UTF-8 BOM and leading whitespace).
+        var textSlice = bytes[...]
+        if textSlice.count >= 3 && textSlice.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) {
+            textSlice = textSlice.dropFirst(3)
+        }
+        if let prefix = String(bytes: textSlice, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           prefix.hasPrefix("<svg") || prefix.hasPrefix("<?xml") || prefix.hasPrefix("<!doctype svg") || prefix.hasPrefix("<!--") {
+            return .svg
+        }
+        return .unknown(Array(bytes.prefix(8)))
+    }
+
+    private static func transcodeToPNG(from source: URL, to destination: URL) -> Bool {
+        let fm = FileManager.default
+        let pyScript = "import sys; from PIL import Image; Image.open(sys.argv[1]).convert('RGBA').save(sys.argv[2], 'PNG')"
+        let attempts: [(String, [String])] = [
+            ("/usr/bin/python3", ["-c", pyScript, source.path, destination.path]),
+            ("/usr/bin/env", ["python3", "-c", pyScript, source.path, destination.path]),
+            ("/usr/bin/magick", ["\(source.path)[0]", "png:\(destination.path)"]),
+            ("/usr/bin/convert", ["\(source.path)[0]", "png:\(destination.path)"]),
+        ]
+        for (exe, args) in attempts {
+            guard fm.isExecutableFile(atPath: exe) else { continue }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: exe)
+            proc.arguments = args
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0,
+                   case .png = sniffImageContainer(at: destination) {
+                    return true
+                }
+            } catch {
+                continue
+            }
+        }
+        return false
     }
 }
