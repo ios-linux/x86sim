@@ -70,6 +70,13 @@ static const uint32_t kQosDecode[] = {0x52800009u, 0x5280000au, 0x52a4400eu, 0xe
 // (sources tests/arm64/guestlibc/rec_{lock,unlock}.s); X86SIM_A64_GUEST_LOCKS=0 keeps them native too.
 static const uint32_t kRecLock[] = {0xd53bd068u, 0xb9401909u, 0x885ffc0au, 0x3500008au, 0x880b7c09u, 0x35ffffabu, 0xd65f03c0u, 0xd5033f5fu, 0x3200014cu, 0x6b09019fu, 0x540000a1u, 0xb940040du, 0x110005adu, 0xb900040du, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u};
 static const uint32_t kRecUnlock[] = {0xd53bd068u, 0xb9401909u, 0xb940040du, 0x3400010du, 0xb940000au, 0x3200014cu, 0x6b09019fu, 0x54000161u, 0x510005adu, 0xb900040du, 0xd65f03c0u, 0x885f7c0au, 0x6b09015fu, 0x54000081u, 0x880bfc1fu, 0x35ffff8bu, 0xd65f03c0u, 0xd5033f5fu, 0xd4000001u, 0xd65f03c0u};
+// PR #73: os_unfair_recursive_lock_tryunlock4objc (86K+ SVC calls from _objc_sync_exit_kind):
+// same uncontended fast path as kRecUnlock returning w0=1; waiters or non-owner go native (svc #0).
+static const uint32_t kRecTryUnlock4Objc[] = {
+    0xd53bd068u, 0xb9401909u, 0xb940040du, 0x3400012du, 0xb940000au, 0x3200014cu, 0x6b09019fu, 0x540001a1u,
+    0x510005adu, 0xb900040du, 0x52800020u, 0xd65f03c0u, 0x885f7c0au, 0x6b09015fu, 0x540000a1u, 0x880bfc1fu,
+    0x35ffff8bu, 0x52800020u, 0xd65f03c0u, 0xd5033f5fu, 0xd4000001u, 0xd65f03c0u,
+};
 
 // Perf 22: calls a SwiftUI navigation in Settings made natively ~10-35K times each: kdebug_trace/kdebug_is_enabled
 // (tracing is never on: 0), os_unfair_lock_assert_owner (owned: return), pthread_main_np (guest TSD slot 766 flag)
@@ -95,6 +102,7 @@ static const GuestFn kFns[] = {
     {"__pthread_qos_class_decode", kQosDecode, sizeof kQosDecode / 4},
     {"_os_unfair_recursive_lock_lock_with_options", kRecLock, sizeof kRecLock / 4},
     {"_os_unfair_recursive_lock_unlock", kRecUnlock, sizeof kRecUnlock / 4},
+    {"_os_unfair_recursive_lock_tryunlock4objc", kRecTryUnlock4Objc, sizeof kRecTryUnlock4Objc / 4},
     {"_kdebug_trace", kKdebugZero, sizeof kKdebugZero / 4},
     {"_kdebug_is_enabled", kKdebugZero, sizeof kKdebugZero / 4},
     {"_os_unfair_lock_assert_owner", kAssertOwner, sizeof kAssertOwner / 4},
