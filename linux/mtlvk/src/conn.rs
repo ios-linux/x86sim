@@ -498,6 +498,9 @@ struct Knobs {
     /// MTLVK_QUAD_BLIT_BYPASS: fold full-target opaque `Vfx/Xc` draws into `LoadAction::Clear` and
     /// bypass eligible 1:1 `VfxU10/TimgXc_Isrc` compositor quads via `copy_from_texture` (default true; "0" disables)
     quad_blit_bypass: bool,
+    /// MTLVK_SCOPED_RENDER_AREA: scope `VkRenderingInfo::renderArea` on Load-only render passes to
+    /// the proven union of draw/scissor rects (default true; "0" disables)
+    scoped_render_area: bool,
     /// MTLVK_QUAD_DIAG: 1-shot diagnostic logger for QuartzCore `VfxU10/TimgXc_Isrc` & `Vfx/Xc` draws
     quad_diag: bool,
     /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
@@ -525,6 +528,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let draw_stats = set("MTLVK_DRAW_STATS");
     let elide_empty_passes = elide_empty_passes_for(var("MTLVK_ELIDE_EMPTY_PASSES").as_deref());
     let quad_blit_bypass = quad_blit_bypass_for(var("MTLVK_QUAD_BLIT_BYPASS").as_deref());
+    let scoped_render_area = var("MTLVK_SCOPED_RENDER_AREA").as_deref() != Some("0");
     let quad_diag = set("MTLVK_QUAD_DIAG");
     let any_render_debug = log_passes
         || dump_dir.is_some()
@@ -550,6 +554,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         occlusion_hack: set("MTLVK_OCCLUSION_HACK"),
         elide_empty_passes,
         quad_blit_bypass,
+        scoped_render_area,
         quad_diag,
         any_render_debug,
     }
@@ -1122,6 +1127,9 @@ struct RpsMeta {
     frag_buf1: QuadFragBufCheck,
     /// True iff fragment `Buffer[2]` (`lod_bias`) is live in compiled `PipelineInterface`.
     frag_buf2_used: bool,
+    /// True iff static reflection verified QuartzCore `Vfx`/`VfxU10` vertex shader layout
+    /// (`Buffer[1]` stride-48 `float4 pos` at offset 0, `Buffer[2]` 4x4 matrix).
+    vfx_pos_stride48: bool,
 }
 
 fn classify_rps_meta_parts(
@@ -1162,13 +1170,6 @@ fn classify_rps_meta_parts(
                 && a.alpha_blend_operation == BlendOperation::Add
                 && a.source_alpha_blend_factor == BlendFactor::One
                 && a.destination_alpha_blend_factor == BlendFactor::OneMinusSourceAlpha;
-            let non_blend_color_src_alpha = !matches!(
-                a.source_alpha_blend_factor,
-                BlendFactor::BlendColor
-                    | BlendFactor::OneMinusBlendColor
-                    | BlendFactor::BlendAlpha
-                    | BlendFactor::OneMinusBlendAlpha
-            );
             let preserves = alpha_masked_out
                 || (a.blending_enabled
                     && ((a.alpha_blend_operation == BlendOperation::Max
@@ -1177,7 +1178,6 @@ fn classify_rps_meta_parts(
                             BlendFactor::One | BlendFactor::DestinationAlpha
                         ))
                         || (a.alpha_blend_operation == BlendOperation::Add
-                            && non_blend_color_src_alpha
                             && matches!(
                                 a.destination_alpha_blend_factor,
                                 BlendFactor::One | BlendFactor::DestinationAlpha
@@ -1189,7 +1189,12 @@ fn classify_rps_meta_parts(
                             )
                             && a.destination_alpha_blend_factor == BlendFactor::OneMinusSourceAlpha)
                         || (a.alpha_blend_operation == BlendOperation::ReverseSubtract
-                            && a.source_alpha_blend_factor == BlendFactor::Zero
+                            && matches!(
+                                a.source_alpha_blend_factor,
+                                BlendFactor::Zero
+                                    | BlendFactor::OneMinusDestinationAlpha
+                                    | BlendFactor::SourceAlphaSaturated
+                            )
                             && matches!(
                                 a.destination_alpha_blend_factor,
                                 BlendFactor::One | BlendFactor::DestinationAlpha
@@ -1226,6 +1231,7 @@ fn classify_rps_meta_parts(
         may_write_texture: true,
         frag_buf1: QuadFragBufCheck::Whole,
         frag_buf2_used: true,
+        vfx_pos_stride48: false,
     }
 }
 
@@ -1687,6 +1693,46 @@ fn compute_opaque_strips(
         n += 1;
     }
     (out, n)
+}
+
+/// Verifies that a QuartzCore `Vfx/*` or `VfxU10/*` pipeline's vertex stage reads only
+/// `Buffer[1]` (stride-48 vertices with `float4 pos` at offset 0) and `Buffer[2]` (4x4 matrix)
+/// (plus optional `Buffer[3]` UV scale on `VfxU10/*`), allowing conservative screen-space bbox
+/// computation for `Load`-only `VkRenderingInfo::renderArea` scoping.
+fn verify_vfx_vertex_bounds_reflection(names: &str, desc: &RenderPipelineDescriptor) -> bool {
+    let max_buf = if names.starts_with("Vfx/") {
+        2u32
+    } else if names.starts_with("VfxU10/") {
+        3u32
+    } else {
+        return false;
+    };
+    if let Some(vd) = &desc.vertex_descriptor {
+        if let Some(l1) = vd.layouts.get(&1) {
+            if l1.stride != Some(48) {
+                return false;
+            }
+        }
+    }
+    let Ok(refl) = desc.reflection(&Budget::default()) else {
+        return false;
+    };
+    let (mut saw_b1, mut saw_b2) = (false, false);
+    for b in refl.vertex_bindings().iter().filter(|b| b.is_used()) {
+        if b.binding_type() != BindingType::Buffer {
+            return false;
+        }
+        let idx = b.index();
+        if idx < 1 || idx > max_buf {
+            return false;
+        }
+        if idx == 1 {
+            saw_b1 = true;
+        } else if idx == 2 {
+            saw_b2 = true;
+        }
+    }
+    saw_b1 && saw_b2
 }
 
 /// Static shader reflection + compiler-proven live `PipelineInterface` guard executed once at
@@ -2199,6 +2245,114 @@ fn decode_1to1_blit_quad(
     ))
 }
 
+/// Computes a conservative screen-space pixel bounding box `[x0, y0, x1, y1]` (clipped to
+/// `[0..dst_w, 0..dst_h]` and optional `scissor`) for a verified QuartzCore `Vfx`/`VfxU10` draw
+/// (`Buffer[1]` stride-48 vertices with `float4 pos` at offset 0, `Buffer[2]` column-major 4x4
+/// matrix). Returns `None` if any vertex has non-unit `w`, `w_clip <= 1e-6`, out-of-bounds buffer,
+/// or non-finite coordinate.
+#[allow(clippy::too_many_arguments)]
+fn decode_vfx_draw_dst_rect(
+    vb: &[u8],
+    ib: Option<(&[u8], IndexType)>,
+    first_vertex: u32,
+    count: u32,
+    mat_bytes: &[u8],
+    vp: Viewport,
+    scissor: Option<(u32, u32, u32, u32)>,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if count == 0
+        || count > 1024
+        || dst_w == 0
+        || dst_h == 0
+        || mat_bytes.len() < 64
+        || !vp.origin_x.is_finite()
+        || !vp.origin_y.is_finite()
+        || !vp.width.is_finite()
+        || !vp.height.is_finite()
+        || vp.width <= 0.0
+        || vp.height <= 0.0
+    {
+        return None;
+    }
+    let mut m = [0.0f64; 16];
+    for (i, slot) in m.iter_mut().enumerate() {
+        let v = read_f32_le(mat_bytes, i * 4) as f64;
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..count {
+        let vi = match ib {
+            Some((ib_bytes, IndexType::UInt16)) => {
+                let off = (i as usize) * 2;
+                if off + 2 > ib_bytes.len() {
+                    return None;
+                }
+                u16::from_le_bytes([ib_bytes[off], ib_bytes[off + 1]]) as usize
+            }
+            Some((ib_bytes, IndexType::UInt32)) => {
+                let off = (i as usize) * 4;
+                if off + 4 > ib_bytes.len() {
+                    return None;
+                }
+                u32::from_le_bytes([
+                    ib_bytes[off],
+                    ib_bytes[off + 1],
+                    ib_bytes[off + 2],
+                    ib_bytes[off + 3],
+                ]) as usize
+            }
+            None => (first_vertex as usize).checked_add(i as usize)?,
+        };
+        let off = vi.checked_mul(48)?;
+        if off.checked_add(16)? > vb.len() {
+            return None;
+        }
+        let x = read_f32_le(vb, off) as f64;
+        let y = read_f32_le(vb, off + 4) as f64;
+        let z = read_f32_le(vb, off + 8) as f64;
+        let w = read_f32_le(vb, off + 12) as f64;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || w != 1.0 {
+            return None;
+        }
+        let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        let cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if !cx.is_finite() || !cy.is_finite() || !cw.is_finite() || cw <= 1e-6 {
+            return None;
+        }
+        let px = vp.origin_x + ((cx / cw) * 0.5 + 0.5) * vp.width;
+        let py = vp.origin_y + (0.5 - (cy / cw) * 0.5) * vp.height;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let (clip_x0, clip_y0, clip_x1, clip_y1) = match scissor {
+        Some((sx0, sy0, sx1, sy1)) => (
+            sx0.min(dst_w) as i64,
+            sy0.min(dst_h) as i64,
+            sx1.min(dst_w) as i64,
+            sy1.min(dst_h) as i64,
+        ),
+        None => (0i64, 0i64, dst_w as i64, dst_h as i64),
+    };
+    // 1-pixel conservative safety pad covers tie-breaking / subpixel AA edge rasterisation.
+    let x0 = ((min_x.floor() - 1.0) as i64).clamp(clip_x0, clip_x1);
+    let y0 = ((min_y.floor() - 1.0) as i64).clamp(clip_y0, clip_y1);
+    let x1 = ((max_x.ceil() + 1.0) as i64).clamp(clip_x0, clip_x1);
+    let y1 = ((max_y.ceil() + 1.0) as i64).clamp(clip_y0, clip_y1);
+    Some((x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+}
+
 #[inline]
 fn is_draw_cmd(kind: u32) -> bool {
     matches!(
@@ -2240,12 +2394,14 @@ enum BufSlot<'a> {
 
 /// Lightweight per-pass render state tracked for Stage B `Vfx/Xc` clear-fold and
 /// `VfxU10/TimgXc_Isrc` 1:1 blit bypass without heap allocation.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PassQuadState<'a> {
     rps_id: u64,
     rps_failed: bool,
     viewport: Option<Viewport>,
     multi_viewport: bool,
+    scissor: Option<(u32, u32, u32, u32)>,
+    multi_scissor: bool,
     cull: u32,
     fill: u32,
     dss: u64,
@@ -2676,6 +2832,8 @@ pub struct State {
     quad_blits_bypassed: Cell<u64>,
     quad_hole_blits_bypassed: Cell<u64>,
     quad_uniforms_rejected: Cell<u64>,
+    scoped_render_areas: Cell<u64>,
+    scoped_render_area_saved_px: Cell<u64>,
 }
 
 #[derive(Default)]
@@ -2789,14 +2947,16 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
             self.quad_clears_folded.get(),
             self.quad_blits_bypassed.get(),
             self.quad_hole_blits_bypassed.get(),
-            self.quad_uniforms_rejected.get()
+            self.quad_uniforms_rejected.get(),
+            self.scoped_render_areas.get(),
+            self.scoped_render_area_saved_px.get() as f64 / 1_000_000.0
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -2996,6 +3156,8 @@ impl State {
             quad_blits_bypassed: Cell::new(0),
             quad_hole_blits_bypassed: Cell::new(0),
             quad_uniforms_rejected: Cell::new(0),
+            scoped_render_areas: Cell::new(0),
+            scoped_render_area_saved_px: Cell::new(0),
         })
     }
 
@@ -4549,6 +4711,7 @@ impl State {
                 Ok((frag_buf1, frag_buf2_used)) => {
                     meta.frag_buf1 = frag_buf1;
                     meta.frag_buf2_used = frag_buf2_used;
+                    meta.vfx_pos_stride48 = true;
                     eprintln!(
                         "mtlvk: quad_fast verified conn{} pso={:#x} ({names}): frag_buf1={frag_buf1:?} frag_buf2_used={frag_buf2_used} may_write_tex={}",
                         self.conn, id, meta.may_write_texture
@@ -4562,26 +4725,31 @@ impl State {
                     meta.quad_kind = QuadFastKind::None;
                 }
             }
-        } else if meta.single_color_only && !meta.preserves_opaque_alpha {
-            static SKIA_QUAD_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            match classify_skia_pixel_quad(&desc) {
-                Ok(sq) => {
-                    meta.skia_quad = Some(sq);
-                    if SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                        eprintln!(
-                            "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
-                            self.conn, id
-                        );
+        } else {
+            if meta.single_color_only {
+                meta.vfx_pos_stride48 = verify_vfx_vertex_bounds_reflection(&names, &desc);
+            }
+            if meta.single_color_only && !meta.preserves_opaque_alpha {
+                static SKIA_QUAD_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                match classify_skia_pixel_quad(&desc) {
+                    Ok(sq) => {
+                        meta.skia_quad = Some(sq);
+                        if SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            eprintln!(
+                                "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
+                                self.conn, id
+                            );
+                        }
                     }
-                }
-                Err(reason) => {
-                    if desc.vertex_descriptor.is_some()
-                        && SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
-                    {
-                        eprintln!(
-                            "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
-                            self.conn, id
-                        );
+                    Err(reason) => {
+                        if desc.vertex_descriptor.is_some()
+                            && SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                        {
+                            eprintln!(
+                                "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
+                                self.conn, id
+                            );
+                        }
                     }
                 }
             }
@@ -5003,20 +5171,13 @@ impl State {
             && is_linear_unorm8_rgba_or_bgra(td.pixel_format)
     }
 
-    fn update_quad_state<'a>(
-        &self,
-        qstate: &mut PassQuadState<'a>,
-        active_pass: &mut ActivePass,
-        kind: u32,
-        body: &'a [u8],
-    ) {
+    fn update_quad_state_only<'a>(&self, qstate: &mut PassQuadState<'a>, kind: u32, body: &'a [u8]) {
         let mut c = Rd::new(body);
         match kind {
             C_RE_PIPELINE => {
                 let id = c.u64();
                 qstate.rps_id = id;
                 qstate.rps_failed = matches!(self.objs.get(&id), Some(Obj::RpsFailed));
-                active_pass.cur_rps = id;
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
@@ -5079,8 +5240,8 @@ impl State {
             }
             C_RE_SCISSOR => {
                 let (sx, sy, sw, sh) = (c.u64(), c.u64(), c.u64(), c.u64());
-                active_pass.multi_scissor = false;
-                active_pass.scissor = Some((
+                qstate.multi_scissor = false;
+                qstate.scissor = Some((
                     u32::try_from(sx).unwrap_or(u32::MAX),
                     u32::try_from(sy).unwrap_or(u32::MAX),
                     u32::try_from(sx.saturating_add(sw)).unwrap_or(u32::MAX),
@@ -5092,16 +5253,16 @@ impl State {
                 c.u32();
                 if n == 1 {
                     let (sx, sy, sw, sh) = (c.u64(), c.u64(), c.u64(), c.u64());
-                    active_pass.multi_scissor = false;
-                    active_pass.scissor = Some((
+                    qstate.multi_scissor = false;
+                    qstate.scissor = Some((
                         u32::try_from(sx).unwrap_or(u32::MAX),
                         u32::try_from(sy).unwrap_or(u32::MAX),
                         u32::try_from(sx.saturating_add(sw)).unwrap_or(u32::MAX),
                         u32::try_from(sy.saturating_add(sh)).unwrap_or(u32::MAX),
                     ));
                 } else {
-                    active_pass.multi_scissor = true;
-                    active_pass.scissor = None;
+                    qstate.multi_scissor = true;
+                    qstate.scissor = None;
                 }
             }
             C_RE_CULL => qstate.cull = c.u32(),
@@ -5109,6 +5270,155 @@ impl State {
             C_RE_DSS => qstate.dss = c.u64(),
             _ => {}
         }
+    }
+
+    fn update_quad_state<'a>(
+        &self,
+        qstate: &mut PassQuadState<'a>,
+        active_pass: &mut ActivePass,
+        kind: u32,
+        body: &'a [u8],
+    ) {
+        self.update_quad_state_only(qstate, kind, body);
+        match kind {
+            C_RE_PIPELINE => active_pass.cur_rps = qstate.rps_id,
+            C_RE_SCISSOR | C_RE_SCISSORS => {
+                active_pass.scissor = qstate.scissor;
+                active_pass.multi_scissor = qstate.multi_scissor;
+            }
+            _ => {}
+        }
+    }
+
+    /// Scans `cmds[start_k..end_idx]` for a `Load+Store` render pass and returns a conservative
+    /// `[x, y, width, height]` Vulkan `renderArea` strictly smaller than `pass_w x pass_h` iff
+    /// every draw in the range can be bounded by an explicit single scissor and/or verified
+    /// QuartzCore `Vfx`/`VfxU10` vertex geometry.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_load_render_area<'a>(
+        &self,
+        qstate: &PassQuadState<'a>,
+        cmds: &[(u32, &'a [u8])],
+        start_k: usize,
+        end_idx: usize,
+        pass_w: u32,
+        pass_h: u32,
+        dirty_bufs: &IdSet,
+    ) -> Option<[u32; 4]> {
+        if pass_w == 0 || pass_h == 0 {
+            return None;
+        }
+        let mut sim = *qstate;
+        let mut union: Option<(u32, u32, u32, u32)> = None;
+        for &(kind, body) in &cmds[start_k..end_idx] {
+            if !is_draw_cmd(kind) {
+                self.update_quad_state_only(&mut sim, kind, body);
+                continue;
+            }
+            if sim.rps_failed {
+                continue;
+            }
+            let scissor_bound = if !sim.multi_scissor {
+                sim.scissor.map(|(sx0, sy0, sx1, sy1)| {
+                    (sx0.min(pass_w), sy0.min(pass_h), sx1.min(pass_w), sy1.min(pass_h))
+                })
+            } else {
+                None
+            };
+            let vfx_bound = (|| -> Option<(u32, u32, u32, u32)> {
+                let meta = self.rps_meta.get(&sim.rps_id)?;
+                if !meta.vfx_pos_stride48 || sim.multi_viewport || sim.multi_scissor || sim.fill != 0 {
+                    return None;
+                }
+                let vp = sim.viewport.unwrap_or(Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: pass_w as f64,
+                    height: pass_h as f64,
+                    znear: 0.0,
+                    zfar: 1.0,
+                });
+                let vb = self.slot_bytes(sim.s0_bufs[1], dirty_bufs)?;
+                let mat = self.slot_bytes(sim.s0_bufs[2], dirty_bufs)?;
+                match kind {
+                    C_RE_DRAW_INDEXED => {
+                        let mut c = Rd::new(body);
+                        let (p, count, it, inst) = (c.u32(), c.u32(), c.u32(), c.u32());
+                        let (ib, off, base_vertex, base_inst) = (c.u64(), c.u64(), c.i32(), c.u32());
+                        if c.short || inst != 1 || base_vertex != 0 || base_inst != 0 {
+                            return None;
+                        }
+                        if !matches!(
+                            PrimitiveType::try_from(p).ok()?,
+                            PrimitiveType::Triangle | PrimitiveType::TriangleStrip
+                        ) {
+                            return None;
+                        }
+                        let it = IndexType::try_from(it).ok()?;
+                        let ib_bytes = self.host_buf_bytes(ib, off, dirty_bufs)?;
+                        decode_vfx_draw_dst_rect(
+                            vb,
+                            Some((ib_bytes, it)),
+                            0,
+                            count,
+                            mat,
+                            vp,
+                            sim.scissor,
+                            pass_w,
+                            pass_h,
+                        )
+                    }
+                    C_RE_DRAW => {
+                        let mut c = Rd::new(body);
+                        let (p, start, count, inst, base_inst) =
+                            (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+                        if c.short || inst != 1 || base_inst != 0 {
+                            return None;
+                        }
+                        if !matches!(
+                            PrimitiveType::try_from(p).ok()?,
+                            PrimitiveType::Triangle | PrimitiveType::TriangleStrip
+                        ) {
+                            return None;
+                        }
+                        decode_vfx_draw_dst_rect(
+                            vb, None, start, count, mat, vp, sim.scissor, pass_w, pass_h,
+                        )
+                    }
+                    _ => None,
+                }
+            })();
+            let draw_rect = match (vfx_bound, scissor_bound) {
+                (Some((vx0, vy0, vx1, vy1)), Some((sx0, sy0, sx1, sy1))) => {
+                    (vx0.max(sx0), vy0.max(sy0), vx1.min(sx1), vy1.min(sy1))
+                }
+                (Some(r), None) | (None, Some(r)) => r,
+                (None, None) => return None,
+            };
+            if draw_rect.0 < draw_rect.2 && draw_rect.1 < draw_rect.3 {
+                union = Some(match union {
+                    Some((ux0, uy0, ux1, uy1)) => (
+                        ux0.min(draw_rect.0),
+                        uy0.min(draw_rect.1),
+                        ux1.max(draw_rect.2),
+                        uy1.max(draw_rect.3),
+                    ),
+                    None => draw_rect,
+                });
+            }
+        }
+        let (x0, y0, x1, y1) = union?;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let full_px = (pass_w as u64).saturating_mul(pass_h as u64);
+        let scoped_px = (w as u64).saturating_mul(h as u64);
+        if scoped_px >= full_px {
+            return None;
+        }
+        Some([x0, y0, w, h])
     }
 
     fn try_decode_fullscreen_clear<'a>(
@@ -5421,7 +5731,27 @@ impl State {
                         // (folding any `pending_clear` in the same render pass!), then copy the
                         // up to 4 strictly disjoint opaque strips `D \ H` in one BlitCommandEncoder.
                         if !pass_opened {
-                            let mut re = Box::new(cb.render_command_encoder(pass).map_err(err("render encoder"))?);
+                            if KNOBS.scoped_render_area
+                                && pass.color_attachments[0].load_action == LoadAction::Load
+                            {
+                                let hw = hx1.saturating_sub(hx0);
+                                let hh = hy1.saturating_sub(hy0);
+                                let full_px =
+                                    (active_pass.pass_w as u64).saturating_mul(active_pass.pass_h as u64);
+                                let hole_px = (hw as u64).saturating_mul(hh as u64);
+                                if hw > 0 && hh > 0 && hole_px < full_px {
+                                    pass.render_area = Some([hx0, hy0, hw, hh]);
+                                    self.scoped_render_areas.set(self.scoped_render_areas.get() + 1);
+                                    self.scoped_render_area_saved_px.set(
+                                        self.scoped_render_area_saved_px
+                                            .get()
+                                            .saturating_add(full_px - hole_px),
+                                    );
+                                }
+                            }
+                            let re_res = cb.render_command_encoder(pass).map_err(err("render encoder"));
+                            pass.render_area = None;
+                            let mut re = Box::new(re_res?);
                             *rp_count += 1;
                             pass.color_attachments[0].load_action = LoadAction::Load;
                             active_pass.scissor = None;
@@ -5565,7 +5895,31 @@ impl State {
             // Step 3: regular draw — lazily open (or reopen) RenderCommandEncoder and replay
             // all prior non-draw state commands from this pass in exact order.
             if !pass_opened {
-                let mut re = Box::new(cb.render_command_encoder(pass).map_err(err("render encoder"))?);
+                if KNOBS.scoped_render_area && pass.color_attachments[0].load_action == LoadAction::Load {
+                    if let Some(ra) = self.compute_load_render_area(
+                        &qstate,
+                        cmds,
+                        k,
+                        end_idx,
+                        active_pass.pass_w,
+                        active_pass.pass_h,
+                        dirty_bufs,
+                    ) {
+                        let full_px =
+                            (active_pass.pass_w as u64).saturating_mul(active_pass.pass_h as u64);
+                        let scoped_px = (ra[2] as u64).saturating_mul(ra[3] as u64);
+                        pass.render_area = Some(ra);
+                        self.scoped_render_areas.set(self.scoped_render_areas.get() + 1);
+                        self.scoped_render_area_saved_px.set(
+                            self.scoped_render_area_saved_px
+                                .get()
+                                .saturating_add(full_px.saturating_sub(scoped_px)),
+                        );
+                    }
+                }
+                let re_res = cb.render_command_encoder(pass).map_err(err("render encoder"));
+                pass.render_area = None;
+                let mut re = Box::new(re_res?);
                 *rp_count += 1;
                 pending_clear = None;
                 pass.color_attachments[0].load_action = LoadAction::Load;
@@ -8796,10 +9150,17 @@ mod tests {
         dst_out.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
         assert!(!classify_rps_meta_parts(&[Some(dst_out)], false, 1, false, false, true, "Skia/DstOut").preserves_opaque_alpha);
 
+        // Fixed-point UNORM8 clamps blendConstants to [0, 1], so Add + Dst=One preserves dst_a=1.
         let mut blend_color_src = premul;
         blend_color_src.source_alpha_blend_factor = BlendFactor::BlendAlpha;
         blend_color_src.destination_alpha_blend_factor = BlendFactor::One;
-        assert!(!classify_rps_meta_parts(&[Some(blend_color_src)], false, 1, false, false, true, "Skia/BlendColor").preserves_opaque_alpha);
+        assert!(classify_rps_meta_parts(&[Some(blend_color_src)], false, 1, false, false, true, "Skia/BlendColor").preserves_opaque_alpha);
+
+        let mut rev_sub_1md = premul;
+        rev_sub_1md.alpha_blend_operation = BlendOperation::ReverseSubtract;
+        rev_sub_1md.source_alpha_blend_factor = BlendFactor::OneMinusDestinationAlpha;
+        rev_sub_1md.destination_alpha_blend_factor = BlendFactor::One;
+        assert!(classify_rps_meta_parts(&[Some(rev_sub_1md)], false, 1, false, false, true, "Skia/RevSub").preserves_opaque_alpha);
     }
 
     #[test]
@@ -8939,6 +9300,57 @@ mod tests {
         assert_eq!(do2, [4, 10, 0]);
         assert_eq!(ext2, [800, 1546, 1]);
         assert!(!full2);
+
+        // 3b. Conservative Vfx/VfxU10 draw bbox decoder for Load+Store render_area scoping
+        // (e.g., 256x128 home-indicator pill at (274, 1620) in an 804x1748 pass).
+        let vb_pill = pack_quad_vb([
+            ([274.0, 1620.0, 0.0, 1.0], [0.0, 0.0], IDENTITY_HALF4),
+            ([530.0, 1620.0, 0.0, 1.0], [1.0, 0.0], IDENTITY_HALF4),
+            ([530.0, 1748.0, 0.0, 1.0], [1.0, 1.0], IDENTITY_HALF4),
+            ([274.0, 1748.0, 0.0, 1.0], [0.0, 1.0], IDENTITY_HALF4),
+        ]);
+        let pill_rect = decode_vfx_draw_dst_rect(
+            &vb_pill,
+            Some((&ib16, IndexType::UInt16)),
+            0,
+            6,
+            &mat804,
+            vp804,
+            None,
+            804,
+            1748,
+        )
+        .expect("pill overlay quad must decode dst bbox");
+        assert_eq!(pill_rect, (272, 1618, 531, 1748));
+        // Scissor further clips the decoded bbox.
+        let pill_clipped = decode_vfx_draw_dst_rect(
+            &vb_pill,
+            Some((&ib16, IndexType::UInt16)),
+            0,
+            6,
+            &mat804,
+            vp804,
+            Some((280, 1630, 500, 1740)),
+            804,
+            1748,
+        )
+        .expect("scissored pill quad must clip");
+        assert_eq!(pill_clipped, (280, 1630, 500, 1740));
+        // Reject vertex behind camera (m[15] = 0 -> cw = 0).
+        let mut bad_mat = mat804.clone();
+        bad_mat[60..64].copy_from_slice(&0.0f32.to_le_bytes());
+        assert!(decode_vfx_draw_dst_rect(
+            &vb_pill,
+            Some((&ib16, IndexType::UInt16)),
+            0,
+            6,
+            &bad_mat,
+            vp804,
+            None,
+            804,
+            1748,
+        )
+        .is_none());
 
         // 4. Reject tinted quad (Dynamic Island black pill half4(0,0,0,1)), scaled quad, and small tile.
         let vb_tinted = pack_quad_vb([
