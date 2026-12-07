@@ -170,9 +170,18 @@ impl B<'_> {
         self.add(o, key, geom(nums));
     }
 
-    /// An int8 when it fits, else an int16 (golden event masks: 64 -> int8, 4096 -> int16)
+    /// An int8 when it fits, else int16 / int32 / int64 (golden event masks: 64 -> int8, 4096 -> int16)
     pub fn add_int_fit(&mut self, o: usize, key: &str, v: i64) {
-        self.add(o, key, if (-128..128).contains(&v) { Val::I8(v) } else { Val::I16(v) });
+        let val = if i8::try_from(v).is_ok() {
+            Val::I8(v)
+        } else if i16::try_from(v).is_ok() {
+            Val::I16(v)
+        } else if i32::try_from(v).is_ok() {
+            Val::I32(v)
+        } else {
+            Val::I64(v)
+        };
+        self.add(o, key, val);
     }
 
     /// The pooled NSString for a text
@@ -1022,9 +1031,16 @@ fn fallback(argv: &[String], err: &str) -> Option<i32> {
         return None;
     }
     // Swift Build runs build tasks with its own environment (no swiftbuild dir of its own): setup leaves a `sweetpad` link
-    // next to the SDK's ibtool wrappers
-    let mut cands: Vec<PathBuf> = super::tools::dirs(super::tools::Place::SdkPlatforms).into_iter().map(|d| d.join("sweetpad")).collect();
+    // next to the SDK's ibtool wrappers; also allow explicit X86SIM_SWEETPAD or PATH lookup for xtool/CI environments.
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(env_sp) = std::env::var_os("X86SIM_SWEETPAD").filter(|v| !v.is_empty()) {
+        cands.push(PathBuf::from(env_sp));
+    }
+    cands.extend(super::tools::dirs(super::tools::Place::SdkPlatforms).into_iter().map(|d| d.join("sweetpad")));
     cands.push(super::setup::swiftbuild::swiftbuild_dir().join("current/sweetpad"));
+    if let Some(p) = super::which("sweetpad") {
+        cands.push(p);
+    }
     let exec = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
     let sp = cands.into_iter().find(exec)?;
     eprintln!("warning: ibtool: {err}; compiled with sweetpad's ibtool instead (loads in UIKit, not byte-identical to Apple's ibtool)");

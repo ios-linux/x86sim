@@ -359,3 +359,53 @@ fn nav_bar_title_view_and_nested_bar_button_connections_stripped() {
     // And stripped XML must still parse cleanly.
     assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
 }
+
+#[test]
+fn custom_class_view_xib_with_tag_margins_safe_area_and_outlets() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES" useSafeAreas="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view tag="7" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" id="iN0-l3-epB" customClass="WMFEditorToolbarHighlightView" customModule="WMFComponents">
+            <rect key="frame" x="0.0" y="0.0" width="375" height="44"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <view contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" translatesAutoresizingMaskIntoConstraints="NO" id="3hx-Fi-vCv" userLabel="Content View">
+                    <rect key="frame" x="0.0" y="0.0" width="375" height="44"/>
+                    <subviews>
+                        <stackView opaque="NO" contentMode="scaleToFill" distribution="equalSpacing" alignment="center" translatesAutoresizingMaskIntoConstraints="NO" id="cO2-kj-WCI">
+                            <rect key="frame" x="16" y="0.0" width="343" height="44"/>
+                            <subviews>
+                                <view contentMode="scaleToFill" placeholderIntrinsicWidth="30" placeholderIntrinsicHeight="44" translatesAutoresizingMaskIntoConstraints="NO" id="r0e-89-g0a" userLabel="Bold Button" customClass="WMFEditorToolbarButton" customModule="WMFComponents">
+                                    <rect key="frame" x="0.0" y="0.0" width="30" height="44"/>
+                                    <color key="backgroundColor" systemColor="systemBackgroundColor"/>
+                                </view>
+                            </subviews>
+                        </stackView>
+                    </subviews>
+                    <viewLayoutGuide key="safeArea" id="lEp-pF-BVR"/>
+                    <constraints>
+                        <constraint firstItem="cO2-kj-WCI" firstAttribute="leading" secondItem="lEp-pF-BVR" secondAttribute="leading" id="opD-IG-i4S"/>
+                        <constraint firstItem="cO2-kj-WCI" firstAttribute="bottom" secondItem="lEp-pF-BVR" secondAttribute="bottom" id="k5K-7v-UrI"/>
+                    </constraints>
+                </view>
+            </subviews>
+            <color key="backgroundColor" red="1" green="1" blue="1" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+            <connections>
+                <outlet property="boldButton" destination="r0e-89-g0a" id="out-1"/>
+            </connections>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-view-test-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let out = compile_xib(&ctx(Some("WMFComponents")), tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    let raw = out.expect("custom-class view xib should compile natively");
+    let arch = Archive::parse(&raw).unwrap();
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIClassSwapper").count(), 2);
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeOutletConnection").count(), 1);
+    assert!(arch.keys.iter().any(|k| k == "UITag"));
+    assert!(arch.keys.iter().any(|k| k == "UIViewPreservesSuperviewMargins"));
+}

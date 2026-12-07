@@ -361,7 +361,7 @@ fn font_new(b: &mut B, fd: &El, where_: &str) -> R<usize> {
 
 fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
     let a = match shape {
-        "view" => "key contentMode id opaque clipsSubviews multipleTouchEnabled autoresizesSubviews translatesAutoresizingMaskIntoConstraints",
+        "view" => "key contentMode id opaque clipsSubviews multipleTouchEnabled autoresizesSubviews translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider preservesSuperviewLayoutMargins insetsLayoutMarginsFromSafeArea tag userLabel hidden userInteractionEnabled placeholderIntrinsicWidth placeholderIntrinsicHeight horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority ambiguous misplaced semanticContentAttribute",
         "label" => "contentMode id opaque userInteractionEnabled text textAlignment horizontalHuggingPriority verticalHuggingPriority translatesAutoresizingMaskIntoConstraints lineBreakMode baselineAdjustment adjustsFontSizeToFit adjustsFontForContentSizeCategory numberOfLines minimumScaleFactor adjustsLetterSpacingToFitWidth preferredMaxLayoutWidth horizontalCompressionResistancePriority verticalCompressionResistancePriority ambiguous customClass customModule customModuleProvider userLabel clipsSubviews minimumFontSize",
         "placeholder" => "placeholderIdentifier id userLabel customClass customModule customModuleProvider",
         "tableViewCell" => "clipsSubviews contentMode preservesSuperviewLayoutMargins selectionStyle accessoryType indentationWidth reuseIdentifier textLabel detailTextLabel style id customClass customModule customModuleProvider",
@@ -385,7 +385,7 @@ fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
 
 fn allowed_subs(shape: &str) -> &'static [&'static str] {
     match shape {
-        "view" => &["frame", "autoresizingMask", "backgroundColor", "canvasLocation", "viewLayoutGuide", "subviews", "constraints", "userDefinedRuntimeAttributes"],
+        "view" => &["frame", "autoresizingMask", "backgroundColor", "tintColor", "canvasLocation", "viewLayoutGuide", "subviews", "constraints", "userDefinedRuntimeAttributes", "connections"],
         "switch" => &["frame", "autoresizingMask", "onTintColor", "connections"],
         "slider" => &["frame", "autoresizingMask", "thumbTintColor", "connections", "constraints"],
         "label" => &["frame", "fontDescription", "highlightedColor", "textColor", "canvasLocation", "userDefinedRuntimeAttributes", "constraints"],
@@ -454,25 +454,28 @@ pub type Ids<'a> = HashMap<String, usize>;
 pub const NESTED: usize = usize::MAX;
 pub type Pairs<'a> = Vec<(&'a El, usize)>;
 
-/// What a subview returns: its object, constraint groups, events (selector, destination, event type, source),
-/// runtime-attribute pairs, deferred stack subtrees
+/// What a subview returns: its object, constraint groups, outlets (source, prop, dest), events (selector, destination,
+/// event type, source), runtime-attribute pairs, deferred stack subtrees
 pub struct Kid<'a> {
     pub obj: usize,
     pub groups: Vec<Vec<usize>>,
+    pub outlets: Vec<(usize, String, usize)>,
     pub events: Vec<Ev>,
     pub pairs: Pairs<'a>,
     pub deferred: Vec<Vec<usize>>,
 }
 
-/// A plain <view>. Returns (obj, decode list, events, pairs); the decode list follows Apple's xib order: the view, its
-/// direct subviews, its constraint group, each direct subview's group, then deferred stack-arranged subtrees.
-pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>, top: bool, id_map: &mut Ids<'a>) -> R<(usize, Vec<usize>, Vec<Ev>, Pairs<'a>)> {
+/// A <view> (UIView, or UIClassSwapper for a customClass). Returns (obj, decode list, outlets, events, pairs); the
+/// decode list follows Apple's xib order: the view, its direct subviews, its constraint group, each direct subview's
+/// group, then deferred stack-arranged subtrees.
+pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>, top: bool, id_map: &mut Ids<'a>) -> R<(usize, Vec<usize>, Vec<(usize, String, usize)>, Vec<Ev>, Pairs<'a>)> {
     check_shape(el, where_, None)?;
     let mode = attr(el, "contentMode", where_)?;
     if mode != "scaleToFill" {
         refuse!("<view> contentMode={} not supported ({where_})", repr_str(mode));
     }
-    let o = b.new_obj("UIView");
+    let cls = swift_class(&b.ctx, el);
+    let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { "UIView" });
     add_frame(b, o, el)?;
     let cons_el = el.find("constraints");
     let subs_el = el.find("subviews");
@@ -488,16 +491,36 @@ pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a R
     if el.get("opaque") != Some("NO") {
         b.add_bool(o, "UIOpaque", false);
     }
+    if let Some(h) = el.get("hidden") {
+        b.add_bool(o, "UIHidden", h != "YES");
+    }
+    if let Some(ui) = el.get("userInteractionEnabled") {
+        b.add_bool(o, "UIUserInteractionDisabled", ui != "NO");
+    }
+    if let Some(cs) = el.get("clipsSubviews") {
+        b.add_bool(o, "UIClipsToBounds", cs != "YES");
+    }
+    if let Some(tag) = el.get("tag") {
+        let v = pi(Some(tag))?;
+        if v != 0 {
+            b.add_int_fit(o, "UITag", v);
+        }
+    }
     b.add_bool(o, "UIAutoresizeSubviews", false);
     b.add_i8(o, "UIAutoresizingMask", autoresizing_mask(el, where_, if top { 18 } else { 36 })?);
+    if let Some(t) = el.find("color[@key='tintColor']") {
+        let c = color_el(b, Some(t), where_, res)?;
+        b.add_ref(o, "UITintColor", c);
+    }
     set_id(id_map, el, o);
     // a subview stores UIViewDoesNotTranslateAutoresizingMaskIntoConstraints only when it is in the constraint system
     let referenced = constraint_items(el);
-    let (mut kids, mut groups, mut events, mut pairs, mut deferred) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut kids, mut groups, mut outlets, mut events, mut pairs, mut deferred) = (vec![], vec![], vec![], vec![], vec![], vec![]);
     for child in subs_el.map(|s| &s.kids[..]).unwrap_or(&[]) {
         let k = build_subview(b, child, where_, res, id_map, &referenced)?;
         kids.push(k.obj);
         groups.extend(k.groups);
+        outlets.extend(k.outlets);
         events.extend(k.events);
         pairs.extend(k.pairs);
         deferred.extend(k.deferred);
@@ -516,28 +539,67 @@ pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a R
         };
         b.insert(o, bg_slot.unwrap_or(2), "UIBackgroundColor", Val::Ref(c));
     }
+    let mut guides: (Guides, Option<usize>) = (vec![], None);
+    let has_safe_guide = if let Some(g) = el.find("viewLayoutGuide[@key='safeArea']") {
+        let gid = g.get("id");
+        let referenced_guide = cons_el.is_some_and(|c| c.findall("constraint").iter().any(|c| c.get("firstItem") == gid || c.get("secondItem") == gid));
+        if referenced_guide {
+            guides.0.push((gid.map(String::from), o));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let own = if cons_el.is_some() {
-        let (arr, cons) = constraints_block(b, el, o, id_map, where_, None, None, None)?;
+        let (arr, cons) = constraints_block(b, el, o, id_map, where_, has_safe_guide.then_some(&mut guides), None, None)?;
         b.add_ref(o, "UIViewAutolayoutConstraints", arr);
         cons
     } else {
         vec![]
     };
+    if let Some(g) = guides.1 {
+        let garr = b.array("NSMutableArray", &[g]);
+        b.add_ref(o, "UIViewLayoutGuides", garr);
+    }
+    if el.has("preservesSuperviewLayoutMargins") {
+        b.add_bool(o, "UIViewPreservesSuperviewMargins", false);
+        b.add_i8(o, "UIViewPreservesSpecificSuperviewMargins", 15);
+    }
+    if el.has("insetsLayoutMarginsFromSafeArea") {
+        b.add_i8(o, "UIViewInsetsLayoutMarginsFromSafeArea", 0);
+    }
     let mut decode = vec![o];
     decode.extend(kids);
     decode.extend(own);
     groups.into_iter().chain(deferred).for_each(|g| decode.extend(g));
     view_tail(b, o);
+    if let Some(cls) = cls {
+        b.add_str(o, "UIClassName", &cls);
+        b.add_str(o, "UIOriginalClassName", "UIView");
+    }
+    if let Some(conns) = el.find("connections") {
+        for oc in conns.findall("outlet") {
+            let prop = oc.get("property").filter(|p| !p.is_empty());
+            let dst = oc.get("destination").and_then(|d| id_map.get(d).copied());
+            let (Some(prop), Some(dst)) = (prop, dst) else { refuse!("<view> unparsable outlet {} ({where_})", repr_dict(&oc.attrs)) };
+            outlets.push((o, prop.to_string(), dst));
+        }
+        for ac in conns.findall("action") {
+            events.push([P::s(ac.get("selector")), P::s(ac.get("destination")), P::s(ac.get("eventType")), P::O(o)]);
+        }
+    }
     let mut all = uda_pairs(el, o);
     all.extend(pairs);
-    Ok((o, decode, events, all))
+    Ok((o, decode, outlets, events, all))
 }
 
 /// One subview of a plain view or stack, by element kind
 pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>, id_map: &mut Ids<'a>, referenced: &[&str]) -> R<Kid<'a>> {
     let cid = el.get("id").filter(|i| !i.is_empty());
     let in_cons = cid.is_some_and(|c| referenced.contains(&c));
-    let mut k = Kid { obj: 0, groups: vec![], events: vec![], pairs: vec![], deferred: vec![] };
+    let mut k = Kid { obj: 0, groups: vec![], outlets: vec![], events: vec![], pairs: vec![], deferred: vec![] };
     match el.tag.as_str() {
         "label" => k.obj = build_label(b, el, where_, None)?.0,
         "imageView" => (k.obj, k.groups) = build_image_view(b, el, where_, id_map, res, in_cons)?,
@@ -550,10 +612,10 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
         }
         "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, in_cons)?,
         "view" => {
-            let (o, decode, events, pairs) = build_view(b, el, where_, res, false, &mut HashMap::new())?;
+            let (o, decode, outlets, events, pairs) = build_view(b, el, where_, res, false, id_map)?;
             // its decode list (grandkids, its constraints...) lands after this view's own group
             set_id(id_map, el, o);
-            return Ok(Kid { obj: o, groups: vec![decode[1..].to_vec()], events, pairs, deferred: vec![] });
+            return Ok(Kid { obj: o, groups: vec![decode[1..].to_vec()], outlets, events, pairs, deferred: vec![] });
         }
         t => refuse!("unsupported subview <{t}> ({where_})"),
     }
@@ -1499,14 +1561,31 @@ fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, in_cons: bo
     Ok((o, group, events))
 }
 
-/// <stackView>: UIStackView (horizontal, fill only)
+/// <stackView>: UIStackView
 fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>, id_map: &mut Ids<'a>) -> R<Kid<'a>> {
     check_shape(el, where_, None)?;
-    for (a, ok) in [("axis", "horizontal"), ("distribution", "fill"), ("alignment", "fill")] {
-        if let Some(v) = el.get(a).filter(|v| *v != ok) {
-            refuse!("<stackView> {a}={} not supported ({where_})", repr_str(v));
-        }
-    }
+    let axis = match el.get("axis").unwrap_or("horizontal") {
+        "horizontal" => 0,
+        "vertical" => 1,
+        v => refuse!("<stackView> axis={} not supported ({where_})", repr_str(v)),
+    };
+    let dist = match el.get("distribution").unwrap_or("fill") {
+        "fill" => 0,
+        "fillEqually" => 1,
+        "fillProportionally" => 2,
+        "equalSpacing" => 3,
+        "equalCentering" => 4,
+        v => refuse!("<stackView> distribution={} not supported ({where_})", repr_str(v)),
+    };
+    let align = match el.get("alignment").unwrap_or("fill") {
+        "fill" => 0,
+        "leading" | "top" => 1,
+        "firstBaseline" => 2,
+        "center" => 3,
+        "trailing" | "bottom" => 4,
+        "lastBaseline" => 5,
+        v => refuse!("<stackView> alignment={} not supported ({where_})", repr_str(v)),
+    };
     let o = b.new_obj("UIStackView");
     set_id(id_map, el, o);
     let subs = b.array("NSMutableArray", &[]);
@@ -1520,7 +1599,7 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
     }
     b.add_geom(o, "UIViewLayoutMargins", &[0.0, 0.0, 0.0, 0.0]);
     view_tail(b, o);
-    let (mut kids, mut events, mut pairs, mut groups) = (vec![], vec![], vec![], vec![]);
+    let (mut kids, mut outlets, mut events, mut pairs, mut groups) = (vec![], vec![], vec![], vec![], vec![]);
     let mut referenced = constraint_items(el);
     let mut allmap = id_map.clone();
     for child in el.find("subviews").map(|s| &s.kids[..]).unwrap_or(&[]) {
@@ -1530,6 +1609,7 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
         let k = build_subview(b, child, where_, res, &mut allmap, &referenced)?;
         kids.push(k.obj);
         groups.extend(k.groups);
+        outlets.extend(k.outlets);
         events.extend(k.events);
         pairs.extend(k.pairs);
         if !k.deferred.is_empty() {
@@ -1541,9 +1621,9 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
     // the arranged array is made after the arranged subviews
     let arranged = b.array("NSArray", &kids);
     b.add_ref(o, "UIStackViewArrangedSubviews", arranged);
-    for k in ["UIStackViewAxis", "UIStackViewDistribution", "UIStackViewAlignment"] {
-        b.add_i8(o, k, 0);
-    }
+    b.add_i8(o, "UIStackViewAxis", axis);
+    b.add_i8(o, "UIStackViewDistribution", dist);
+    b.add_i8(o, "UIStackViewAlignment", align);
     if let Some(s) = el.get("spacing") {
         b.add_f64(o, "UIStackViewSpacing", pf(Some(s))?);
     }
@@ -1557,7 +1637,7 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
     if !kids.is_empty() {
         groups.push(kids);
     }
-    Ok(Kid { obj: o, groups: group, events, pairs, deferred: groups })
+    Ok(Kid { obj: o, groups: group, outlets, events, pairs, deferred: groups })
 }
 
 fn build_image_view(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, res: Option<&Res>, in_cons: bool) -> R<(usize, Vec<Vec<usize>>)> {
@@ -1758,8 +1838,9 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
         }
         match el.tag.as_str() {
             "view" => {
-                let (o, decode, ev, pr) = build_view(&mut b, el, &w, Some(&res), true, &mut HashMap::new())?;
+                let (o, decode, ol, ev, pr) = build_view(&mut b, el, &w, Some(&res), true, &mut HashMap::new())?;
                 main = Some((o, decode));
+                outlets = ol;
                 events = ev;
                 pairs = pr;
             }
@@ -1770,7 +1851,7 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
             "tableViewCell" => {
                 let c = build_cell(&mut b, el, &w, Some(&res), &mut HashMap::new())?;
                 main = Some((c.obj, c.decode));
-                outlets = c.outlets;
+                outlets = c.outlets.into_iter().map(|(prop, dst)| (c.obj, prop, dst)).collect();
                 events = c.events;
                 pairs = c.pairs;
             }
@@ -1783,11 +1864,11 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
     let conn = if !outlets.is_empty() || !events.is_empty() {
         let arr = b.array("NSArray", &[]);
         let mut outlets = outlets;
-        outlets.sort_by(|a, b| a.0.cmp(&b.0));
-        for (prop, target) in outlets {
+        outlets.sort_by(|a, b| a.1.cmp(&b.1));
+        for (src, prop, target) in outlets {
             let c = b.new_obj("UIRuntimeOutletConnection");
             b.add_str(c, "UILabel", &prop);
-            b.add_ref(c, "UISource", main);
+            b.add_ref(c, "UISource", src);
             b.add_ref(c, "UIDestination", target);
             b.push(arr, c);
         }
