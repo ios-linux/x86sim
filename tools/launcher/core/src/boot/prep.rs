@@ -400,7 +400,7 @@ const XPC_FRAMEWORK_DIRS: &[&str] = &[
 
 fn framework_executable_name(fw_dir: &Path, stem: &str) -> String {
     let plist_path = fw_dir.join("Info.plist");
-    if let Ok(dict) = read_dict(&plist_path) {
+    if let Some(dict) = read_dict(&plist_path) {
         if let Some(exe) = dict.get("CFBundleExecutable").and_then(|v| v.as_string()) {
             if !exe.is_empty() && !exe.contains('/') {
                 return exe.to_string();
@@ -430,7 +430,7 @@ fn discover_xpc_frameworks(runtime: &Path) -> Vec<(PathBuf, String)> {
             let xpc_dir = fw_dir.join("XPCServices");
             let has_xpc = std::fs::read_dir(&xpc_dir)
                 .ok()
-                .is_some_and(|mut it| it.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".xpc"))));
+                .is_some_and(|it| it.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".xpc"))));
             if !has_xpc {
                 continue;
             }
@@ -542,7 +542,7 @@ mod tests {
         std::fs::create_dir_all(custom.join("XPCServices/Helper.xpc")).unwrap();
         let mut info = Dictionary::new();
         info.insert("CFBundleExecutable".into(), Value::String("CustomBin".into()));
-        write_xml(&custom.join("Info.plist"), &info).unwrap();
+        write_xml(&custom.join("Info.plist"), Value::Dictionary(info)).unwrap();
 
         let got: Vec<String> = discover_xpc_frameworks(&root).into_iter().map(|(_, n)| n).collect();
         let _ = std::fs::remove_dir_all(&root);
