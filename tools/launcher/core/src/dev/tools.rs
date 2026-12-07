@@ -43,6 +43,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "xcbuild", places: &[], run: super::xcbuild::run },
     Tool { name: "intentbuilderc", places: &[], run: super::intentbuilder::run },
     Tool { name: "plutil", places: &[Place::Shims("cocoapods")], run: super::shims::plutil },
+    Tool { name: "PlistBuddy", places: &[Place::Bin, Place::Shims("cocoapods")], run: super::shims::plist_buddy },
     Tool { name: "ditto", places: &[Place::Shims("cocoapods")], run: super::shims::ditto },
     Tool { name: "command", places: &[Place::Shims("cocoapods")], run: super::shims::command },
     Tool { name: "codesign@cocoapods", places: &[Place::Shims("cocoapods")], run: super::shims::codesign },
