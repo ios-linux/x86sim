@@ -504,6 +504,9 @@ struct Knobs {
     /// MTLVK_TEX_POOL: reuse retired `Kind::TexPrivate` textures on `Conn` to avoid Lavapipe
     /// `lvp_CreateImageView` queue-lock stalls (default true; "0" disables)
     tex_pool: bool,
+    /// MTLVK_CPU_PREMUL_BLIT: execute eligible 1:1 `BrokerPlane` linear UNORM8 `PremulSrcOver`
+    /// and opaque copy quads directly in host SIMD on CPU Vulkan devices (default true; "0" disables)
+    cpu_premul_blit: bool,
     /// MTLVK_QUAD_DIAG: 1-shot diagnostic logger for QuartzCore `VfxU10/TimgXc_Isrc` & `Vfx/Xc` draws
     quad_diag: bool,
     /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
@@ -533,6 +536,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let quad_blit_bypass = quad_blit_bypass_for(var("MTLVK_QUAD_BLIT_BYPASS").as_deref());
     let scoped_render_area = var("MTLVK_SCOPED_RENDER_AREA").as_deref() != Some("0");
     let tex_pool = var("MTLVK_TEX_POOL").as_deref() != Some("0");
+    let cpu_premul_blit = var("MTLVK_CPU_PREMUL_BLIT").as_deref() != Some("0");
     let quad_diag = set("MTLVK_QUAD_DIAG");
     let any_render_debug = log_passes
         || dump_dir.is_some()
@@ -560,6 +564,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         quad_blit_bypass,
         scoped_render_area,
         tex_pool,
+        cpu_premul_blit,
         quad_diag,
         any_render_debug,
     }
@@ -2427,6 +2432,136 @@ struct QuadBlitPlan {
     is_full_target: bool,
     src_alpha: TexAlphaState,
     hole_dst: Option<(u32, u32, u32, u32)>,
+    /// True iff this draw is a `NonOpaque` `PremulSrcOver` quad eligible ONLY for direct CPU SIMD
+    /// blending on quiescent in-place linear `BrokerPlane`s (never Vulkan `copy_from_texture`).
+    cpu_premul_only: bool,
+}
+
+fn cpu_premul_format_supported(pf: PixelFormat) -> bool {
+    matches!(pf, PixelFormat::BGRA8Unorm | PixelFormat::RGBA8Unorm)
+}
+
+/// Bit-exact scalar UNORM8 `PremulSrcOver` (`src + dst * (1 - src.a)`) over tightly packed
+/// 4-byte pixels (`BGRA8Unorm` or `RGBA8Unorm`; strictly never sRGB).
+/// Formula `t = dst * (255 - sa) + 128; out = min(255, src + ((t + (t >> 8)) >> 8))` has 0 LSB
+/// diffs across all 65,536 `(dst, sa)` pairs vs IEEE-754 float32 GPU math.
+#[inline]
+fn premul_src_over_row_scalar(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    debug_assert_eq!(dst.len() % 4, 0);
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let sa = s[3];
+        if sa == 0 {
+            if (s[0] | s[1] | s[2]) != 0 {
+                d[0] = d[0].saturating_add(s[0]);
+                d[1] = d[1].saturating_add(s[1]);
+                d[2] = d[2].saturating_add(s[2]);
+            }
+            continue;
+        }
+        if sa == 255 {
+            d.copy_from_slice(s);
+            continue;
+        }
+        let inv_a = (255u16) - (sa as u16);
+        for c in 0..4 {
+            let t = (d[c] as u16) * inv_a + 128;
+            let scaled = ((t + (t >> 8)) >> 8) as u8;
+            d[c] = s[c].saturating_add(scaled);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn premul_src_over_row_avx2(dst: &mut [u8], src: &[u8]) {
+    use std::arch::x86_64::*;
+    let len = dst.len().min(src.len());
+    let mut off = 0usize;
+    let zero = _mm256_setzero_si256();
+    let c255 = _mm256_set1_epi16(255);
+    let c128 = _mm256_set1_epi16(128);
+    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    while off + 32 <= len {
+        let sp = src.as_ptr().add(off) as *const __m256i;
+        let dp = dst.as_mut_ptr().add(off) as *mut __m256i;
+        let s = _mm256_loadu_si256(sp);
+        if _mm256_testz_si256(s, s) != 0 {
+            off += 32;
+            continue;
+        }
+        if _mm256_testc_si256(s, alpha_mask) != 0 {
+            _mm256_storeu_si256(dp, s);
+            off += 32;
+            continue;
+        }
+        let d = _mm256_loadu_si256(dp);
+        let s_lo = _mm256_unpacklo_epi8(s, zero);
+        let s_hi = _mm256_unpackhi_epi8(s, zero);
+        let d_lo = _mm256_unpacklo_epi8(d, zero);
+        let d_hi = _mm256_unpackhi_epi8(d, zero);
+        let a_lo = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(s_lo, 0xFF), 0xFF);
+        let a_hi = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(s_hi, 0xFF), 0xFF);
+        let inv_lo = _mm256_sub_epi16(c255, a_lo);
+        let inv_hi = _mm256_sub_epi16(c255, a_hi);
+        let t_lo = _mm256_add_epi16(_mm256_mullo_epi16(d_lo, inv_lo), c128);
+        let t_hi = _mm256_add_epi16(_mm256_mullo_epi16(d_hi, inv_hi), c128);
+        let out_lo = _mm256_srli_epi16(_mm256_add_epi16(t_lo, _mm256_srli_epi16(t_lo, 8)), 8);
+        let out_hi = _mm256_srli_epi16(_mm256_add_epi16(t_hi, _mm256_srli_epi16(t_hi, 8)), 8);
+        let scaled_d = _mm256_packus_epi16(out_lo, out_hi);
+        let res = _mm256_adds_epu8(s, scaled_d);
+        _mm256_storeu_si256(dp, res);
+        off += 32;
+    }
+    if off < len {
+        premul_src_over_row_scalar(&mut dst[off..len], &src[off..len]);
+    }
+}
+
+#[inline]
+fn premul_src_over_row(dst: &mut [u8], src: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` feature checked at runtime; `dst` and `src` are valid non-overlapping slices.
+        unsafe { premul_src_over_row_avx2(dst, src) };
+        return;
+    }
+    premul_src_over_row_scalar(dst, src);
+}
+
+/// Blends or copies a 1:1 UNORM8 4-bpp rect between non-aliasing host-mapped linear buffers.
+/// Caller must guarantee non-aliasing pointers and exact bounds (`y + h` rows within buffer len).
+#[allow(clippy::too_many_arguments)]
+unsafe fn linear_rect_blit(
+    dst_base: *mut u8,
+    dst_pitch: usize,
+    dst_x: u32,
+    dst_y: u32,
+    src_base: *const u8,
+    src_pitch: usize,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+    premul_blend: bool,
+) {
+    let row_bytes = (width as usize) * 4;
+    if row_bytes == 0 || height == 0 {
+        return;
+    }
+    let dx_bytes = (dst_x as usize) * 4;
+    let sx_bytes = (src_x as usize) * 4;
+    for row in 0..(height as usize) {
+        let dptr = dst_base.add((dst_y as usize + row) * dst_pitch + dx_bytes);
+        let sptr = src_base.add((src_y as usize + row) * src_pitch + sx_bytes);
+        let dslice = std::slice::from_raw_parts_mut(dptr, row_bytes);
+        let sslice = std::slice::from_raw_parts(sptr, row_bytes);
+        if premul_blend {
+            premul_src_over_row(dslice, sslice);
+        } else {
+            dslice.copy_from_slice(sslice);
+        }
+    }
 }
 
 /// Scans forward from `cmds[pass_idx]` (`C_RENDER_PASS`) and returns `Some(end_idx)` iff a matching
@@ -2812,6 +2947,8 @@ pub struct State {
     /// Textures over the same surface pages (`buf_keys`: buffer -> memfd dev/inode/offset) share one VRAM texture;
     /// views of a proxied texture count as it (`proxy_views`).
     vram_targets: bool,
+    is_cpu: bool,
+    in_flight_gpu_cbs: Arc<std::sync::atomic::AtomicUsize>,
     proxies: IdMap<Proxy>,
     /// the set-1 index each texture or sampler object holds (given back when the last handle referencing it drops)
     idx: IdMap<Arc<HeldIndex>>,
@@ -2846,6 +2983,8 @@ pub struct State {
     quad_uniforms_rejected: Cell<u64>,
     scoped_render_areas: Cell<u64>,
     scoped_render_area_saved_px: Cell<u64>,
+    cpu_premul_blits: Cell<u64>,
+    cpu_copy_blits: Cell<u64>,
     /// Investigation 145: immediate per-connection LRU reuse pool for retired `Kind::TexPrivate`
     /// non-IOSurface/non-view textures so transient offscreen targets avoid Lavapipe
     /// `lvp_CreateImageView` queue-lock contention.
@@ -3016,7 +3155,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -3027,7 +3166,9 @@ impl State {
             self.scoped_render_areas.get(),
             self.scoped_render_area_saved_px.get() as f64 / 1_000_000.0,
             self.tex_pool_hits,
-            self.tex_pool_parks
+            self.tex_pool_parks,
+            self.cpu_premul_blits.get(),
+            self.cpu_copy_blits.get()
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -3204,6 +3345,8 @@ impl State {
             lib_bytes: IdMap::default(),
             func_src: IdMap::default(),
             vram_targets,
+            is_cpu,
+            in_flight_gpu_cbs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             proxies: IdMap::default(),
             idx: IdMap::default(),
             proxy_views: IdMap::default(),
@@ -3229,6 +3372,8 @@ impl State {
             quad_uniforms_rejected: Cell::new(0),
             scoped_render_areas: Cell::new(0),
             scoped_render_area_saved_px: Cell::new(0),
+            cpu_premul_blits: Cell::new(0),
+            cpu_copy_blits: Cell::new(0),
             tex_pool: HashMap::new(),
             tex_pool_bytes: 0,
             tex_pool_count: 0,
@@ -5766,6 +5911,152 @@ impl State {
         Some(cc)
     }
 
+    /// Returns true iff `src_id` and `dst_id` are non-aliasing, host-mapped linear UNORM8
+    /// `BrokerPlane` textures eligible for bit-exact CPU SIMD `PremulSrcOver`/copy blitting.
+    fn pair_eligible_for_cpu_broker_blit(&self, src_id: u64, dst_id: u64) -> bool {
+        if !self.is_cpu
+            || !KNOBS.cpu_premul_blit
+            || self.proxies.contains_key(&src_id)
+            || self.proxies.contains_key(&dst_id)
+            || self.proxy_views.contains_key(&src_id)
+            || self.proxy_views.contains_key(&dst_id)
+        {
+            return false;
+        }
+        let (Some(sp), Some(dp)) = (self.broker_planes.get(&src_id), self.broker_planes.get(&dst_id)) else {
+            return false;
+        };
+        if sp.key == dp.key || sp.buffer.contents().is_none() || dp.buffer.contents().is_none() {
+            return false;
+        }
+        let (Ok(st), Ok(dt)) = (self.tex(src_id), self.tex(dst_id)) else {
+            return false;
+        };
+        if !st.host_reads() || !dt.host_reads() {
+            return false;
+        }
+        let sd = st.descriptor();
+        let dd = dt.descriptor();
+        sd.pixel_format == dd.pixel_format
+            && cpu_premul_format_supported(sd.pixel_format)
+            && sd.swizzle == TextureSwizzleChannels::DEFAULT
+            && dd.swizzle == TextureSwizzleChannels::DEFAULT
+            && sd.texture_type == TextureType::Type2D
+            && dd.texture_type == TextureType::Type2D
+            && sd.sample_count == 1
+            && dd.sample_count == 1
+    }
+
+    /// Attempts to execute a decoded 1:1 `QuadBlitPlan` directly on host-mapped linear
+    /// `BrokerPlane` memory (AVX2/scalar bit-exact `PremulSrcOver` and/or `memcpy`), returning
+    /// `true` iff completed on CPU without opening any Vulkan render/blit encoder.
+    fn try_execute_cpu_broker_blit(&self, dst_id: u64, plan: &QuadBlitPlan) -> bool {
+        if !self.pair_eligible_for_cpu_broker_blit(plan.src_id, dst_id) {
+            return false;
+        }
+        let (Some(sp), Some(dp)) = (self.broker_planes.get(&plan.src_id), self.broker_planes.get(&dst_id)) else {
+            return false;
+        };
+        let (Some(src_ptr), Some(dst_ptr)) = (sp.buffer.contents(), dp.buffer.contents()) else {
+            return false;
+        };
+        let (sx, sy) = (plan.src_origin[0] as u64, plan.src_origin[1] as u64);
+        let (dx, dy) = (plan.dst_origin[0] as u64, plan.dst_origin[1] as u64);
+        let (w, h) = (plan.extent[0] as u64, plan.extent[1] as u64);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let src_ok = sx.checked_add(w).and_then(|v| v.checked_mul(4)).is_some_and(|b| b <= sp.pitch)
+            && sy.checked_add(h).and_then(|r| r.checked_mul(sp.pitch)).is_some_and(|b| b <= sp.buffer.length());
+        let dst_ok = dx.checked_add(w).and_then(|v| v.checked_mul(4)).is_some_and(|b| b <= dp.pitch)
+            && dy.checked_add(h).and_then(|r| r.checked_mul(dp.pitch)).is_some_and(|b| b <= dp.buffer.length());
+        if !src_ok || !dst_ok {
+            return false;
+        }
+        let src_pitch = sp.pitch as usize;
+        let dst_pitch = dp.pitch as usize;
+        if plan.cpu_premul_only {
+            // SAFETY: non-aliasing BrokerPlanes (sp.key != dp.key), bounds checked above, GPU idle.
+            unsafe {
+                linear_rect_blit(
+                    dst_ptr.as_ptr(),
+                    dst_pitch,
+                    plan.dst_origin[0],
+                    plan.dst_origin[1],
+                    src_ptr.as_ptr(),
+                    src_pitch,
+                    plan.src_origin[0],
+                    plan.src_origin[1],
+                    plan.extent[0],
+                    plan.extent[1],
+                    true,
+                );
+            }
+            self.cpu_premul_blits.set(self.cpu_premul_blits.get() + 1);
+            return true;
+        }
+        if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
+            let dx0 = plan.dst_origin[0];
+            let dy0 = plan.dst_origin[1];
+            let dx1 = dx0.saturating_add(plan.extent[0]);
+            let dy1 = dy0.saturating_add(plan.extent[1]);
+            let (strips, n_strips) = compute_opaque_strips((dx0, dy0, dx1, dy1), (hx0, hy0, hx1, hy1));
+            // SAFETY: non-aliasing BrokerPlanes, strips & hole are strictly inside checked bounds, GPU idle.
+            unsafe {
+                for strip in strips.iter().take(n_strips).flatten() {
+                    let &(sx_dst, sy_dst, ex_dst, ey_dst) = strip;
+                    linear_rect_blit(
+                        dst_ptr.as_ptr(),
+                        dst_pitch,
+                        sx_dst,
+                        sy_dst,
+                        src_ptr.as_ptr(),
+                        src_pitch,
+                        plan.src_origin[0] + (sx_dst - dx0),
+                        plan.src_origin[1] + (sy_dst - dy0),
+                        ex_dst - sx_dst,
+                        ey_dst - sy_dst,
+                        false,
+                    );
+                }
+                linear_rect_blit(
+                    dst_ptr.as_ptr(),
+                    dst_pitch,
+                    hx0,
+                    hy0,
+                    src_ptr.as_ptr(),
+                    src_pitch,
+                    plan.src_origin[0] + (hx0 - dx0),
+                    plan.src_origin[1] + (hy0 - dy0),
+                    hx1 - hx0,
+                    hy1 - hy0,
+                    true,
+                );
+            }
+            self.cpu_premul_blits.set(self.cpu_premul_blits.get() + 1);
+            return true;
+        }
+        // SAFETY: non-aliasing BrokerPlanes, bounds checked above, GPU idle.
+        unsafe {
+            linear_rect_blit(
+                dst_ptr.as_ptr(),
+                dst_pitch,
+                plan.dst_origin[0],
+                plan.dst_origin[1],
+                src_ptr.as_ptr(),
+                src_pitch,
+                plan.src_origin[0],
+                plan.src_origin[1],
+                plan.extent[0],
+                plan.extent[1],
+                false,
+            );
+        }
+        self.cpu_copy_blits.set(self.cpu_copy_blits.get() + 1);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_decode_1to1_blit<'a>(
         &self,
         qstate: &PassQuadState<'a>,
@@ -5774,6 +6065,7 @@ impl State {
         dirty_bufs: &IdSet,
         min_pixels: u64,
         dst_is_clear_zero: bool,
+        allow_cpu_premul: bool,
     ) -> Option<QuadBlitPlan> {
         let meta = self.rps_meta.get(&qstate.rps_id)?;
         if meta.quad_kind != QuadFastKind::TimgXcIsrc
@@ -5809,10 +6101,18 @@ impl State {
             }
         }
         let src_alpha = self.tex_alpha_state(src_id);
+        let mut cpu_premul_only = false;
         let blend_ok = match meta.blend {
             RpsBlendKind::OpaqueOverwrite => true,
             RpsBlendKind::PremulSrcOver => {
-                dst_is_clear_zero || matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..))
+                if dst_is_clear_zero || matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)) {
+                    true
+                } else if allow_cpu_premul && self.pair_eligible_for_cpu_broker_blit(src_id, dst_id) {
+                    cpu_premul_only = true;
+                    true
+                } else {
+                    false
+                }
             }
             RpsBlendKind::Other => false,
         };
@@ -5910,10 +6210,11 @@ impl State {
         // `OpaqueWithHole` + `PremulSrcOver` over non-zero dst) has `src_alpha == 1.0`.
         // When `dst_is_clear_zero` bypasses `NonOpaque` or an un-holed `OpaqueWithHole`, pass
         // `alpha_is_one = false` so any `premultiply == 1` uniform is safely rejected.
-        let copy_alpha_is_one = matches!(src_alpha, TexAlphaState::Opaque)
-            || (!dst_is_clear_zero
-                && meta.blend == RpsBlendKind::PremulSrcOver
-                && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..)));
+        let copy_alpha_is_one = !cpu_premul_only
+            && (matches!(src_alpha, TexAlphaState::Opaque)
+                || (!dst_is_clear_zero
+                    && meta.blend == RpsBlendKind::PremulSrcOver
+                    && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..))));
         if !self.check_quad_frag_uniforms(meta, qstate, copy_alpha_is_one, dirty_bufs) {
             return None;
         }
@@ -5927,6 +6228,7 @@ impl State {
             is_full_target,
             src_alpha,
             hole_dst,
+            cpu_premul_only,
         })
     }
 
@@ -5946,6 +6248,8 @@ impl State {
         active_pass: &mut ActivePass,
         rp_count: &mut u64,
         dirty_bufs: &IdSet,
+        cb_has_gpu_work: &mut bool,
+        cb_has_unsignaled_wait: bool,
     ) -> Res<()> {
         let mut enc = Enc::None;
         let mut pass_opened = false;
@@ -6002,16 +6306,77 @@ impl State {
                     && pending_clear.is_some_and(|c| {
                         c.red == 0.0 && c.green == 0.0 && c.blue == 0.0 && c.alpha == 0.0
                     });
+                let conn_gpu_idle = self.is_cpu
+                    && KNOBS.cpu_premul_blit
+                    && !pass_opened
+                    && !*cb_has_gpu_work
+                    && !cb_has_unsignaled_wait
+                    && self.in_flight_gpu_cbs.load(std::sync::atomic::Ordering::Acquire) == 0;
+                let allow_cpu_premul = conn_gpu_idle && pending_clear.is_none();
+                let effective_min_pixels = if allow_cpu_premul { 16_384 } else { min_pixels };
                 if let Some(plan) = self.try_decode_1to1_blit(
                     &qstate,
                     active_pass,
                     body,
                     dirty_bufs,
-                    min_pixels,
+                    effective_min_pixels,
                     dst_is_clear_zero,
+                    allow_cpu_premul,
                 ) {
                     let prior_pass_alpha = active_pass.pass_alpha;
-                    if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
+                    let cpu_clear_ok = pending_clear.is_none()
+                        || (plan.is_full_target && (!plan.cpu_premul_only || dst_is_clear_zero));
+                    if conn_gpu_idle
+                        && cpu_clear_ok
+                        && self.try_execute_cpu_broker_blit(active_pass.color0_id, &plan)
+                    {
+                        pass.color_attachments[0].load_action = LoadAction::Load;
+                        pending_clear = None;
+                        any_emitted = true;
+                        let dx0 = plan.dst_origin[0];
+                        let dy0 = plan.dst_origin[1];
+                        let dx1 = dx0.saturating_add(plan.extent[0]);
+                        let dy1 = dy0.saturating_add(plan.extent[1]);
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, dx0, dy0, dx1, dy1);
+                        }
+                        if plan.cpu_premul_only {
+                            active_pass.pass_alpha = if prior_pass_alpha == TexAlphaState::Opaque {
+                                TexAlphaState::Opaque
+                            } else {
+                                TexAlphaState::NonOpaque
+                            };
+                        } else if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
+                            active_pass.pass_alpha = if prior_pass_alpha == TexAlphaState::Opaque {
+                                TexAlphaState::Opaque
+                            } else if plan.is_full_target {
+                                TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)
+                            } else {
+                                TexAlphaState::NonOpaque
+                            };
+                        } else if plan.is_full_target {
+                            active_pass.pass_alpha = if plan.src_alpha == TexAlphaState::Opaque
+                                || (!dst_is_clear_zero && matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..)))
+                            {
+                                TexAlphaState::Opaque
+                            } else if dst_is_clear_zero && plan.src_origin == plan.dst_origin {
+                                plan.src_alpha
+                            } else {
+                                TexAlphaState::NonOpaque
+                            };
+                        } else if prior_pass_alpha == TexAlphaState::Opaque
+                            && (plan.src_alpha == TexAlphaState::Opaque
+                                || (!dst_is_clear_zero && matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..))))
+                        {
+                            active_pass.pass_alpha = TexAlphaState::Opaque;
+                        } else {
+                            active_pass.pass_alpha = TexAlphaState::NonOpaque;
+                        }
+                        continue;
+                    }
+                    if plan.cpu_premul_only {
+                        // Should never happen when cpu_clear_ok & conn_gpu_idle hold; fall back safely to Vulkan draw.
+                    } else if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
                         // Stage C optimal 1-RP ordering: render ONLY the tiny hole `H` first
                         // (folding any `pending_clear` in the same render pass!), then copy the
                         // up to 4 strictly disjoint opaque strips `D \ H` in one BlitCommandEncoder.
@@ -6038,6 +6403,7 @@ impl State {
                             pass.render_area = None;
                             let mut re = Box::new(re_res?);
                             *rp_count += 1;
+                            *cb_has_gpu_work = true;
                             pass.color_attachments[0].load_action = LoadAction::Load;
                             active_pass.scissor = None;
                             active_pass.multi_scissor = false;
@@ -6114,6 +6480,7 @@ impl State {
                         self.quad_hole_blits_bypassed.set(self.quad_hole_blits_bypassed.get() + 1);
                         continue;
                     }
+                    if !plan.cpu_premul_only {
                     if pass_opened {
                         enc.end()?;
                         pass_opened = false;
@@ -6126,10 +6493,12 @@ impl State {
                                 .map_err(err("render encoder clear"))?;
                             clear_enc.end_encoding();
                             *rp_count += 1;
+                            *cb_has_gpu_work = true;
                         }
                         pass.color_attachments[0].load_action = LoadAction::Load;
                         pending_clear = None;
                     }
+                    *cb_has_gpu_work = true;
                     let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
                     let src_tex = self.tex(plan.src_id)?;
                     let dst_tex = self.tex(active_pass.color0_id)?;
@@ -6175,6 +6544,7 @@ impl State {
                     }
                     self.quad_blits_bypassed.set(self.quad_blits_bypassed.get() + 1);
                     continue;
+                    }
                 }
             }
             // Step 3: regular draw — lazily open (or reopen) RenderCommandEncoder and replay
@@ -6206,6 +6576,7 @@ impl State {
                 pass.render_area = None;
                 let mut re = Box::new(re_res?);
                 *rp_count += 1;
+                *cb_has_gpu_work = true;
                 pending_clear = None;
                 pass.color_attachments[0].load_action = LoadAction::Load;
                 active_pass.scissor = None;
@@ -6239,6 +6610,7 @@ impl State {
                 .map_err(err("render encoder clear"))?;
             clear_enc.end_encoding();
             *rp_count += 1;
+            *cb_has_gpu_work = true;
         }
         self.finalize_active_pass(active_pass);
         Ok(())
@@ -6255,8 +6627,11 @@ impl State {
         r.u32();
         self.flush_helper()?;
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
+        let mut cb_has_gpu_work = false;
+        let mut cb_has_unsignaled_wait = false;
         if let Some(wait_epoch) = helper_wait_epoch(&mut self.queue_helper_epoch, queue, self.helper_epoch) {
             cb.encode_wait_for_event(&self.helper_event, wait_epoch).map_err(err("helper wait"))?;
+            cb_has_gpu_work = true;
         }
         let mut enc = Enc::None;
         // x86Sim: diagnostics, MTLVK_DUMP_PASSES=<dir>: every render pass's colour attachments are copied out
@@ -6333,11 +6708,14 @@ impl State {
                             &mut active_pass,
                             &mut rp_count,
                             &cb_gpu_written_bufs,
+                            &mut cb_has_gpu_work,
+                            cb_has_unsignaled_wait,
                         )?;
                         cmd_idx = end_idx + 1;
                         continue;
                     }
                 }
+                cb_has_gpu_work = true;
                 if let Some(s) = &mut sum {
                     self.summarize(s, kind, body);
                 }
@@ -6409,6 +6787,7 @@ impl State {
             }
             match kind {
                 C_COPY_BB | C_COPY_BT | C_COPY_TB | C_COPY_TT | C_FILL | C_MIPMAPS => {
+                    cb_has_gpu_work = true;
                     if !matches!(enc, Enc::Blit(_)) {
                         enc.end()?;
                         self.finalize_active_pass(&mut active_pass);
@@ -6418,6 +6797,7 @@ impl State {
                     self.blit_command(enc, kind, &mut c)?;
                 }
                 C_CS_BEGIN => {
+                    cb_has_gpu_work = true;
                     enc.end()?;
                     self.finalize_active_pass(&mut active_pass);
                     let dt = if c.u32() == 1 { DispatchType::Concurrent } else { DispatchType::Serial };
@@ -6487,7 +6867,11 @@ impl State {
                     let ev = self.event(e)?;
                     if kind == C_SIGNAL {
                         cb.encode_signal_event(ev.as_event(), v).map_err(err("signal"))?;
+                        cb_has_gpu_work = true;
                     } else {
+                        if ev.signaled_value() < v {
+                            cb_has_unsignaled_wait = true;
+                        }
                         cb.encode_wait_for_event(ev.as_event(), v).map_err(err("wait"))?;
                     }
                 }
@@ -6565,7 +6949,11 @@ impl State {
         // Noted before add_completed_handler/commit: avoids per-CB Arc<OnceLock<u64>> allocation;
         // cleaned up on error paths below if either call fails.
         let token = if hang_on { crate::hang::committed(self.conn, id, sum) } else { 0 };
+        let in_flight = self.in_flight_gpu_cbs.clone();
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let in_flight_done = in_flight.clone();
         cb.add_completed_handler(move |cb: &CommandBuffer| {
+            in_flight_done.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
             drop(flight);
             qstat.cbs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6599,13 +6987,21 @@ impl State {
             );
             out(EV_CB_DONE, 0, &ev);
         })
-        .inspect_err(|_| crate::hang::done(token, false))
+        .inspect_err(|_| {
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            crate::hang::done(token, false);
+        })
         .map_err(err("completed handler"))?;
         if let Some(tc) = &t_commit {
             let _ = tc.set(std::time::Instant::now());
         }
         // a commit that fails runs no handler: its entry goes now
-        cb.commit().inspect_err(|_| crate::hang::done(token, false)).map_err(err("commit"))?;
+        cb.commit()
+            .inspect_err(|_| {
+                in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                crate::hang::done(token, false);
+            })
+            .map_err(err("commit"))?;
         #[cfg(feature = "surface-diag")]
         if let (Some(diag), Some(blits)) = (&mut self.surface_diag, writebacks) {
             diag.writeback.count += blits.count;
@@ -10156,5 +10552,65 @@ mod tests {
         del_shared.u64(12);
         assert!(s.handle(OBJ_DEL, &del_shared.0, None).is_none());
         assert_eq!(s.tex_pool_parks, 1, "Shared textures must not be parked in tex_pool");
+    }
+
+    #[test]
+    fn cpu_premul_format_rejects_srgb() {
+        assert!(cpu_premul_format_supported(PixelFormat::BGRA8Unorm));
+        assert!(cpu_premul_format_supported(PixelFormat::RGBA8Unorm));
+        assert!(!cpu_premul_format_supported(PixelFormat::BGRA8UnormSRGB));
+        assert!(!cpu_premul_format_supported(PixelFormat::RGBA8UnormSRGB));
+        assert!(!cpu_premul_format_supported(PixelFormat::BGR10A2Unorm));
+        assert!(!cpu_premul_format_supported(PixelFormat::RGBA16Float));
+    }
+
+    #[test]
+    fn cpu_premul_src_over_bit_exact_vs_float32() {
+        fn f32_gpu_premul(src: u8, dst: u8, sa: u8) -> u8 {
+            let s = (src as f32) / 255.0;
+            let d = (dst as f32) / 255.0;
+            let a = (sa as f32) / 255.0;
+            let out = (s + d * (1.0 - a)).min(1.0) * 255.0;
+            out.round_ties_even() as u8
+        }
+
+        // 1. Exhaustive verification over all 65,536 (dst, sa) pairs with src=0 + varied src.
+        for sa in 0u8..=255 {
+            let mut dst_scalar = vec![0u8; 256 * 4];
+            let mut src_buf = vec![0u8; 256 * 4];
+            for d in 0u8..=255 {
+                let i = (d as usize) * 4;
+                dst_scalar[i..i + 4].copy_from_slice(&[d, d.wrapping_add(17), d ^ 0x55, 255]);
+                let s_val = (d.wrapping_mul(37)) % (sa.max(1));
+                src_buf[i..i + 4].copy_from_slice(&[s_val, 0, s_val.min(sa), sa]);
+            }
+            let mut dst_simd = dst_scalar.clone();
+            premul_src_over_row_scalar(&mut dst_scalar, &src_buf);
+            premul_src_over_row(&mut dst_simd, &src_buf);
+            assert_eq!(dst_simd, dst_scalar, "SIMD/scalar mismatch at sa={sa}");
+            for d in 0u8..=255 {
+                let i = (d as usize) * 4;
+                let s0 = src_buf[i];
+                let expected0 = f32_gpu_premul(s0, d, sa);
+                assert_eq!(dst_simd[i], expected0, "float32 diff at src={s0} dst={d} sa={sa}");
+                let expected1 = f32_gpu_premul(0, d.wrapping_add(17), sa);
+                assert_eq!(dst_simd[i + 1], expected1, "float32 diff ch1 at dst={} sa={sa}", d.wrapping_add(17));
+            }
+        }
+
+        // 2. Verify unaligned tail lengths (1..=19 pixels), all-zero skip, and all-opaque fast-copy.
+        for npix in 1..=19usize {
+            let mut src = vec![0u8; npix * 4];
+            let mut dst_a = vec![0u8; npix * 4];
+            for p in 0..npix {
+                let i = p * 4;
+                src[i..i + 4].copy_from_slice(&[(p * 13) as u8, (p * 29) as u8, (p * 7) as u8, ((p * 41) % 256) as u8]);
+                dst_a[i..i + 4].copy_from_slice(&[(p * 53) as u8, (p * 19) as u8, (p * 83) as u8, 255]);
+            }
+            let mut dst_b = dst_a.clone();
+            premul_src_over_row_scalar(&mut dst_a, &src);
+            premul_src_over_row(&mut dst_b, &src);
+            assert_eq!(dst_b, dst_a, "tail mismatch at npix={npix}");
+        }
     }
 }
