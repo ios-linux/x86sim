@@ -208,10 +208,12 @@ constexpr u32 kLzfseSvcInit = 0xffed, kLzfseSvcReinit = 0xffec, kLzfseSvcProc = 
 constexpr u32 kDyldApiHdrAtSvc = 0xffe9, kDyldApiPathAtSvc = 0xffe8, kDyldApiUnwindSvc = 0xffe7,
               kDyldApiGetSectSvc = 0xffe6, kDyldApiGetSegSvc = 0xffe5,
               kDyldApiProgSdkAtLeastSvc = 0xffe3, kDyldApiGetProgSdkVerSvc = 0xffe2;
-// "svc #0xffe4": PR #77 (#60) _objc_exception_throw NSException diagnostic capture (objc.cpp)
-constexpr u32 kObjcExcThrowSvc = 0xffe4;
+// "svc #0xffe4" / "#0xffe1": PR #77 / Inv 149 (#60) _objc_exception_{throw,rethrow} NSException capture (objc.cpp)
+constexpr u32 kObjcExcThrowSvc = 0xffe4, kObjcExcRethrowSvc = 0xffe1;
 std::optional<u32> objc_exc_read_code(u64 a);
-void objc_exc_step(GuestThread &t);
+void objc_exc_step(GuestThread &t, bool is_rethrow);
+void dump_crash_info();
+void a64_image_list(std::vector<std::pair<u64, std::string>> &out);
 void dyldapi_prepare(const std::string &cache_path);
 void dyldapi_install(GuestThread &t);
 std::optional<u32> dyldapi_read_code(u64 a);
@@ -343,7 +345,7 @@ void native_malloc_prepare(const std::string &cache_path);  // before dyld_sim m
 void native_malloc_install(GuestThread &t);  // from ___libkernel_init: patches the mapped cache text & invalidates JIT/AOT
 // Native / inline objc_msgSend (objc.cpp).
 void native_objc_prepare(const std::string &cache_path);
-void native_objc_install();
+void native_objc_install(GuestThread &t);
 void objc_cache_gc_guard(GuestThread &t);
 void sim_service_patches(GuestThread &t);
 extern std::atomic<bool> g_stub_guard_armed;

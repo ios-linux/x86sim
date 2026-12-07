@@ -1212,7 +1212,8 @@ void GuestThread::CallSVC(uint32_t swi) {
     if (swi == kLzfseSvcA || swi == kLzfseSvcB) { lzfse_step(*this, swi == kLzfseSvcB); return; }
     if (swi >= kLzfseSvcDestroy && swi <= kLzfseSvcInit) { lzfse_stream_step(*this, swi); return; }
     if ((swi >= kDyldApiGetSegSvc && swi <= kDyldApiHdrAtSvc) || swi == kDyldApiProgSdkAtLeastSvc || swi == kDyldApiGetProgSdkVerSvc) { dyldapi_step(*this, swi); return; }
-    if (swi == kObjcExcThrowSvc) { objc_exc_step(*this); return; }
+    if (swi == kObjcExcThrowSvc) { objc_exc_step(*this, false); return; }
+    if (swi == kObjcExcRethrowSvc) { objc_exc_step(*this, true); return; }
     if (swi == kBlWatchSvc) {  // X86SIM_A64_BLWATCH: the original b / bl at svc's address, logged and made
         const u64 site = pc0 - 4;
         const u32 insn = rd<u32>(site);
@@ -1544,12 +1545,35 @@ std::string where(u64 a) {
 }
 
 void guest_backtrace(GuestThread &t) {
+    std::vector<std::pair<u64, std::string>> imgs;
+    a64_image_list(imgs);
+    std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    auto fmt_where = [&](u64 addr) -> std::string {
+        std::string w = where(addr);
+        if (w == "cache" && !imgs.empty()) {
+            const u64 ca = addr & GuestThread::kTbi;
+            auto it = std::upper_bound(imgs.begin(), imgs.end(), ca,
+                                       [](u64 v, const auto &p) { return v < (p.first & GuestThread::kTbi); });
+            if (it != imgs.begin()) {
+                --it;
+                const u64 base = it->first & GuestThread::kTbi;
+                if (ca >= base && ca - base < (64ull << 20)) {
+                    const char *name = strrchr(it->second.c_str(), '/');
+                    name = name ? name + 1 : it->second.c_str();
+                    char b[256];
+                    snprintf(b, sizeof b, "cache (%s+%#lx)", name, (unsigned long)(ca - base));
+                    return b;
+                }
+            }
+        }
+        return w;
+    };
     u64 fp = t.x(29);
-    logf("  lr %#lx %s", (unsigned long)t.x(30), where(t.x(30)).c_str());
+    logf("  lr %#lx %s", (unsigned long)t.x(30), fmt_where(t.x(30)).c_str());
     // x86Sim: deep enough to reach main (x86sim test names a crash's frame as Xcode does: the main executable's)
     for (int k = 0; k < 128 && fp > 0x10000 && !(fp & 7); k++) {
         u64 ret = GuestThread::rd<u64>(fp + 8);
-        logf("  #%d %#lx %s", k, (unsigned long)ret, where(ret).c_str());
+        logf("  #%d %#lx %s", k, (unsigned long)ret, fmt_where(ret).c_str());
         u64 next = GuestThread::rd<u64>(fp);
         if (next <= fp) break;
         fp = next;

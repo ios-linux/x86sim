@@ -749,7 +749,7 @@ static void h_dyld_cache_info(GuestThread &t, u32 i) {
 // libSystem's initializer calls this first, before __malloc_init: the cache is mapped, nothing has allocated yet.
 static void h_libkernel_init(GuestThread &t, u32) {
     native_malloc_install(t);
-    native_objc_install();  // shared-cache text is mapped; patch before any guest objc runs
+    native_objc_install(t);  // shared-cache text is mapped; patch & invalidate AOT exc hooks before guest objc runs
     objc_cache_gc_guard(t);
     sim_service_patches(t);
     dyldapi_install(t);
@@ -760,6 +760,7 @@ static void h_libkernel_init(GuestThread &t, u32) {
 static void h_abort_with(GuestThread &t, u32 i) {
     const char *reason = (const char *)(g_thunks[i].name == "_abort_with_reason" ? t.x(2) : t.x(4));
     if (t.last_objc_exception[0]) logf("last ObjC exception: %s", t.last_objc_exception);
+    dump_crash_info();
     logf("%s: namespace %lu code %#lx: %s (lr %#lx)", g_thunks[i].name.c_str(), (unsigned long)t.x(0), (unsigned long)t.x(1),
          reason ? reason : "(null)", (unsigned long)t.x(30));
     h_generic(t, i);
@@ -832,6 +833,7 @@ static void h_stacksize(GuestThread &t, u32 i) {
 static void h_kill_like(GuestThread &t, u32 i) {
     if (t.x(1) == 6) {
         if (t.last_objc_exception[0]) logf("last ObjC exception: %s", t.last_objc_exception);
+    dump_crash_info();
         logf("%s(SIGABRT): guest backtrace", g_thunks[i].name.c_str());
         guest_backtrace(t);
         // Speed 29 debug: X86SIM_A64_ABORT_MSG=<hex addr>[,...]: guest char* globals holding the abort message (e.g.
