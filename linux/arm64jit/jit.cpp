@@ -983,6 +983,11 @@ GuestThread::GuestThread() {
         c.persist_svc_lo = kStubBase;
         c.persist_svc_hi = kStubBase + 3 * kStubSlot;
     }
+    if (!(getenv("X86SIM_A64_INLINE_MEM") && atoi(getenv("X86SIM_A64_INLINE_MEM")) == 0)) {
+        c.inline_platform_memmove = stub_platform_memmove();
+        c.inline_platform_memcpy = stub_platform_memcpy();
+        c.inline_platform_bzero = stub_platform_bzero();
+    }
     native_objc_configure_jit(c);
     // Per-thread caches (X86SIM_A64_SHARED=0): a full cache is cleared, which also drops its block metadata (in
     // glibc malloc, ~3x the code). 16 MB bounds a thread at ~60 MB.

@@ -120,6 +120,7 @@ void hz_claimed(GuestThread &t, u32) { t.set_x(0, n.size((void *)t.x(1)) != 0); 
 void hz_zero(GuestThread &t, u32) { t.set_x(0, 0); }
 // malloc_with_options(zone, align, size, options): MALLOC_NP_OPTION_CLEAR = 1
 void hz_malloc_opt(GuestThread &t, u32) {
+    arm_fast(t);
     void *p = aligned(t.x(1), t.x(2));
     if (p && (t.x(3) & 1)) memset(p, 0, t.x(2));
     t.set_x(0, (u64)p);
@@ -131,6 +132,7 @@ void hz_type_realloc(GuestThread &t, u32 i) { hz_realloc(t, i); }
 void hz_type_memalign(GuestThread &t, u32 i) { hz_memalign(t, i); }
 // malloc_type_zone_malloc_with_options(zone, align, size, type, options)
 void hz_type_malloc_opt(GuestThread &t, u32) {
+    arm_fast(t);
     void *p = aligned(t.x(1), t.x(2));
     if (p && (t.x(4) & 1)) memset(p, 0, t.x(2));
     t.set_x(0, (u64)p);
@@ -383,6 +385,23 @@ void native_malloc_install(GuestThread &t) {
             }
         return 0;
     };
+    // PR #74: malloc_type_zone_malloc_with_options(x0=zone, x1=align, x2=size, x3=type, x4=options)
+    // and malloc_zone_malloc_with_options(x0=zone, x1=align, x2=size, x3=options).
+    // Fast path: our zone, align <= 16, options in {0, 1 (CLEAR)}, size <= 32 KB (gheap blocks are 16B-aligned & zeroed).
+    static const uint32_t kFastTypeZoneMallocOpt[] = {
+        0xd53bd069u, 0xf94bfd29u, 0xb4000409u, 0xf100403fu, 0x540003c8u, 0xd341fc88u, 0xb5000388u, 0xf941012au,
+        0xf940014au, 0xeb0a001fu, 0x540000c0u, 0xb40002e0u, 0xf9400c0bu, 0xf9400d4au, 0xeb0a017fu, 0x54000261u,
+        0xf140205fu, 0x54000228u, 0x91003c4au, 0xd344fd4au, 0xf940f12bu, 0x386a696au, 0x8b0a0d2du, 0xf94001acu,
+        0xb400014cu, 0xf940018eu, 0xf90001aeu, 0x9105012fu, 0xb86a79f0u, 0x51000610u, 0xb82a79f0u, 0xa9007d9fu,
+        0xaa0c03e0u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+    };
+    static const uint32_t kFastZoneMallocOpt[] = {
+        0xd53bd069u, 0xf94bfd29u, 0xb4000409u, 0xf100403fu, 0x540003c8u, 0xd341fc68u, 0xb5000388u, 0xf941012au,
+        0xf940014au, 0xeb0a001fu, 0x540000c0u, 0xb40002e0u, 0xf9400c0bu, 0xf9400d4au, 0xeb0a017fu, 0x54000261u,
+        0xf140205fu, 0x54000228u, 0x91003c4au, 0xd344fd4au, 0xf940f12bu, 0x386a696au, 0x8b0a0d2du, 0xf94001acu,
+        0xb400014cu, 0xf940018eu, 0xf90001aeu, 0x9105012fu, 0xb86a79f0u, 0x51000610u, 0xb82a79f0u, 0xa9007d9fu,
+        0xaa0c03e0u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+    };
     int fast = 0;
     auto fast_code = [&](Handler h) -> std::pair<const uint32_t *, size_t> {
         if (!g_fast_malloc) return {nullptr, 0};
@@ -392,6 +411,8 @@ void native_malloc_install(GuestThread &t) {
         if (h == hz_free || h == ht_zone_free) return {kFastZoneFree, sizeof kFastZoneFree / 4};
         if (h == hz_malloc || h == hz_type_malloc) return {kFastZoneMalloc, sizeof kFastZoneMalloc / 4};
         if (h == hz_calloc || h == hz_type_calloc) return {kFastZoneCalloc, sizeof kFastZoneCalloc / 4};
+        if (h == hz_type_malloc_opt) return {kFastTypeZoneMallocOpt, sizeof kFastTypeZoneMallocOpt / 4};
+        if (h == hz_malloc_opt) return {kFastZoneMallocOpt, sizeof kFastZoneMallocOpt / 4};
         if (h == h_default_zone) return {kFastDefaultZone, sizeof kFastDefaultZone / 4};
         if (h == h_good_size) return {kFastGoodSize, sizeof kFastGoodSize / 4};
         if (h == h_size) return {kFastMallocSize, sizeof kFastMallocSize / 4};

@@ -245,6 +245,7 @@ void native_objc_prepare(const std::string &cache_path) {
         if (addrs[i] == ~0ull) continue;
         if (names[i] == "_objc_msgSend") g_msgsend = addrs[i];
         else if (names[i] == "__objc_msgSend_uncached") g_uncached = addrs[i];
+        else if (dump_arc && names[i] == "_objc_msgSendSuper2") g_arc_dump_syms.push_back({"_objc_msgSendSuper2", addrs[i]});
     }
     if (!g_uncached && g_msgsend) g_uncached = g_msgsend + (kDefaultUncached - kDefaultMsgSend);
     if (!g_msgsend || !g_uncached) {
