@@ -75,12 +75,39 @@ enum AssetSymbols {
         words(name).map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined()
     }
 
-    static func swift(_ assets: [Asset]) -> String {
+    private static func uniqueBySwiftName(_ assets: [Asset]) -> [Asset] {
+        var seen: Set<String> = []
+        return assets.filter { seen.insert(swiftName($0.name)).inserted }
+    }
+
+    private static func escapeLiteral(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    static func swift(_ assets: [Asset], generateExtensions: Bool = false) -> String {
         var out = """
         import Foundation
         #if canImport(DeveloperToolsSupport)
         import DeveloperToolsSupport
         #endif
+
+        """
+        if generateExtensions {
+            out += """
+            #if canImport(AppKit)
+            import AppKit
+            #endif
+            #if canImport(UIKit)
+            import UIKit
+            #endif
+            #if canImport(SwiftUI)
+            import SwiftUI
+            #endif
+
+            """
+        }
+        out += """
 
         #if SWIFT_PACKAGE
         private let resourceBundle = Foundation.Bundle.module
@@ -91,19 +118,102 @@ enum AssetSymbols {
 
 
         """
-        for (isColor, kind, mark) in [(true, "ColorResource", "Color"), (false, "ImageResource", "Image")] {
-            let group = assets.filter { $0.isColor == isColor }
+        let colors = uniqueBySwiftName(assets.filter(\.isColor))
+        let images = uniqueBySwiftName(assets.filter { !$0.isColor })
+
+        for (group, isColor, kind, mark) in [(colors, true, "ColorResource", "Color"), (images, false, "ImageResource", "Image")] {
             guard !group.isEmpty else { continue }
             out += "// MARK: - \(mark) Symbols -\n\n"
             out += "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)\n"
             out += "extension DeveloperToolsSupport.\(kind) {\n\n"
             for asset in group {
                 let what = isColor ? "color" : "image"
-                out += "    /// The \"\(asset.name)\" asset catalog \(what) resource.\n"
+                let lit = escapeLiteral(asset.name)
+                out += "    /// The \"\(lit)\" asset catalog \(what) resource.\n"
                 out += "    static let \(escapedSwiftName(asset.name)) = DeveloperToolsSupport.\(kind)"
-                out += "(name: \"\(asset.name)\", bundle: resourceBundle)\n\n"
+                out += "(name: \"\(lit)\", bundle: resourceBundle)\n\n"
             }
             out += "}\n\n"
+        }
+
+        if generateExtensions {
+            if !colors.isEmpty {
+                out += "// MARK: - Color Extensions -\n\n"
+                out += "#if canImport(AppKit) && !targetEnvironment(macCatalyst)\n"
+                out += "@available(macOS 10.13, *)\n"
+                out += "extension AppKit.NSColor {\n\n"
+                for asset in colors {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog color.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): AppKit.NSColor {\n"
+                    out += "        AppKit.NSColor(named: \"\(lit)\", bundle: resourceBundle)!\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+
+                out += "#if canImport(UIKit) && !os(watchOS)\n"
+                out += "@available(iOS 11.0, tvOS 11.0, *)\n"
+                out += "extension UIKit.UIColor {\n\n"
+                for asset in colors {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog color.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): UIKit.UIColor {\n"
+                    out += "        UIKit.UIColor(named: \"\(lit)\", in: resourceBundle, compatibleWith: nil)!\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+
+                out += "#if canImport(SwiftUI)\n"
+                out += "@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)\n"
+                out += "extension SwiftUI.Color {\n\n"
+                for asset in colors {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog color.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): SwiftUI.Color {\n"
+                    out += "        SwiftUI.Color(\"\(lit)\", bundle: resourceBundle)\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+            }
+
+            if !images.isEmpty {
+                out += "// MARK: - Image Extensions -\n\n"
+                out += "#if canImport(AppKit) && !targetEnvironment(macCatalyst)\n"
+                out += "@available(macOS 10.7, *)\n"
+                out += "extension AppKit.NSImage {\n\n"
+                for asset in images {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog image.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): AppKit.NSImage {\n"
+                    out += "        resourceBundle.image(forResource: \"\(lit)\")!\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+
+                out += "#if canImport(UIKit) && !os(watchOS)\n"
+                out += "@available(iOS 11.0, tvOS 11.0, *)\n"
+                out += "extension UIKit.UIImage {\n\n"
+                for asset in images {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog image.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): UIKit.UIImage {\n"
+                    out += "        UIKit.UIImage(named: \"\(lit)\", in: resourceBundle, compatibleWith: nil)!\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+
+                out += "#if canImport(SwiftUI)\n"
+                out += "@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)\n"
+                out += "extension SwiftUI.Image {\n\n"
+                for asset in images {
+                    let lit = escapeLiteral(asset.name)
+                    out += "    /// The \"\(lit)\" asset catalog image.\n"
+                    out += "    static var \(escapedSwiftName(asset.name)): SwiftUI.Image {\n"
+                    out += "        SwiftUI.Image(\"\(lit)\", bundle: resourceBundle)\n"
+                    out += "    }\n\n"
+                }
+                out += "}\n#endif\n\n"
+            }
         }
         return out
     }
