@@ -458,3 +458,31 @@ fn display_p3_xib_color_compiles_and_sweetpad_normalizer_rewrites() {
     assert!(norm.contains(r#"customColorSpace="sRGB""#));
     assert!(!norm.contains(r#"customColorSpace="displayP3""#));
 }
+
+#[test]
+fn button_enabled_and_control_state_attrs_compile() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <button opaque="NO" contentMode="scaleToFill" enabled="NO" contentHorizontalAlignment="center" contentVerticalAlignment="center" buttonType="system" lineBreakMode="middleTruncation" translatesAutoresizingMaskIntoConstraints="NO" id="btn-1">
+                    <rect key="frame" x="8" y="4" width="60" height="36"/>
+                    <state key="normal" title="Next"/>
+                </button>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-btn-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let out = compile_xib(&ctx(None), tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    let raw = out.expect("button with enabled=NO should compile natively");
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.keys.iter().any(|k| k == "UIDisabled"));
+}

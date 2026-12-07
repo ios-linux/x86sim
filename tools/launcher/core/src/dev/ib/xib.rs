@@ -50,7 +50,7 @@ const FONT_STYLES: [(&str, &str, i64, f64); 5] = [
 pub const EVENT_MASKS: [(&str, i64); 2] = [("touchUpInside", 64), ("valueChanged", 4096)];
 const LINE_BREAK_MODES: [(&str, i64); 6] = [("wordWrap", 0), ("characterWrap", 1), ("clip", 2), ("headTruncation", 3), ("tailTruncation", 4), ("middleTruncation", 5)];
 pub const RESIZE_FLAGS: [(&str, i64); 6] = [("widthSizable", 2), ("heightSizable", 16), ("flexibleMinX", 1), ("flexibleMaxX", 4), ("flexibleMinY", 8), ("flexibleMaxY", 32)];
-const BUTTON_STATES: [(&str, i64); 2] = [("normal", 0), ("highlighted", 1)];
+const BUTTON_STATES: [(&str, i64); 4] = [("normal", 0), ("highlighted", 1), ("disabled", 2), ("selected", 4)];
 pub const CONTENT_MODES: [(&str, i64); 8] = [("scaleToFill", 0), ("center", 4), ("left", 7), ("scaleAspectFit", 1), ("redraw", 3), ("top", 5), ("bottom", 6), ("right", 8)];
 /// NSLayoutAttribute as Apple encodes it (standard order shifted by one)
 pub const ATTRIBUTES: &str = "left=1,right=2,top=3,bottom=4,leading=5,trailing=6,width=7,height=8,centerX=9,centerY=10,baseline=11,firstBaseline=12,lastBaseline=11";
@@ -373,7 +373,7 @@ fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
         "cell-label" => "opaque multipleTouchEnabled contentMode insetsLayoutMarginsFromSafeArea text textAlignment lineBreakMode baselineAdjustment adjustsFontForContentSizeCategory adjustsFontSizeToFit ambiguous id",
         "stackView" => "opaque contentMode id axis distribution alignment spacing translatesAutoresizingMaskIntoConstraints",
         "textField" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment placeholder textAlignment adjustsFontForContentSizeCategory minimumFontSize translatesAutoresizingMaskIntoConstraints",
-        "button" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment buttonType lineBreakMode translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider",
+        "button" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment buttonType lineBreakMode translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider enabled selected highlighted userLabel hidden horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority",
         "imageView" => "contentMode id opaque clipsSubviews userInteractionEnabled image catalog horizontalHuggingPriority verticalHuggingPriority translatesAutoresizingMaskIntoConstraints",
         "switch" => "opaque contentMode id userLabel ambiguous horizontalHuggingPriority verticalHuggingPriority contentHorizontalAlignment contentVerticalAlignment translatesAutoresizingMaskIntoConstraints on customClass customModule customModuleProvider",
         "slider" => "opaque contentMode id userLabel contentHorizontalAlignment contentVerticalAlignment value minValue maxValue translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider",
@@ -406,7 +406,7 @@ fn allowed_subs(shape: &str) -> &'static [&'static str] {
         "cell-label" => &["frame", "autoresizingMask", "fontDescription", "textColor", "highlightedColor"],
         "stackView" => &["frame", "subviews", "autoresizingMask", "constraints", "userDefinedRuntimeAttributes"],
         "textField" => &["frame", "autoresizingMask", "fontDescription", "textInputTraits", "constraints", "userDefinedRuntimeAttributes"],
-        "button" => &["frame", "autoresizingMask", "constraints", "fontDescription", "imageEdgeInsets", "normal", "highlighted", "userDefinedRuntimeAttributes", "connections"],
+        "button" => &["frame", "autoresizingMask", "constraints", "fontDescription", "imageEdgeInsets", "contentEdgeInsets", "titleEdgeInsets", "tintColor", "normal", "highlighted", "disabled", "selected", "userDefinedRuntimeAttributes", "connections"],
         _ => &[],
     }
 }
@@ -1507,11 +1507,28 @@ fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, id_map: &mu
     set_id(id_map, el, o);
     add_frame(b, o, el)?;
     b.add_bool(o, "UIDeepDrawRect", false);
+    if let Some(h) = el.get("hidden") {
+        b.add_bool(o, "UIHidden", h != "YES");
+    }
     b.add_bool(o, "UIAutoresizeSubviews", false);
     b.add_i8(o, "UIAutoresizingMask", autoresizing_mask(el, where_, 36)?);
+    if let Some(t) = el.find("color[@key='tintColor']") {
+        let c = color_el(b, Some(t), where_, res)?;
+        b.add_ref(o, "UITintColor", c);
+    }
     does_not_translate(b, o, el, in_cons);
     let group = own_constraints(b, el, o, id_map, where_)?;
+    hugging(b, o, el, where_)?;
     view_tail(b, o);
+    if el.get("enabled") == Some("NO") {
+        b.add_bool(o, "UIDisabled", false);
+    }
+    if el.get("selected") == Some("YES") {
+        b.add_bool(o, "UISelected", false);
+    }
+    if el.get("highlighted") == Some("YES") {
+        b.add_bool(o, "UIHighlighted", false);
+    }
     let stateful = b.array("NSMutableDictionary", &[]);
     for st in el.findall("state") {
         let skey = attr(st, "key", where_)?;
@@ -1547,13 +1564,19 @@ fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, id_map: &mu
     let default = El { tag: "fontDescription".into(), attrs: vec![("type".into(), "system".into()), ("pointSize".into(), "18".into())], ..Default::default() };
     let font = build_font(b, fd.unwrap_or(&default), where_)?;
     b.add_ref(o, "UIFont", font);
-    if let Some(inset) = el.find("inset[@key='imageEdgeInsets']") {
-        if custom {
-            refuse!("<button> imageEdgeInsets on customClass button not supported ({where_})");
+    for (xml_key, nib_key) in [
+        ("contentEdgeInsets", "UIContentEdgeInsets"),
+        ("titleEdgeInsets", "UITitleEdgeInsets"),
+        ("imageEdgeInsets", "UIImageEdgeInsets"),
+    ] {
+        if let Some(inset) = el.find(&format!("inset[@key='{xml_key}']")) {
+            if custom && xml_key == "imageEdgeInsets" {
+                refuse!("<button> imageEdgeInsets on customClass button not supported ({where_})");
+            }
+            let f = |k: &str| pf(Some(inset.get(k).unwrap_or("0.0")));
+            // UIEdgeInsets (top, left, bottom, right)
+            b.add_geom(o, nib_key, &[f("minY")?, f("minX")?, f("maxY")?, f("maxX")?]);
         }
-        let f = |k: &str| pf(Some(inset.get(k).unwrap_or("0.0")));
-        // UIEdgeInsets (top, left, bottom, right)
-        b.add_geom(o, "UIImageEdgeInsets", &[f("minY")?, f("minX")?, f("maxY")?, f("maxX")?]);
     }
     b.add_nil(o, "UIButtonConfiguration");
     if custom {

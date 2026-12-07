@@ -368,6 +368,18 @@ static int64_t shim_sandbox_extension_consume(const char* token)
 DYLD_INTERPOSE(shim_sandbox_extension_consume, sandbox_extension_consume)
 static int shim_sandbox_extension_release(int64_t handle) { return 0; }
 DYLD_INTERPOSE(shim_sandbox_extension_release, sandbox_extension_release)
+// Sandbox permission queries also invoke __mac_syscall("Sandbox"), returning -1/ENOSYS under Darling.
+// Nothing is sandboxed in x86sim, so report allowed (0) instead of failing security-scoped transfers
+// (e.g. PHPickerViewController loadFileRepresentation / PhotosPicker.appex / FileProvider).
+extern int sandbox_check(pid_t, const char*, int, ...);
+extern int sandbox_check_by_audit_token(audit_token_t, const char*, int, ...);
+extern int sandbox_check_by_uniqueid(uid_t, pid_t, const char*, int, ...);
+static int shim_sandbox_check(pid_t pid, const char* op, int type, ...) { (void)pid; (void)op; (void)type; return 0; }
+DYLD_INTERPOSE(shim_sandbox_check, sandbox_check)
+static int shim_sandbox_check_by_audit_token(audit_token_t t, const char* op, int type, ...) { (void)t; (void)op; (void)type; return 0; }
+DYLD_INTERPOSE(shim_sandbox_check_by_audit_token, sandbox_check_by_audit_token)
+static int shim_sandbox_check_by_uniqueid(uid_t uid, pid_t pid, const char* op, int type, ...) { (void)uid; (void)pid; (void)op; (void)type; return 0; }
+DYLD_INTERPOSE(shim_sandbox_check_by_uniqueid, sandbox_check_by_uniqueid)
 
 // x86Sim: no Metal here. IconFoundation's -[IFConcreteImage ICRIconLayer] (and CALayer, which calls it) builds the icon layer natively
 // (ICRIconLayer: needs an RBDevice, i.e. Metal, and the image's layer data, which iconservicesagent cannot

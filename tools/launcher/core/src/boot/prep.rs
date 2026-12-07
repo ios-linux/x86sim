@@ -446,7 +446,7 @@ fn discover_xpc_frameworks(runtime: &Path) -> Vec<(PathBuf, String)> {
     found
 }
 
-fn extract_cached_framework(fw_dir: &Path, scratch: &Path, cache: &Path, name: &str) -> Result<()> {
+fn extract_cached_framework(runtime: &Path, fw_dir: &Path, scratch: &Path, cache: &Path, name: &str) -> Result<()> {
     let out = fw_dir.join(name);
     if std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
         return Ok(());
@@ -454,16 +454,23 @@ fn extract_cached_framework(fw_dir: &Path, scratch: &Path, cache: &Path, name: &
     let tmp = scratch.join(format!("xpc-framework-extract-{name}"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    info!("extracting {name} from the dyld cache...");
-    let ok = std::process::Command::new("ipsw")
+    let rel = fw_dir.strip_prefix(runtime).unwrap_or(fw_dir);
+    let cache_path = format!("/{}/{name}", rel.to_string_lossy().trim_start_matches('/'));
+    info!("extracting {cache_path} from the dyld cache...");
+    let res = std::process::Command::new("ipsw")
         .args(["dyld", "extract"])
         .arg(cache)
-        .args([name, "-o"])
+        .args([cache_path.as_str(), "-o"])
         .arg(&tmp)
-        .status()
+        .output()
         .map_err(|e| anyhow::anyhow!("need ipsw (dyld extract): {e}"))?;
-    anyhow::ensure!(ok.success() && tmp.join(name).is_file(), "ipsw dyld extract gave no {name} binary");
-    std::fs::copy(tmp.join(name), &out)?;
+    let extracted = [tmp.join(name), tmp.join(rel).join(name)].into_iter().find(|p| p.is_file());
+    if !res.status.success() || extracted.is_none() {
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        let _ = std::fs::remove_dir_all(&tmp);
+        anyhow::bail!("ipsw dyld extract {cache_path} failed ({}): {}", res.status, stderr.trim());
+    }
+    std::fs::copy(extracted.unwrap(), &out)?;
     std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
@@ -474,7 +481,7 @@ pub fn extract_xpc_frameworks(runtime: &Path, scratch: &Path) -> Result<()> {
     let cache = runtime.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64");
     anyhow::ensure!(cache.is_file(), "missing cache {}", cache.display());
     for (fw_dir, name) in discover_xpc_frameworks(runtime) {
-        if let Err(e) = extract_cached_framework(&fw_dir, scratch, &cache, &name) {
+        if let Err(e) = extract_cached_framework(runtime, &fw_dir, scratch, &cache, &name) {
             if name == "Metal" {
                 return Err(e);
             }
