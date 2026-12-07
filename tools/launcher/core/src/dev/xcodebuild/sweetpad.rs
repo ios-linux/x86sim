@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use regex_lite::Regex;
 use serde_json::{json, Value as J};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -149,6 +150,12 @@ pub fn passthrough(x: &Ctx) -> Result<Vec<String>> {
     if a.sdk().ends_with("simulator") && !out.iter().any(|s| s.starts_with("ARCHS=") || s.starts_with("ARCHS[")) {
         out.push("ARCHS=arm64".into());
     }
+    // Pass our actool@lines wrapper explicitly so Swift Build invokes the patched actool over SweetPad's cache (#55).
+    if !out.iter().any(|s| key(s) == "ACTOOL") {
+        if let Some(w) = helpers::actool_wrapper_path() {
+            out.push(format!("ACTOOL={}", w.display()));
+        }
+    }
     // SwiftUI's macros from the SDK bundle's OpenAppleMacrosServer (@State on a backticked property), ahead of
     // sweetpad's: the first plugin named wins
     let oam = sdk_bundle()?.join("OpenAppleMacrosServer");
@@ -234,7 +241,12 @@ pub fn run(x: &mut Ctx, cmd: &[&str], extra: &[String], stream: bool) -> Result<
     if keep.is_none() {
         x.temp_events.push(events.clone());
     }
-    let _pbx_guard = stage_missing_package_product_dependencies(&a.project_files());
+    let watch_sdk_missing = (a.sdk() == "iphonesimulator" || a.sdk() == "iphoneos")
+        && sdk_bundle().ok().is_some_and(|b| {
+            !b.join("Developer/Platforms/WatchOS.platform/Developer/SDKs").is_dir()
+                && !b.join("Developer/Platforms/WatchSimulator.platform/Developer/SDKs").is_dir()
+        });
+    let _pbx_guard = stage_missing_package_product_dependencies(&a.project_files(), watch_sdk_missing);
     let (r, w) = std::io::pipe()?;
     let mut child = Command::new(&sp).args(&full).envs(env).stdout(w.try_clone()?).stderr(w).spawn().with_context(|| sp.display().to_string())?;
     x.last = super::LastBuild { started: Some(super::now()), events: Some(events), ..Default::default() };
@@ -858,7 +870,82 @@ pub(crate) fn skip_macos_crashlytics_script_phases(text: &str) -> Option<String>
     applied.then_some(out)
 }
 
-fn stage_missing_package_product_dependencies(project_files: &[PathBuf]) -> PbxprojPkgDepGuard {
+/// Removes references to watchOS companion targets (`watchapp` / `watchapp2` / `watchkit2-extension` or
+/// `SDKROOT = watchos`) and `Embed Watch Content` copy-files phases from host iOS targets when the installed
+/// slim Darwin SDK omits `WatchOS.platform` / `WatchSimulator.platform`. `PbxprojPkgDepGuard` restores exact
+/// original bytes on drop.
+pub(crate) fn skip_missing_watchos_targets(text: &str) -> Option<String> {
+    let doc = match crate::dev::pbxproj::parse(text).ok()? {
+        plist::Value::Dictionary(d) => d,
+        _ => return None,
+    };
+    let pbx = crate::dev::pbxproj::Pbxproj { doc };
+    let mut watch_targets: HashSet<String> = HashSet::new();
+    for (tid, target) in pbx.of_isa("PBXNativeTarget") {
+        let ptype = crate::dev::pbxproj::str(target, "productType").unwrap_or("");
+        let is_watch_type = matches!(
+            ptype,
+            "com.apple.product-type.application.watchapp"
+                | "com.apple.product-type.application.watchapp2"
+                | "com.apple.product-type.watchkit-extension"
+                | "com.apple.product-type.watchkit2-extension"
+        );
+        let is_watch_sdk = crate::dev::pbxproj::str(target, "buildConfigurationList")
+            .and_then(|id| pbx.object(id))
+            .and_then(|cl| cl.get("buildConfigurations"))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_string())
+            .filter_map(|id| pbx.object(id))
+            .any(|cfg| {
+                cfg.get("buildSettings")
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|bs| bs.get("SDKROOT"))
+                    .and_then(|v| v.as_string())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("watchos"))
+            });
+        if is_watch_type || is_watch_sdk {
+            watch_targets.insert(tid.to_string());
+        }
+    }
+    if watch_targets.is_empty() {
+        return None;
+    }
+    let mut drop_dep_ids: HashSet<String> = HashSet::new();
+    for (did, dep) in pbx.of_isa("PBXTargetDependency") {
+        if crate::dev::pbxproj::str(dep, "target").is_some_and(|t| watch_targets.contains(t)) {
+            drop_dep_ids.insert(did.to_string());
+        }
+    }
+    let mut drop_phase_ids: HashSet<String> = HashSet::new();
+    for (pid, phase) in pbx.of_isa("PBXCopyFilesBuildPhase") {
+        let name = crate::dev::pbxproj::str(phase, "name").unwrap_or("");
+        let dst = crate::dev::pbxproj::str(phase, "dstPath").unwrap_or("");
+        if name.contains("Embed Watch Content") || dst.contains("$(CONTENTS_FOLDER_PATH)/Watch") {
+            drop_phase_ids.insert(pid.to_string());
+        }
+    }
+    if drop_dep_ids.is_empty() && drop_phase_ids.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut applied = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let tok = trimmed.split(|c: char| c.is_whitespace() || c == ',' || c == ';').next().unwrap_or("");
+        if (!drop_dep_ids.is_empty() && drop_dep_ids.contains(tok) && trimmed.contains(','))
+            || (!drop_phase_ids.is_empty() && drop_phase_ids.contains(tok) && trimmed.contains(','))
+        {
+            applied = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    applied.then_some(out)
+}
+
+fn stage_missing_package_product_dependencies(project_files: &[PathBuf], watch_sdk_missing: bool) -> PbxprojPkgDepGuard {
     let mut saved = Vec::new();
     for path in project_files {
         let Ok(orig) = std::fs::read(path) else { continue };
@@ -880,6 +967,16 @@ fn stage_missing_package_product_dependencies(project_files: &[PathBuf]) -> Pbxp
             ));
             current = patched;
             changed = true;
+        }
+        if watch_sdk_missing {
+            if let Some(patched) = skip_missing_watchos_targets(&current) {
+                say(&format!(
+                    "pruning watchOS companion target dependencies in {} because WatchOS SDK is not installed (restored after build)",
+                    path.display()
+                ));
+                current = patched;
+                changed = true;
+            }
         }
         if changed && std::fs::write(path, current.as_bytes()).is_ok() {
             saved.push((path.clone(), orig));
@@ -1001,5 +1098,62 @@ mod tests {
         assert!(crate::dev::pbxproj::str(sh1, "shellScript").unwrap().contains("skipping macOS-only Crashlytics"));
         // Idempotent on second pass.
         assert!(skip_macos_crashlytics_script_phases(&patched).is_none());
+    }
+
+    #[test]
+    fn prunes_missing_watchos_companion_targets_only() {
+        let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objects = {
+		APP001 /* App */ = {
+			isa = PBXNativeTarget;
+			productType = "com.apple.product-type.application";
+			buildPhases = (
+				PH0001 /* Sources */,
+				CP0001 /* Embed Watch Content */,
+			);
+			dependencies = (
+				DEP001 /* WatchApp */,
+				DEP002 /* WidgetExt */,
+			);
+		};
+		WCH001 /* WatchApp */ = {
+			isa = PBXNativeTarget;
+			productType = "com.apple.product-type.application.watchapp2";
+		};
+		WDG001 /* WidgetExt */ = {
+			isa = PBXNativeTarget;
+			productType = "com.apple.product-type.app-extension";
+		};
+		DEP001 /* WatchApp */ = {
+			isa = PBXTargetDependency;
+			target = WCH001;
+		};
+		DEP002 /* WidgetExt */ = {
+			isa = PBXTargetDependency;
+			target = WDG001;
+		};
+		CP0001 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			name = "Embed Watch Content";
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+		};
+	};
+}
+"#;
+        let patched = skip_missing_watchos_targets(pbx).expect("should prune watchOS dependency and copy phase");
+        assert!(!patched.contains("DEP001 /* WatchApp */,"));
+        assert!(!patched.contains("CP0001 /* Embed Watch Content */,"));
+        assert!(patched.contains("DEP002 /* WidgetExt */,"));
+        assert!(patched.contains("PH0001 /* Sources */,"));
+        let doc = match crate::dev::pbxproj::parse(&patched).expect("valid pbxproj") {
+            plist::Value::Dictionary(d) => d,
+            _ => panic!("expected dictionary"),
+        };
+        let parsed = crate::dev::pbxproj::Pbxproj { doc };
+        let app = parsed.object("APP001").expect("APP001 exists");
+        assert_eq!(app.get("dependencies").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+        assert_eq!(app.get("buildPhases").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
     }
 }

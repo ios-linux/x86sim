@@ -709,6 +709,7 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
         if (auto w = astc_read_code(a)) return w;
         if (auto w = lzfse_read_code(a)) return w;
         if (auto w = dyldapi_read_code(a)) return w;
+        if (auto w = objc_exc_read_code(a)) return w;
         if (auto w = agout_read_code(a)) return w;
         if (auto w = agchk_read_code(a)) return w;
         if (__builtin_expect(!blwatch_sites().empty() || blwatch_named_init(), 0))
@@ -1198,6 +1199,7 @@ void GuestThread::CallSVC(uint32_t swi) {
     if (swi == kLzfseSvcA || swi == kLzfseSvcB) { lzfse_step(*this, swi == kLzfseSvcB); return; }
     if (swi >= kLzfseSvcDestroy && swi <= kLzfseSvcInit) { lzfse_stream_step(*this, swi); return; }
     if (swi >= kDyldApiGetSegSvc && swi <= kDyldApiHdrAtSvc) { dyldapi_step(*this, swi); return; }
+    if (swi == kObjcExcThrowSvc) { objc_exc_step(*this); return; }
     if (swi == kBlWatchSvc) {  // X86SIM_A64_BLWATCH: the original b / bl at svc's address, logged and made
         const u64 site = pc0 - 4;
         const u32 insn = rd<u32>(site);

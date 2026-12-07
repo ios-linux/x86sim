@@ -92,6 +92,7 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     int dbg_reason = 0, dbg_sig = 0;
     u64 dbg_info[3]{};  // Mach exception type, code, subcode
     bool dbg_reported = false, dbg_step_pending = false;
+    char last_objc_exception[512]{};  // PR #77 (#60): last thrown NSException summary on this thread
     std::unique_ptr<Dynarmic::A64::Jit> dbg_aux;  // single steps inside a nested call (this Jit is in Run())
 
     GuestThread();
@@ -206,6 +207,10 @@ constexpr u32 kLzfseSvcInit = 0xffed, kLzfseSvcReinit = 0xffec, kLzfseSvcProc = 
 // "svc #0xffe9".."#0xffe5": native libdyld.dylib Mach-O segment/unwind/section cache (dyldapi.cpp)
 constexpr u32 kDyldApiHdrAtSvc = 0xffe9, kDyldApiPathAtSvc = 0xffe8, kDyldApiUnwindSvc = 0xffe7,
               kDyldApiGetSectSvc = 0xffe6, kDyldApiGetSegSvc = 0xffe5;
+// "svc #0xffe4": PR #77 (#60) _objc_exception_throw NSException diagnostic capture (objc.cpp)
+constexpr u32 kObjcExcThrowSvc = 0xffe4;
+std::optional<u32> objc_exc_read_code(u64 a);
+void objc_exc_step(GuestThread &t);
 void dyldapi_prepare(const std::string &cache_path);
 void dyldapi_install(GuestThread &t);
 std::optional<u32> dyldapi_read_code(u64 a);
