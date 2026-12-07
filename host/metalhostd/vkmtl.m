@@ -63,9 +63,23 @@ static void vk_log_line(const char* fmt, ...) {
 		pthread_mutex_lock(&g_direct_log_lock);
 		if (!g_direct_log_fp) {
 			const char* prog = getprogname();
-			char path[256];
-			snprintf(path, sizeof(path), "/private/tmp/vkmtl-direct-%s-%d.log", prog ? prog : "proc", (int)getpid());
-			g_direct_log_fp = fopen(path, "a");
+			const char* sock = getenv("X86SIM_MTLVK_SOCKET");
+			char path[512];
+			if (sock && *sock) {
+				const char* slash = strrchr(sock, '/');
+				if (slash && slash > sock) {
+					size_t dlen = (size_t)(slash - sock);
+					if (dlen < 360) {
+						snprintf(path, sizeof(path), "/Volumes/SystemRoot%.*s/vkmtl-direct-%s-%d.log",
+							(int)dlen, sock, prog ? prog : "proc", (int)getpid());
+						g_direct_log_fp = fopen(path, "a");
+					}
+				}
+			}
+			if (!g_direct_log_fp) {
+				snprintf(path, sizeof(path), "/private/tmp/vkmtl-direct-%s-%d.log", prog ? prog : "proc", (int)getpid());
+				g_direct_log_fp = fopen(path, "a");
+			}
 		}
 		if (g_direct_log_fp) {
 			fprintf(g_direct_log_fp, "vkmtl: %s\n", buf);
@@ -317,10 +331,11 @@ static int vk_connect(void) {
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding base: logs selectors we don't implement (answering zero) instead of raising
 
-static const char* const kProtocols[] = { "MTLDevice", "MTLBuffer", "MTLTexture", "MTLResource", "MTLAllocation",
-	"MTLCommandQueue", "MTLCommandBuffer", "MTLBlitCommandEncoder", "MTLRenderCommandEncoder", "MTLCommandEncoder",
-	"MTLSharedEvent", "MTLEvent", "MTLFence", "MTLComputeCommandEncoder", "MTLLibrary", "MTLFunction",
-	"MTLComputePipelineState", "MTLSamplerState", "MTLRenderPipelineState", "MTLDepthStencilState", NULL };
+static const char* const kProtocols[] = { "MTLDevice", "MTLDeviceSPI", "MTLBuffer", "MTLBufferSPI", "MTLTexture", "MTLTextureSPI",
+	"MTLResource", "MTLResourceSPI", "MTLAllocation", "MTLCommandQueue", "MTLCommandQueueSPI", "MTLCommandBuffer", "MTLCommandBufferSPI",
+	"MTLBlitCommandEncoder", "MTLBlitCommandEncoderSPI", "MTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI", "MTLCommandEncoder",
+	"MTLSharedEvent", "MTLEvent", "MTLFence", "MTLComputeCommandEncoder", "MTLComputeCommandEncoderSPI", "MTLLibrary", "MTLLibrarySPI",
+	"MTLFunction", "MTLFunctionSPI", "MTLComputePipelineState", "MTLSamplerState", "MTLRenderPipelineState", "MTLDepthStencilState", NULL };
 
 @interface VKMTLObject : NSObject {
 @public
@@ -2099,6 +2114,10 @@ static _Atomic uint32_t* vk_pending(void) {
 	[_queue vkEnqueue:self];
 	if (_status < MTLCommandBufferStatusEnqueued) _status = MTLCommandBufferStatusEnqueued;
 }
+- (void)commitAndHold { [self commit]; }
+- (void)commitWithOptions:(NSDictionary*)opts { (void)opts; [self commit]; }
+- (void)commitAndWaitUntilCompleted { [self commit]; [self waitUntilCompleted]; }
+- (void)commitAndWaitUntilScheduled { [self commit]; [self waitUntilScheduled]; }
 - (void)commit {
 	if (_status >= MTLCommandBufferStatusCommitted) { VKLOG("command buffer committed twice"); return; }
 	// x86Sim: a render encoder not ended yet is not sent (it was in a list of its own until its endEncoding)
@@ -2734,7 +2753,10 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
 	return f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3;
 }
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { (void)fs; return NO; }
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
+	// Match MTLSimDevice / Common3 capability: iOS GPU families 1..4 (MTLFeatureSet_iOS_GPUFamily1_v1..4_v1 = 0..14).
+	return fs <= 14;
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f {
 	NSUInteger a = _linearAlignment ?: 256;
 	NSUInteger bpp = vk_bytes_per_pixel(f);
@@ -3532,6 +3554,24 @@ static void vk_register_protocols(void) {
 	for (int i = 0; map[i].cls; i++) {
 		Class c = objc_getClass(map[i].cls);
 		if (c && map[i].proto) class_addProtocol(c, map[i].proto);
+	}
+	struct { const char* cls; const char* spi; } spi_map[] = {
+		{ "VKMTLDevice", "MTLDeviceSPI" },
+		{ "VKMTLBuffer", "MTLBufferSPI" },
+		{ "VKMTLTexture", "MTLTextureSPI" },
+		{ "VKMTLLibrary", "MTLLibrarySPI" },
+		{ "VKMTLFunction", "MTLFunctionSPI" },
+		{ "VKMTLCommandQueue", "MTLCommandQueueSPI" },
+		{ "VKMTLCommandBuffer", "MTLCommandBufferSPI" },
+		{ "VKMTLBlitCommandEncoder", "MTLBlitCommandEncoderSPI" },
+		{ "VKMTLComputeCommandEncoder", "MTLComputeCommandEncoderSPI" },
+		{ "VKMTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI" },
+		{ NULL, NULL },
+	};
+	for (int i = 0; spi_map[i].cls; i++) {
+		Class c = objc_getClass(spi_map[i].cls);
+		Protocol* p = objc_getProtocol(spi_map[i].spi);
+		if (c && p) class_addProtocol(c, p);
 	}
 }
 

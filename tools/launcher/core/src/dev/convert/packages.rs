@@ -287,9 +287,22 @@ impl Generator {
         let local_refs: BTreeMap<&str, &Dictionary> = self.pbx.of_isa("XCLocalSwiftPackageReference").collect();
         let revs = self.resolved_revisions();
         let mut seen_prod = BTreeSet::new();
-        // 1: the explicit products
+        // 1: the explicit products (both target.packageProductDependencies and Frameworks phase PBXBuildFile.productRef)
         let (mut explicit, mut decl_local, mut local_paths) = (vec![], IndexMap::<String, String>::new(), vec![]);
-        for dep in super::ids(target, "packageProductDependencies").into_iter().filter_map(|i| self.pbx.object(i)) {
+        let mut dep_ids: Vec<&str> = super::ids(target, "packageProductDependencies");
+        for (_, phase) in self.pbx.refs(target, "buildPhases") {
+            if pbxproj::str(phase, "isa") != Some("PBXFrameworksBuildPhase") {
+                continue;
+            }
+            for (_, bf) in self.pbx.refs(phase, "files") {
+                if let Some(pref) = pbxproj::str(bf, "productRef").filter(|s| !s.is_empty()) {
+                    if !dep_ids.contains(&pref) {
+                        dep_ids.push(pref);
+                    }
+                }
+            }
+        }
+        for dep in dep_ids.into_iter().filter_map(|i| self.pbx.object(i)) {
             let Some(name) = nz(dep, "productName").filter(|n| !seen_prod.contains(*n)) else { continue };
             seen_prod.insert(name.to_string());
             let pkg = pbxproj::str(dep, "package").unwrap_or_default();
