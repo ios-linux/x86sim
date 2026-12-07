@@ -1851,7 +1851,7 @@ fn table_view<'a>(b: &mut B<'a>, tv: &'a El, where_: &str, res: &'a Res, id_map:
     // the footer subtree is made right after the table's subviews array, before the data source and sections
     if let Some(footer) = tv.find("view[@key='tableFooterView']") {
         let subs = b.array("NSMutableArray", &[]);
-        let (f, fdecode, fevents, _) = xib::build_view(b, footer, where_, Some(res), false, id_map)?;
+        let (f, fdecode, _, fevents, _) = xib::build_view(b, footer, where_, Some(res), false, id_map)?;
         id_map.insert(footer.get("id").unwrap_or("").into(), f);
         if let Some(cy) = b.ctx.nav_bar_center_y {
             // Apple re-anchors the static-table footer under the navigation bar
