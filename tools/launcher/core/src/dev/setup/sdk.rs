@@ -471,9 +471,12 @@ pub fn install_oam(say: Say) -> Result<()> {
     swift_build(&src, &["-c", "release", "--build-system", "native", "--static-swift-stdlib", "--product", "OpenAppleMacrosServer"], say)?;
     install(&src.join(".build/release/OpenAppleMacrosServer"), &bundle.join("OpenAppleMacrosServer"), 0o755)?;
     let plugins = bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins");
+    let oam_plugins = bundle.join("OpenAppleMacrosPlugins");
     std::fs::create_dir_all(&plugins)?;
-    for f in ["libSwiftDataMacros.so", "libFoundationMacros.so"] {
+    std::fs::create_dir_all(&oam_plugins)?;
+    for f in ["libAppIntentsMacros.so", "libSwiftDataMacros.so", "libFoundationMacros.so", "libTipKitMacros.so"] {
         std::fs::write(plugins.join(f), b"")?;
+        std::fs::write(oam_plugins.join(f), b"")?;
     }
     Ok(())
 }
