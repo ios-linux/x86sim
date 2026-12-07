@@ -55,6 +55,7 @@ u32 g_dispatch_once_f_w0 = 0;
 u64 g_objc_exc_throw = 0;
 u32 g_objc_exc_w0 = 0;
 int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
+int g_arc_armed_autorelease = 0, g_arc_armed_opt = 0;
 int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
 
 static bool tlv_w0_supported(u32 w0) {
@@ -183,7 +184,9 @@ void native_objc_prepare(const std::string &cache_path) {
         static const char *const kWantObjc[] = {
             "_objc_autoreleaseReturnValue", "_objc_claimAutoreleasedReturnValue",
             "_objc_retainAutoreleaseReturnValue", "_objc_retain_x0", "_objc_release_x0",
-            "_objc_retain", "_objc_release", "_objc_opt_class", "_objc_autorelease",
+            "_objc_retain", "_objc_release", "_objc_opt_class", "_objc_opt_isKindOfClass",
+            "_objc_autorelease", "_objc_opt_self", "_objc_opt_new", "_objc_alloc",
+            "_objc_alloc_init", "_objc_allocWithZone", "_objc_rootAllocWithZone",
         };
         for (size_t i = 0; i < objc_names.size(); i++) {
             if (objc_addrs[i] == ~0ull) continue;
@@ -232,7 +235,11 @@ void native_objc_prepare(const std::string &cache_path) {
     const char *arc_env = getenv("X86SIM_A64_INLINE_ARC");
     if (!arc_env || *arc_env != '0') {
         struct Cand {
-            enum Kind { RetainX, ReleaseX, Retain0, Release0, AutoRV, ClaimRV, RetAutoRV } kind;
+            enum Kind {
+                RetainX, ReleaseX, Retain0, Release0,
+                AutoRV, ClaimRV, RetAutoRV,
+                Autorelease, OptClass, OptIsKindOfClass
+            } kind;
             int reg;
             u64 addr;
             const char *name;
@@ -256,17 +263,24 @@ void native_objc_prepare(const std::string &cache_path) {
                 cands.push_back({Cand::ClaimRV, 0, a, "_objc_claimAutoreleasedReturnValue"});
             } else if (objc_names[i] == "_objc_retainAutoreleaseReturnValue") {
                 cands.push_back({Cand::RetAutoRV, 0, a, "_objc_retainAutoreleaseReturnValue"});
+            } else if (objc_names[i] == "_objc_autorelease") {
+                cands.push_back({Cand::Autorelease, 0, a, "_objc_autorelease"});
+            } else if (objc_names[i] == "_objc_opt_class") {
+                cands.push_back({Cand::OptClass, 0, a, "_objc_opt_class"});
+            } else if (objc_names[i] == "_objc_opt_isKindOfClass") {
+                cands.push_back({Cand::OptIsKindOfClass, 0, a, "_objc_opt_isKindOfClass"});
             }
         }
         std::vector<u64> req;
         req.reserve(cands.size());
         for (const auto &c : cands) req.push_back(c.addr);
+        constexpr size_t kArcVerifyWords = 52;
         std::vector<u32> words;
         std::vector<uint8_t> ok;
-        cache_read_words(cache_path, req, 16, words, ok);
+        cache_read_words(cache_path, req, kArcVerifyWords, words, ok);
         for (size_t i = 0; i < cands.size(); i++) {
             if (!ok[i]) continue;
-            const u32 *w = &words[i * 16];
+            const u32 *w = &words[i * kArcVerifyWords];
             const auto &c = cands[i];
             const u32 want_ands = 0xea000000u | ((u32)c.reg << 16) | ((u32)c.reg << 5);
             const bool is_ble = (w[1] & 0xff00001fu) == 0x5400000du;
@@ -282,12 +296,57 @@ void native_objc_prepare(const std::string &cache_path) {
                     else g_arc_release = c.addr;
                     g_arc_armed_release++;
                 }
-            } else {
-                if (w[0] == 0xa9bd57f6u && w[6] == 0x52800580u && w[9] == 0x528005a0u) {
+            } else if (c.kind == Cand::AutoRV || c.kind == Cand::ClaimRV || c.kind == Cand::RetAutoRV) {
+                const bool rv_base = w[0] == 0xa9bd57f6u && w[6] == 0x52800580u && w[9] == 0x528005a0u;
+                const bool auto_marker_ok =
+                    c.kind != Cand::AutoRV ||
+                    (w[32] == 0xf9401008u && w[33] == 0x371000c8u && w[34] == 0xb9400288u &&
+                     w[35] == 0x52807fa9u && w[36] == 0x72b543a9u);
+                if (rv_base && auto_marker_ok) {
                     if (c.kind == Cand::AutoRV) g_arc_autorelease_rv = c.addr;
                     else if (c.kind == Cand::ClaimRV) g_arc_claim_rv = c.addr;
                     else g_arc_retain_autorelease_rv = c.addr;
                     g_arc_armed_rv++;
+                }
+            } else if (c.kind == Cand::Autorelease) {
+                const bool ar_ok =
+                    w[0] == 0xa9bd57f6u &&
+                    w[5] == 0xf100041fu &&
+                    w[10] == 0x361006aau &&
+                    w[12] == 0x370000e8u &&
+                    w[19] == 0xd377fd08u &&
+                    w[21] == 0x52800580u &&
+                    w[24] == 0x528005a0u &&
+                    w[45] == 0xb2400661u &&
+                    w[46] == 0x52800580u &&
+                    ((w[48] == 0x528005a0u && w[49] == 0xaa1403e1u) ||
+                     (w[48] == 0xaa1403e1u && w[49] == 0x528005a0u)) &&
+                    ((w[50] & 0xfc000000u) == 0x94000000u || (w[50] & 0xfc000000u) == 0x14000000u);
+                if (ar_ok) {
+                    inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcAutorelease);
+                    g_arc_armed_autorelease++;
+                }
+            } else if (c.kind == Cand::OptClass) {
+                const bool opt_cls_ok =
+                    w[0] == 0xb4000120u && w[1] == 0xb7f80120u && w[2] == 0xf9400008u &&
+                    w[3] == 0x927dcd08u && w[4] == 0x79c03d09u && w[5] == 0x36f80249u &&
+                    w[6] == 0x12003d29u && w[7] == 0x721e013fu && w[8] == 0x9a800100u &&
+                    w[9] == 0xd65f03c0u;
+                if (opt_cls_ok) {
+                    inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptClass);
+                    g_arc_armed_opt++;
+                }
+            } else if (c.kind == Cand::OptIsKindOfClass) {
+                const bool opt_ikoc_ok =
+                    w[0] == 0xb40001e0u && w[1] == 0xaa0103e2u && w[2] == 0xb7f80200u &&
+                    w[3] == 0xf9400008u && w[4] == 0x927dcd08u && w[5] == 0x79c03d09u &&
+                    w[6] == 0x36f80329u && w[7] == 0xeb02011fu && w[8] == 0x54000100u &&
+                    w[9] == 0xf9400508u && w[10] == 0xf100011fu && w[11] == 0xfa421104u &&
+                    w[12] == 0x54ffffa1u && w[13] == 0xf100011fu && w[14] == 0x1a9f07e0u &&
+                    w[15] == 0xd65f03c0u;
+                if (opt_ikoc_ok) {
+                    inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptIsKindOfClass);
+                    g_arc_armed_opt++;
                 }
             }
         }
@@ -384,7 +443,8 @@ void native_objc_prepare(const std::string &cache_path) {
                 }
             }
         }
-        g_inline_arc = (g_arc_armed_retain + g_arc_armed_release + g_arc_armed_rv + g_arc_armed_tlv + g_arc_armed_once) > 0;
+        g_inline_arc = (g_arc_armed_retain + g_arc_armed_release + g_arc_armed_rv +
+                        g_arc_armed_autorelease + g_arc_armed_opt + g_arc_armed_tlv + g_arc_armed_once) > 0;
     }
 
     u64 text_lo = 0, text_hi = 0;
@@ -415,8 +475,9 @@ void native_objc_prepare(const std::string &cache_path) {
         }
     }
     if (dump_arc || getenv("X86SIM_A64_STATS")) {
-        logf("inline arc: armed retain=%d release=%d rv=%d tlv=%d(w0=%#x) once=%d super2=%d",
+        logf("inline arc: armed retain=%d release=%d rv=%d autorelease=%d opt=%d tlv=%d(w0=%#x) once=%d super2=%d",
              g_arc_armed_retain, g_arc_armed_release, g_arc_armed_rv,
+             g_arc_armed_autorelease, g_arc_armed_opt,
              g_arc_armed_tlv, g_tlv_w0, g_arc_armed_once, g_arc_armed_super2);
     }
     if (!g_uncached && g_msgsend) g_uncached = g_msgsend + (kDefaultUncached - kDefaultMsgSend);
@@ -448,9 +509,9 @@ void native_objc_install() {
                 char buf[512];
                 int n = snprintf(buf, sizeof buf, "arc_prologue %s @ %#lx:", sym.c_str(), (unsigned long)addr);
                 const auto *w = (const uint32_t *)addr;
-                for (int k = 0; k < 48 && n < (int)sizeof(buf) - 12; k++) {
+                for (int k = 0; k < 64 && n < (int)sizeof(buf) - 12; k++) {
                     n += snprintf(buf + n, sizeof(buf) - n, " %08x", w[k]);
-                    if ((k & 15) == 15 && k < 47) {
+                    if ((k & 15) == 15 && k < 63) {
                         logf("%s", buf);
                         n = snprintf(buf, sizeof buf, "arc_prologue %s+%#x:", sym.c_str(), (k + 1) * 4);
                     }
