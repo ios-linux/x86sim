@@ -11,6 +11,7 @@
 //   isa mask 0x7ffffffffffff8; cache at class+0x10; HIGH_16_BIG_ADDRS (mask<<48 | buckets);
 //   bucket = {imp^class, sel}; scan decrements; no SEL_HASH_SHIFT_XOR on this build.
 #include "a64.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -30,6 +31,7 @@ constexpr u64 kDefaultUncached = 0x1c0093ae0ull;
 constexpr u64 kTaggedGetClass = 0x1c0093870ull;  // past b.eq nil inside NilOrTagged
 
 u64 g_msgsend = kDefaultMsgSend;
+u64 g_msgsend_super2 = 0;
 u64 g_uncached = kDefaultUncached;
 u64 g_tagged = kTaggedGetClass;
 bool g_inline = false;
@@ -42,7 +44,30 @@ u64 g_arc_release = 0;
 u64 g_arc_autorelease_rv = 0;
 u64 g_arc_claim_rv = 0;
 u64 g_arc_retain_autorelease_rv = 0;
+u64 g_tlv_get_addr = 0;
+u32 g_tlv_w0 = 0;
+u64 g_dispatch_once = 0;
+u32 g_dispatch_once_w0 = 0;
+u64 g_dispatch_once_f = 0;
+u32 g_dispatch_once_f_w0 = 0;
 int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
+int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
+
+static bool tlv_w0_supported(u32 w0) {
+    return w0 == 0xd503237fu || w0 == 0xd503245fu ||
+           (w0 & 0xffffffe0u) == 0xd53bd060u ||
+           (w0 & 0xffffffe0u) == 0xf9400400u ||
+           (w0 & 0xffff83e0u) == 0xa9408000u;
+}
+
+static bool dispatch_once_w0_supported(u32 w0) {
+    return w0 == 0xd503237fu || w0 == 0xd503245fu ||
+           (w0 & 0xffffffe0u) == 0xc8dffc00u ||
+           (w0 & 0xffffffe0u) == 0xf9400000u ||
+           (w0 & 0xffc003ffu) == 0xd10003ffu ||
+           (w0 & 0xffc003e0u) == 0xa98003e0u ||
+           (w0 & 0xffe0ffe0u) == 0xaa0003e0u;
+}
 
 std::atomic<u64> g_hits{0}, g_misses{0}, g_nils{0}, g_taggeds{0};
 // Plain u64 for lock-inc from emitted x86 (inline path).
@@ -143,23 +168,28 @@ void native_objc_prepare(const std::string &cache_path) {
                   &g_bks_text, &g_bks_hi);
     std::vector<u64> objc_addrs;
     auto objc_names = cache_exports(cache_path, "/usr/lib/libobjc.A.dylib", &objc_addrs, &g_objc_text_lo, &g_objc_text_hi);
+    std::vector<u64> dyld_addrs;
+    auto dyld_names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &dyld_addrs, &g_dyld_text_lo, &g_dyld_text_hi);
+    std::vector<u64> disp_addrs;
+    auto disp_names = cache_exports(cache_path, "/usr/lib/system/libdispatch.dylib", &disp_addrs);
     const bool dump_arc = getenv("X86SIM_A64_DUMP_ARC_PROLOGUE") && atoi(getenv("X86SIM_A64_DUMP_ARC_PROLOGUE")) == 1;
     if (dump_arc) {
         static const char *const kWantObjc[] = {
             "_objc_autoreleaseReturnValue", "_objc_claimAutoreleasedReturnValue",
             "_objc_retainAutoreleaseReturnValue", "_objc_retain_x0", "_objc_release_x0",
-            "_objc_retain", "_objc_release",
+            "_objc_retain", "_objc_release", "_objc_opt_class", "_objc_autorelease",
         };
         for (size_t i = 0; i < objc_names.size(); i++) {
             if (objc_addrs[i] == ~0ull) continue;
             for (const char *w : kWantObjc)
                 if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
         }
-        std::vector<u64> dyld_addrs;
-        auto dyld_names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &dyld_addrs, &g_dyld_text_lo, &g_dyld_text_hi);
         for (size_t i = 0; i < dyld_names.size(); i++)
             if (dyld_addrs[i] != ~0ull && dyld_names[i] == "__tlv_get_addr")
                 g_arc_dump_syms.push_back({"__tlv_get_addr", dyld_addrs[i]});
+        for (size_t i = 0; i < disp_names.size(); i++)
+            if (disp_addrs[i] != ~0ull && (disp_names[i] == "_dispatch_once" || disp_names[i] == "_dispatch_once_f"))
+                g_arc_dump_syms.push_back({disp_names[i], disp_addrs[i]});
     }
     // X86SIM_A64_GUEST_OBJC=1: leave guest A64 msgSend/ARC alone (baseline).
     const char *guest = getenv("X86SIM_A64_GUEST_OBJC");
@@ -228,10 +258,91 @@ void native_objc_prepare(const std::string &cache_path) {
                 }
             }
         }
-        g_inline_arc = (g_arc_armed_retain + g_arc_armed_release + g_arc_armed_rv) > 0;
-        if (dump_arc || getenv("X86SIM_A64_STATS")) {
-            logf("inline arc: armed retain=%d release=%d rv=%d", g_arc_armed_retain, g_arc_armed_release, g_arc_armed_rv);
+        // PR #76: locate private _tlv_get_addr in libdyld.dylib __TEXT via mrs xR, tpidrro_el0 + [x0, #8] + TSD[key].
+        const char *tlv_env = getenv("X86SIM_A64_INLINE_TLV");
+        if ((!tlv_env || *tlv_env != '0') && g_dyld_text_hi > g_dyld_text_lo + 64) {
+            const size_t nwords = std::min<size_t>((g_dyld_text_hi - g_dyld_text_lo) / 4, 256 * 1024);
+            std::vector<u32> dw;
+            std::vector<uint8_t> dok;
+            cache_read_words(cache_path, {g_dyld_text_lo}, nwords, dw, dok);
+            if (!dok.empty() && dok[0]) {
+                u64 hit_addr = 0;
+                u32 hit_w0 = 0;
+                int hits = 0;
+                for (size_t i = 0; i < nwords; i++) {
+                    if ((dw[i] & 0xffffffe0u) != 0xd53bd060u) continue;
+                    const u32 reg_tsd = dw[i] & 31u;
+                    const size_t lo = i > 4 ? i - 4 : 0;
+                    const size_t hi = std::min(nwords, i + 9);
+                    size_t ldr_idx = nwords;
+                    u32 reg_key = 32;
+                    for (size_t j = lo; j < hi; j++) {
+                        if ((dw[j] & 0xffffffe0u) == 0xf9400400u || (dw[j] & 0xffff83e0u) == 0xa9408000u) {
+                            ldr_idx = j;
+                            reg_key = dw[j] & 31u;
+                            break;
+                        }
+                    }
+                    if (ldr_idx == nwords) continue;
+                    bool has_tsd_load = false;
+                    const size_t hi2 = std::min(nwords, i + 10);
+                    for (size_t k = lo; k < hi2; k++) {
+                        const u32 wk = dw[k];
+                        const bool is_ldr_tsd = (wk & 0xffe0fc00u) == 0xf8607800u &&
+                                                ((wk >> 5) & 31u) == reg_tsd && ((wk >> 16) & 31u) == reg_key;
+                        const bool is_add_tsd = (wk & 0xffe0fc00u) == 0x8b000c00u &&
+                                                ((wk >> 5) & 31u) == reg_tsd && ((wk >> 16) & 31u) == reg_key;
+                        if (is_ldr_tsd || is_add_tsd) { has_tsd_load = true; break; }
+                    }
+                    if (!has_tsd_load) continue;
+                    size_t start = std::min(i, ldr_idx);
+                    for (int back = 0; back < 2 && start > 0; back++) {
+                        if (dw[start - 1] == 0xd503237fu || dw[start - 1] == 0xd503245fu) start--;
+                        else break;
+                    }
+                    hit_addr = g_dyld_text_lo + (u64)start * 4;
+                    hit_w0 = dw[start];
+                    hits++;
+                }
+                if (hits == 1 && tlv_w0_supported(hit_w0)) {
+                    g_tlv_get_addr = hit_addr;
+                    g_tlv_w0 = hit_w0;
+                    g_arc_armed_tlv = 1;
+                }
+            }
         }
+        // PR #76: resolve and w[0]-verify _dispatch_once / _dispatch_once_f in libdispatch.dylib.
+        u64 once_addr = 0, once_f_addr = 0;
+        for (size_t i = 0; i < disp_names.size(); i++) {
+            if (disp_addrs[i] == ~0ull || !disp_addrs[i]) continue;
+            if (disp_names[i] == "_dispatch_once") once_addr = disp_addrs[i];
+            else if (disp_names[i] == "_dispatch_once_f") once_f_addr = disp_addrs[i];
+        }
+        if (once_addr || once_f_addr) {
+            std::vector<u64> dreq;
+            if (once_addr) dreq.push_back(once_addr);
+            if (once_f_addr) dreq.push_back(once_f_addr);
+            std::vector<u32> dw;
+            std::vector<uint8_t> dok;
+            cache_read_words(cache_path, dreq, 4, dw, dok);
+            size_t idx = 0;
+            if (once_addr) {
+                if (dok[idx] && dispatch_once_w0_supported(dw[idx * 4])) {
+                    g_dispatch_once = once_addr;
+                    g_dispatch_once_w0 = dw[idx * 4];
+                    g_arc_armed_once++;
+                }
+                idx++;
+            }
+            if (once_f_addr) {
+                if (dok[idx] && dispatch_once_w0_supported(dw[idx * 4])) {
+                    g_dispatch_once_f = once_f_addr;
+                    g_dispatch_once_f_w0 = dw[idx * 4];
+                    g_arc_armed_once++;
+                }
+            }
+        }
+        g_inline_arc = (g_arc_armed_retain + g_arc_armed_release + g_arc_armed_rv + g_arc_armed_tlv + g_arc_armed_once) > 0;
     }
 
     u64 text_lo = 0, text_hi = 0;
@@ -241,11 +352,30 @@ void native_objc_prepare(const std::string &cache_path) {
     // (_objc_msgSend at 0x18009b800) every cache miss jumped into FindMyCrypto and libSystem's initializer crashed.
     // It is _objc_msgSend's own cache-miss target (the "b" at +0x68: +0x2e0), the same code on iOS, tvOS and watchOS.
     g_uncached = 0;
+    u64 super2_cand = 0;
     for (size_t i = 0; i < names.size(); i++) {
         if (addrs[i] == ~0ull) continue;
         if (names[i] == "_objc_msgSend") g_msgsend = addrs[i];
         else if (names[i] == "__objc_msgSend_uncached") g_uncached = addrs[i];
-        else if (dump_arc && names[i] == "_objc_msgSendSuper2") g_arc_dump_syms.push_back({"_objc_msgSendSuper2", addrs[i]});
+        else if (names[i] == "_objc_msgSendSuper2") {
+            super2_cand = addrs[i];
+            if (dump_arc) g_arc_dump_syms.push_back({"_objc_msgSendSuper2", addrs[i]});
+        }
+    }
+    if (super2_cand && (!arc_env || *arc_env != '0')) {
+        std::vector<u32> sw;
+        std::vector<uint8_t> sok;
+        cache_read_words(cache_path, {super2_cand}, 4, sw, sok);
+        if (!sok.empty() && sok[0] && sw[0] == 0xa9404000u && sw[1] == 0xf9400610u &&
+            sw[2] == 0xaa1003efu && sw[3] == 0xf9400a0bu) {
+            g_msgsend_super2 = super2_cand;
+            g_arc_armed_super2 = 1;
+        }
+    }
+    if (dump_arc || getenv("X86SIM_A64_STATS")) {
+        logf("inline arc: armed retain=%d release=%d rv=%d tlv=%d(w0=%#x) once=%d super2=%d",
+             g_arc_armed_retain, g_arc_armed_release, g_arc_armed_rv,
+             g_arc_armed_tlv, g_tlv_w0, g_arc_armed_once, g_arc_armed_super2);
     }
     if (!g_uncached && g_msgsend) g_uncached = g_msgsend + (kDefaultUncached - kDefaultMsgSend);
     if (!g_msgsend || !g_uncached) {
@@ -285,19 +415,52 @@ void native_objc_install() {
                 }
                 logf("%s", buf);
             }
-            // Also scan libdyld.dylib __TEXT for private _tlv_get_addr (ldr x1, [x0, #8] + mrs ..., tpidrro_el0).
+            // Log all mrs *, tpidrro_el0 sites in libdyld.dylib __TEXT (±8 words) for exact _tlv_get_addr verification.
             if (g_dyld_text_hi > g_dyld_text_lo + 64) {
-                for (u64 a = g_dyld_text_lo; a + 64 <= g_dyld_text_hi; a += 4) {
-                    const auto *w = (const uint32_t *)a;
-                    if (w[0] == 0xf9400401u && ((w[1] & 0xffffffe0u) == 0xd53bd060u || (w[2] & 0xffffffe0u) == 0xd53bd060u)) {
-                        char buf[256];
-                        int n = snprintf(buf, sizeof buf, "arc_prologue _tlv_get_addr_scan @ %#lx:", (unsigned long)a);
-                        for (int k = 0; k < 16 && n < (int)sizeof(buf) - 12; k++)
-                            n += snprintf(buf + n, sizeof(buf) - n, " %08x", w[k]);
-                        logf("%s", buf);
-                        break;
-                    }
+                int logged = 0;
+                for (u64 a = g_dyld_text_lo; a + 4 <= g_dyld_text_hi && logged < 8; a += 4) {
+                    if ((*(const uint32_t *)a & 0xffffffe0u) != 0xd53bd060u) continue;
+                    const u64 s = a >= g_dyld_text_lo + 32 ? a - 32 : g_dyld_text_lo;
+                    const auto *w = (const uint32_t *)s;
+                    char buf[384];
+                    int n = snprintf(buf, sizeof buf, "arc_prologue dyld_mrs[%d] @ %#lx (base %#lx):",
+                                     logged, (unsigned long)a, (unsigned long)s);
+                    for (int k = 0; k < 16 && s + (u64)(k + 1) * 4 <= g_dyld_text_hi && n < (int)sizeof(buf) - 12; k++)
+                        n += snprintf(buf + n, sizeof(buf) - n, " %08x", w[k]);
+                    logf("%s", buf);
+                    logged++;
                 }
+            }
+            // PR #76 -> PR #77 diagnostic: dump Darling pthread_mutex_lock/unlock code + locked/unlocked pthread_mutex_t bytes.
+            auto dump_bytes = [](const char *tag, const void *ptr, size_t len) {
+                if (!ptr) return;
+                const auto *b = (const uint8_t *)ptr;
+                char buf[384];
+                int n = snprintf(buf, sizeof buf, "mutex_abi %s @ %p:", tag, ptr);
+                for (size_t k = 0; k < len && n < (int)sizeof(buf) - 4; k++)
+                    n += snprintf(buf + n, sizeof(buf) - n, " %02x", b[k]);
+                logf("%s", buf);
+            };
+            auto *pm_init = (int (*)(void *, const void *))dsym("pthread_mutex_init");
+            auto *pm_lock = (int (*)(void *))dsym("pthread_mutex_lock");
+            auto *pm_unlock = (int (*)(void *))dsym("pthread_mutex_unlock");
+            auto *pm_destroy = (int (*)(void *))dsym("pthread_mutex_destroy");
+            auto *pm_self = (u64 (*)())dsym("pthread_self");
+            auto *pm_mach = (u32 (*)(u64))dsym("pthread_mach_thread_np");
+            dump_bytes("lock_code", (const void *)pm_lock, 64);
+            dump_bytes("unlock_code", (const void *)pm_unlock, 64);
+            if (pm_init && pm_lock && pm_unlock && pm_destroy) {
+                alignas(16) uint8_t m[64]{};
+                pm_init(m, nullptr);
+                dump_bytes("after_init", m, 64);
+                pm_lock(m);
+                dump_bytes("after_lock", m, 64);
+                pm_unlock(m);
+                dump_bytes("after_unlock", m, 64);
+                pm_destroy(m);
+                const u64 self = pm_self ? pm_self() : 0;
+                const u32 mport = (pm_mach && self) ? pm_mach(self) : 0;
+                logf("mutex_abi self=%#lx mach_port=%#x", (unsigned long)self, (unsigned)mport);
             }
         }
     }
@@ -435,9 +598,16 @@ void native_objc_configure_jit(Dynarmic::A64::UserConfig &c) {
         c.inline_objc_autorelease_rv = g_arc_autorelease_rv;
         c.inline_objc_claim_rv = g_arc_claim_rv;
         c.inline_objc_retain_autorelease_rv = g_arc_retain_autorelease_rv;
+        c.inline_tlv_get_addr = g_tlv_get_addr;
+        c.inline_tlv_w0 = g_tlv_w0;
+        c.inline_dispatch_once = g_dispatch_once;
+        c.inline_dispatch_once_w0 = g_dispatch_once_w0;
+        c.inline_dispatch_once_f = g_dispatch_once_f;
+        c.inline_dispatch_once_f_w0 = g_dispatch_once_f_w0;
     }
     if (!g_inline) return;
     c.inline_objc_msgsend = g_msgsend;
+    c.inline_objc_msgsend_super2 = g_msgsend_super2;
     c.inline_objc_uncached = g_uncached;
     c.inline_objc_tagged = g_tagged;
     // Perf 1f: the hit/miss counters were a `lock incq` on one shared word in every objc_msgSend, all threads (~3% of
