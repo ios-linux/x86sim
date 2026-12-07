@@ -2848,8 +2848,8 @@ static id vk_compiler_capture_data(id self, SEL _cmd, dispatch_data_t data, NSEr
 }
 static id vk_compiler_device(void) {
 	static id dev;
-	static pthread_once_t once = PTHREAD_ONCE_INIT;
-	pthread_once(&once, ^{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
 		Class base = objc_getClass("_MTLDevice");
 		if (!base) return;
 		Class cls = objc_allocateClassPair(base, "_VKMTLCompilerDevice", 0);
