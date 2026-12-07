@@ -27,12 +27,12 @@ fn broker_view_key(desc: &TextureDescriptor) -> BrokerViewKey {
 // views (e.g. BGRA8Unorm_sRGB over BGRA8Unorm). An IOSurface ID or a guest-supplied tag cannot
 // authenticate a mapping. Only a shared fd for these pages can.
 pub(super) struct BrokerPlane {
-    key: FileKey,
+    pub(super) key: FileKey,
     pub(super) buffer: Buffer,
     // Drop derived views before the root texture, and both before `_index`.
     derived_views: Mutex<HashMap<BrokerViewKey, CachedBrokerView>>,
     texture: Texture,
-    pitch: u64,
+    pub(super) pitch: u64,
     /// Cross-connection lock-free packed `TexAlphaState` for mip 0 / slice 0:
     /// `0` = `NonOpaque`, `1` = `Opaque`, or `(x0)|(y0<<16)|(x1<<32)|(y1<<48)` = `OpaqueWithHole`.
     pub(super) alpha_state: std::sync::atomic::AtomicU64,
