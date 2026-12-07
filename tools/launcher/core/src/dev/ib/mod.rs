@@ -520,15 +520,6 @@ pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButto
         .map(|o| (o.class, o.values.clone().map(|vi| (a.keys[a.values[vi].key].clone(), a.values[vi].val.clone())).collect()))
         .collect();
     let mut classes = a.classes.clone();
-    let mut ensure_class = |name: &str| -> usize {
-        let mut raw_name = name.as_bytes().to_vec();
-        raw_name.push(0);
-        if let Some(idx) = classes.iter().position(|(n, _)| *n == raw_name) {
-            return idx;
-        }
-        classes.push((raw_name, vec![]));
-        classes.len() - 1
-    };
     let find_root_ref = |objs: &[(usize, Vec<(String, nib::Val)>)], key: &str| -> Option<usize> {
         objs.first()?.1.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
             nib::Val::Ref(r) => Some(*r),
@@ -561,6 +552,16 @@ pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButto
     };
     let files_owner = find_proxy(&objs, &classes, "IBFilesOwner");
     let first_responder = find_proxy(&objs, &classes, "IBFirstResponder");
+
+    let mut ensure_class = |name: &str| -> usize {
+        let mut raw_name = name.as_bytes().to_vec();
+        raw_name.push(0);
+        if let Some(idx) = classes.iter().position(|(n, _)| *n == raw_name) {
+            return idx;
+        }
+        classes.push((raw_name, vec![]));
+        classes.len() - 1
+    };
 
     let mut add_obj = |objs: &mut Vec<(usize, Vec<(String, nib::Val)>)>, cls_idx: usize, vals: Vec<(String, nib::Val)>| -> usize {
         objs.push((cls_idx, vals));

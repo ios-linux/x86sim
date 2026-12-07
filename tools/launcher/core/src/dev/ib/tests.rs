@@ -193,7 +193,7 @@ fn ipad_landscape_and_plain_table_view_storyboards() {
     let sbc = compile_storyboard(&Ctx::default(), p.to_str().unwrap(), tmp.to_str().unwrap()).unwrap();
     let nib_bytes = std::fs::read(Path::new(&sbc).join("vc-1-view-tv-1.nib")).unwrap();
     let arch = Archive::parse(&nib_bytes).unwrap();
-    let tv_obj = arch.objects.iter().find(|o| arch.class_of(arch.objects.iter().position(|x| std::ptr::eq(x, o)).unwrap()) == "UITableView").unwrap();
+    let tv_obj = arch.objects.iter().enumerate().find(|(i, _)| arch.class_of(*i) == "UITableView").unwrap().1;
     let lookup = |key: &str| {
         tv_obj.values.clone().find(|&vi| arch.keys[arch.values[vi].key] == key).map(|vi| arch.values[vi].val.clone())
     };
