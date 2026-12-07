@@ -84,6 +84,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "codesign@lines", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::codesign_lines },
     Tool { name: "appintentsmetadataprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::metadata_lines },
     Tool { name: "appintentsnltrainingprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::nltraining_lines },
+    Tool { name: "exutil", places: &[Place::Shims("apple-tool-lines"), Place::SdkDeveloper, Place::SdkPlatforms, Place::Bin], run: xb::helpers::exutil_main },
     // the Xcode-project kinds' tools (build/): Carthage and Tuist as the build runs them, NativeScript's CLI for iOS,
     // Unity's libtool (its wrapper written into the exported project)
     Tool { name: "carthage", places: &[], run: super::build::gen::carthage_main },

@@ -39,9 +39,9 @@ pub fn cocoapods_shims() -> Result<PathBuf> {
     tools::ready(Place::Shims("cocoapods"))
 }
 
-/// the Apple tool lines' dir (codesign, appintentsmetadataprocessor, appintentsnltrainingprocessor)
+/// the Apple tool lines' dir (codesign, appintentsmetadataprocessor, appintentsnltrainingprocessor, exutil)
 fn tool_lines_dir() -> Result<PathBuf> {
-    for n in ["codesign@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor"] {
+    for n in ["codesign@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor", "exutil"] {
         shim("apple-tool-lines", n)?;
     }
     Ok(tools::dirs(Place::Shims("apple-tool-lines"))[0].clone())
@@ -382,6 +382,40 @@ pub fn nltraining_lines(a: Vec<OsString>) -> Result<i32> {
     tool_lines_main("appintentsnltrainingprocessor", a)
 }
 
+/// `x86sim tool exutil`: minimal Linux stand-in for Xcode's ExtensionKit `exutil generate-appextension-plist`.
+/// Emits a valid empty XML partial Info.plist at `--output <path>` so `ProcessInfoPlistFile` preserves the target's
+/// source `EXAppExtensionAttributes` verbatim without overwriting sub-keys.
+pub fn exutil_main(argv: Vec<OsString>) -> Result<i32> {
+    let args = strings(argv);
+    if args.iter().any(|a| a == "--version" || a == "-v") {
+        println!("exutil 1.0 (x86sim)");
+        return Ok(0);
+    }
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if (args[i] == "--output" || args[i] == "-o") && i + 1 < args.len() {
+            out = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(v) = args[i].strip_prefix("--output=") {
+            out = Some(v.to_string());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(out_path) = out else {
+        eprintln!("exutil: missing --output path");
+        return Ok(2);
+    };
+    let path = Path::new(&out_path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Value::Dictionary(plist::Dictionary::new()).to_file_xml(path)?;
+    Ok(0)
+}
+
 // ------------------------------------------------------------------------------------------------ xcode-select
 
 /// The Developer dir `xcode-select -p` answers (made on its first call)
@@ -466,5 +500,24 @@ mod tests {
         assert_eq!(unit["simulatedEntitlements"], Value::Dictionary(Default::default()));
         let signed = xcode_answer(&d(&[("signingCertificateIdentifier", "ABC".into())]), ans.clone());
         assert_eq!(signed, ans);
+    }
+
+    #[test]
+    fn exutil_writes_empty_partial_plist() {
+        let dir = std::env::temp_dir().join(format!("x86sim-exutil-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("nested/BackgroundUploadExtension-appextension-generated-info.plist");
+        let args = vec![
+            OsString::from("generate-appextension-plist"),
+            OsString::from("--module-name"),
+            OsString::from("BackgroundUploadExtension"),
+            OsString::from("--output"),
+            out.as_os_str().to_os_string(),
+            OsString::from("Foo.swiftconstvalues"),
+        ];
+        assert_eq!(exutil_main(args).unwrap(), 0);
+        let val = Value::from_file(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(val, Value::Dictionary(plist::Dictionary::new()));
     }
 }
