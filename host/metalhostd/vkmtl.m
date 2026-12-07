@@ -3628,7 +3628,10 @@ static void vk_make_device(void) {
 	}
 	g_verbose = getenv("X86SIM_VKMTL_LOG") != NULL;
 	g_dump_libs = getenv("X86SIM_VKMTL_DUMP") != NULL;
-	g_present_on_complete = getenv("X86SIM_VKMTL_PRESENT_ON_COMPLETE") != NULL;
+	const char* poc = getenv("X86SIM_VKMTL_PRESENT_ON_COMPLETE");
+	// In direct mode, present drawables on command-buffer completion by default so backboardd does not
+	// overlap on Lavapipe's single VkQueue before the app's command buffer finishes (override with =0).
+	g_present_on_complete = poc ? (atoi(poc) != 0) : (g_direct_mode != 0);
 	vk_hook_constant_values();
 	vk_register_protocols();
 	vk_borrow_device_methods();

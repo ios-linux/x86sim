@@ -63,13 +63,16 @@ const BACKGROUND_CPU: &[&str] = &[
     "mediaremoted", "iconservicesagent", "cloudd",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
-/// MachServices): paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once idle, because SCHED_IDLE
-/// alone still lets their worker threads steal sibling SMT threads and L1/L2/L3 cache on 2-core/4-thread hosts
+/// MachServices) plus `biomed` (background telemetry/biome indexing daemon that can spike to ~96% CPU during
+/// foreground app runs): paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once idle, because
+/// SCHED_IDLE alone still lets their worker threads steal sibling SMT threads, single-threaded darlingserver slots,
+/// and L1/L2/L3 cache on 2-core/4-thread hosts
 #[rustfmt::skip]
 const EXTRACTION_HELPERS: &[&str] = &[
     "STExtractionService", "STExtractionService.privileged", "STExtractionSer",
     "StreamingUnzipService", "StreamingUnzipService.privileged", "StreamingUnzipS",
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
+    "biomed",
 ];
 /// system apps and UI angels: never reclaimed, never "the app in front" (Platforms 1/2, RAM 14: visionOS shell apps,
 /// watch / TV home, the iPad widget renderer)
