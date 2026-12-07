@@ -112,7 +112,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //   0x4b PR #79: inline pthread_mutex_lock/unlock/trylock, 32-bit _tlv_get_addr fix, _dispatch_once w0 replay
 //   0x4a PR #76: inline _objc_msgSendSuper2, _dispatch_once/_f, _tlv_get_addr; kFastRealloc, kFastZoneFromPtr, kFastZoneMallocOpt fix
 //   0x49 PR #74: inline x86-64 platform memmove/memcpy/bzero, msgSend nil PopRSBHint, voucher/malloc_opt fast paths
-constexpr u64 kCodegenVersion = 0x0000004dull;
+constexpr u64 kCodegenVersion = 0x0000004eull;
 // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
 // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
 // layout instead, see LoadPersistentCache).
@@ -312,11 +312,11 @@ bool placement_claim(const Placement *p, int fd) {
 }
 
 void jitcache_prepare(const std::string &cache_path, const std::string &exe) {
-    // Speed 7: FastDispatch table per process: 256K entries (4 MB) for apps and backboardd, whose hot sets need it;
-    // 64K (1 MB) for daemons. X86SIM_A64_FD_ENTRIES=n overrides.
+    // Speed 7 / Inv 146: FastDispatch table per process: 512K entries (8 MB) for apps and backboardd to eliminate
+    // direct-mapped aliasing across hot JIT blocks; 64K (1 MB) for daemons. X86SIM_A64_FD_ENTRIES=n overrides.
     {
         const char *b = strrchr(exe.c_str(), '/');
-        size_t n = exe.find(".app/") != std::string::npos || (b && !strcmp(b + 1, "backboardd")) ? 0x40000 : 0x10000;
+        size_t n = exe.find(".app/") != std::string::npos || (b && !strcmp(b + 1, "backboardd")) ? 0x80000 : 0x10000;
         if (const char *e = getenv("X86SIM_A64_FD_ENTRIES")) n = strtoul(e, nullptr, 0);
         Dynarmic::A64::Jit::SetFastDispatchEntries(n);
     }
