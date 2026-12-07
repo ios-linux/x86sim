@@ -1130,6 +1130,8 @@ struct RpsMeta {
     /// True iff static reflection verified QuartzCore `Vfx`/`VfxU10` vertex shader layout
     /// (`Buffer[1]` stride-48 `float4 pos` at offset 0, `Buffer[2]` 4x4 matrix).
     vfx_pos_stride48: bool,
+    /// True iff `MTLVK_QUAD_DIAG=1` and this is a QuartzCore `fixed_vert_lpf_*` PSO.
+    fixed_lpf_diag: bool,
 }
 
 fn classify_rps_meta_parts(
@@ -1232,6 +1234,7 @@ fn classify_rps_meta_parts(
         frag_buf1: QuadFragBufCheck::Whole,
         frag_buf2_used: true,
         vfx_pos_stride48: false,
+        fixed_lpf_diag: false,
     }
 }
 
@@ -2484,8 +2487,12 @@ struct QuadDiagState {
     cull: u32,
     dss: u64,
     s1_tex3: u64,
+    /// Bound fragment textures `0..8` for `fixed_vert_lpf_*` diagnostic dumps.
+    s1_tex: [u64; 8],
     /// Bound buffers for `(stage in 0..2, index in 0..5)` -> `(buf_id, offset)`.
     bufs: [(u64, u64); 10],
+    /// Inline `set_*_bytes` for `(stage in 0..2, index in 0..5)` (capped to 96 bytes).
+    inline_bytes: [Option<Vec<u8>>; 10],
     pass_load0: u32,
     pass_clear0_a: f64,
     color0_is_broker: bool,
@@ -3446,7 +3453,56 @@ impl State {
                     diag.dss
                 );
             }
-            QuadFastKind::None => return,
+            QuadFastKind::None => {
+                if !meta.fixed_lpf_diag {
+                    return;
+                }
+                static FIXED_SEEN: std::sync::Mutex<Option<(u32, HashMap<u64, u32>)>> = std::sync::Mutex::new(None);
+                let allow = {
+                    let mut g = FIXED_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (total, map) = g.get_or_insert_with(Default::default);
+                    let entry = map.entry(active_pass.cur_rps).or_insert(0);
+                    if *total < 24 && *entry < 4 {
+                        *total += 1;
+                        *entry += 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !allow {
+                    return;
+                }
+                let mut tex_desc = Vec::new();
+                for (ti, &tid) in diag.s1_tex.iter().enumerate() {
+                    if tid == 0 {
+                        continue;
+                    }
+                    let (sw, sh, spf) = self
+                        .tex(tid)
+                        .ok()
+                        .map(|t| (t.descriptor().width, t.descriptor().height, t.descriptor().pixel_format.as_raw()))
+                        .unwrap_or((0, 0, 0));
+                    let opaque = self.is_tex_opaque_alpha(tid);
+                    let broker = self.broker_planes.contains_key(&tid);
+                    tex_desc.push(format!("t{ti}={tid:#x}({sw}x{sh} f{spf} b={broker} oa={opaque})"));
+                }
+                eprintln!(
+                    "mtlvk quad_diag FixedLpf: conn{} pso={:#x} blend={:?} dst={:#x} ({}x{}) load0={} tex=[{}] vp={:?} sc={:?} cull={} dss={:#x} {draw_desc}",
+                    self.conn,
+                    active_pass.cur_rps,
+                    meta.blend,
+                    active_pass.color0_id,
+                    active_pass.pass_w,
+                    active_pass.pass_h,
+                    diag.pass_load0,
+                    tex_desc.join(", "),
+                    diag.viewport,
+                    active_pass.scissor,
+                    diag.cull,
+                    diag.dss
+                );
+            }
         }
         if let Some((ib, off, it, count)) = idx_info {
             if let Ok(b) = self.buf(ib) {
@@ -3470,13 +3526,27 @@ impl State {
         }
         for stage in 0..2usize {
             for index in 0..5usize {
-                let (bid, off) = diag.bufs[stage * 5 + index];
+                let slot = stage * 5 + index;
+                if let Some(bytes) = diag.inline_bytes[slot].as_deref() {
+                    let u32s: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let f32s: Vec<String> = u32s.iter().map(|&w| format!("{:.4}", f32::from_bits(w))).collect();
+                    let hexs: Vec<String> = u32s.iter().map(|&w| format!("{w:08x}")).collect();
+                    eprintln!(
+                        "mtlvk quad_diag   s{stage}[{index}] inline({}B): u32=[{}] f32=[{}]",
+                        bytes.len(),
+                        hexs.join(" "),
+                        f32s.join(", ")
+                    );
+                    continue;
+                }
+                let (bid, off) = diag.bufs[slot];
                 if bid == 0 {
                     continue;
                 }
                 if let Ok(b) = self.buf(bid) {
                     if let Some(p) = b.contents() {
-                        let n = 64usize.min(b.length().saturating_sub(off) as usize);
+                        let cap = if meta.fixed_lpf_diag { 96usize } else { 64usize };
+                        let n = cap.min(b.length().saturating_sub(off) as usize);
                         // SAFETY: `n` is clamped within `b.length() - off`.
                         let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(off as usize), n) };
                         let u32s: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -4754,7 +4824,8 @@ impl State {
                 }
             }
         }
-        if KNOBS.quad_diag && meta.quad_kind != QuadFastKind::None {
+        meta.fixed_lpf_diag = KNOBS.quad_diag && names.starts_with("fixed_vert_lpf_");
+        if KNOBS.quad_diag && (meta.quad_kind != QuadFastKind::None || meta.fixed_lpf_diag) {
             if let Some(a) = &desc.color_attachments[0] {
                 eprintln!(
                     "mtlvk quad_diag rps_new: conn{} pso={:#x} ({names}) fmt={:?} blend_en={} rgb=({:?},{:?},{:?}) a=({:?},{:?},{:?}) mask={:?} meta={meta:?}",
@@ -4770,6 +4841,50 @@ impl State {
                     a.destination_alpha_blend_factor,
                     a.write_mask
                 );
+            }
+            if meta.fixed_lpf_diag {
+                if let Some(vd) = &desc.vertex_descriptor {
+                    let layouts: Vec<String> = vd
+                        .layouts
+                        .iter()
+                        .map(|(k, l)| format!("{k}:stride={:?},step={:?},rate={}", l.stride, l.step_function, l.step_rate))
+                        .collect();
+                    let attrs: Vec<String> = vd
+                        .attributes
+                        .iter()
+                        .map(|(k, a)| format!("{k}:fmt={:?},off={},buf={}", a.format, a.offset, a.buffer_index))
+                        .collect();
+                    eprintln!(
+                        "mtlvk quad_diag fixed_vd: conn{} pso={:#x} layouts=[{}] attrs=[{}]",
+                        self.conn,
+                        id,
+                        layouts.join("; "),
+                        attrs.join("; ")
+                    );
+                }
+                if let Ok(refl) = desc.reflection(&Budget::default()) {
+                    eprintln!(
+                        "mtlvk quad_diag fixed_refl: conn{} pso={:#x} vert=[{}] frag=[{}]",
+                        self.conn,
+                        id,
+                        format_reflection_bindings(refl.vertex_bindings()),
+                        format_reflection_bindings(refl.fragment_bindings())
+                    );
+                }
+                if let Ok(rp) = self.device.translator().compile_render_pipeline(&desc, &Budget::default()) {
+                    let iface = &rp.interface;
+                    let slots: Vec<String> = iface.slots.iter().map(|(k, v)| format!("{k:?}=>{v:?}")).collect();
+                    eprintln!(
+                        "mtlvk quad_diag fixed_iface: conn{} pso={:#x} reads_unbound={} writes_unbound={} writes_mem={} tex_writes={:?} slots=[{}]",
+                        self.conn,
+                        id,
+                        iface.reads_unbound_resources,
+                        iface.writes_unbound_resources,
+                        iface.writes_memory,
+                        iface.texture_writing_stages,
+                        slots.join("; ")
+                    );
+                }
             }
         }
         let t0 = std::time::Instant::now();
@@ -6707,7 +6822,9 @@ impl State {
                 }
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
                     if stage < 2 && index < 5 {
-                        diag.bufs[(stage as usize) * 5 + (index as usize)] = (b, off);
+                        let slot = (stage as usize) * 5 + (index as usize);
+                        diag.bufs[slot] = (b, off);
+                        diag.inline_bytes[slot] = None;
                     }
                 }
                 if render_debug {
@@ -6717,6 +6834,13 @@ impl State {
                     }
                 }
                 let b = if b == 0 { None } else { Some(self.buf(b)?) };
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage < 2 && index < 5 {
+                        let slot = (stage as usize) * 5 + (index as usize);
+                        diag.bufs[slot] = (0, 0);
+                        diag.inline_bytes[slot] = Some(bytes[..bytes.len().min(96)].to_vec());
+                    }
+                }
                 if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     if let Some(Some(p)) = b.map(|b| b.contents()) {
                         let n = 64.min(b.map(|b| b.length()).unwrap_or(0).saturating_sub(off)) as usize;
@@ -6758,6 +6882,13 @@ impl State {
                         active_pass.s0_inline0 = bytes.get(..16).and_then(|s| s.try_into().ok());
                     }
                 }
+                if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage < 2 && index < 5 {
+                        let slot = (stage as usize) * 5 + (index as usize);
+                        diag.bufs[slot] = (0, 0);
+                        diag.inline_bytes[slot] = Some(bytes[..bytes.len().min(96)].to_vec());
+                    }
+                }
                 if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     eprintln!("mtlvk:   stage {stage} bytes {index}: {:02x?}", &bytes[..bytes.len().min(64)]);
                 }
@@ -6766,8 +6897,13 @@ impl State {
             C_RE_TEXTURE => {
                 let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
-                    if stage == 1 && index == 3 {
-                        diag.s1_tex3 = tid;
+                    if stage == 1 {
+                        if index == 3 {
+                            diag.s1_tex3 = tid;
+                        }
+                        if (index as usize) < diag.s1_tex.len() {
+                            diag.s1_tex[index as usize] = tid;
+                        }
                     }
                 }
                 if render_debug && KNOBS.log_passes {
@@ -6786,7 +6922,14 @@ impl State {
                             active_pass.writable_bound_tex.push(tid);
                         }
                     }
-                    if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
+                    if let Some(diag) = active_pass.diag.as_deref_mut() {
+                    if stage < 2 && index < 5 {
+                        let slot = (stage as usize) * 5 + (index as usize);
+                        diag.bufs[slot] = (0, 0);
+                        diag.inline_bytes[slot] = Some(bytes[..bytes.len().min(96)].to_vec());
+                    }
+                }
+                if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                         SAMPLED.with(|v| v.borrow_mut().push((t.clone(), 0)));
                     }
                 }
@@ -6968,7 +7111,7 @@ impl State {
                     }
                     if active_pass.diag.is_some() {
                         if let Some(&meta) = self.rps_meta.get(&active_pass.cur_rps) {
-                            if meta.quad_kind != QuadFastKind::None {
+                            if meta.quad_kind != QuadFastKind::None || meta.fixed_lpf_diag {
                                 self.quad_diag_log_draw(
                                     active_pass,
                                     meta,
@@ -7016,7 +7159,7 @@ impl State {
                     }
                     if active_pass.diag.is_some() {
                         if let Some(&meta) = self.rps_meta.get(&active_pass.cur_rps) {
-                            if meta.quad_kind != QuadFastKind::None {
+                            if meta.quad_kind != QuadFastKind::None || meta.fixed_lpf_diag {
                                 self.quad_diag_log_draw(
                                     active_pass,
                                     meta,
