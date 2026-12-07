@@ -50,6 +50,28 @@ if options["--version"] != nil {
     exit(0)
 }
 
+if options["--print-asset-tag-combinations"] != nil {
+    var tagSets: Set<[String]> = []
+    let fm = FileManager.default
+    for catalogPath in catalogs {
+        let root = URL(fileURLWithPath: catalogPath).resolvingSymlinksInPath()
+        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+        for case let url as URL in enumerator where url.lastPathComponent == "Contents.json" {
+            guard let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let props = obj["properties"] as? [String: Any],
+                  let tags = props["on-demand-resource-tags"] as? [String] else { continue }
+            let cleaned = Array(Set(tags.filter { !$0.isEmpty })).sorted()
+            if !cleaned.isEmpty { tagSets.insert(cleaned) }
+        }
+    }
+    let combinations = tagSets.sorted { $0.lexicographicallyPrecedes($1) }
+    let plist: [String: Any] = ["com.apple.actool.asset-tag-combinations": combinations]
+    let format: PropertyListSerialization.PropertyListFormat = option("--output-format") == "binary1" ? .binary : .xml
+    FileHandle.standardOutput.write(try PropertyListSerialization.data(fromPropertyList: plist, format: format, options: 0))
+    exit(0)
+}
+
 guard let outputDir = option("--compile").map({ URL(fileURLWithPath: $0) }) else { fail("--compile is required") }
 guard !catalogs.isEmpty else { fail("no .xcassets input") }
 // Resolve symlinks: generated adapters link catalogs into the package, and Foundation on Linux lists a
