@@ -2810,7 +2810,7 @@ fn build_elision_pso_info(
     translator: &metal2vulkan::device::Device,
     pso_gen: u64,
 ) -> Option<ElisionPsoInfo> {
-    if desc.vertex_function.is_none() || desc.fragment_function.is_none() {
+    if desc.vertex.is_none() || desc.fragment.is_none() {
         return None;
     }
     let rp = translator.compile_render_pipeline(desc, &Budget::default()).ok()?;
@@ -11428,10 +11428,8 @@ mod tests {
 
     #[test]
     fn subpass_elision_elides_identical_clear_and_rejects_external_or_load() {
-        let Ok(device) = Device::new() else {
-            return;
-        };
-        let mut s = State::new(device.clone(), false).unwrap();
+        let Ok((device, _)) = crate::open_device() else { return };
+        let mut s = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
         let make_tex_req = |id: u64, storage_opts: u64| {
             let mut td = Wr::default();
             td.u64(id)
