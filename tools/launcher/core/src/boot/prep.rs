@@ -473,23 +473,54 @@ fn extract_cached_framework(runtime: &Path, fw_dir: &Path, scratch: &Path, cache
         let _ = std::fs::remove_dir_all(&tmp);
         anyhow::bail!("ipsw dyld extract {cache_path} failed ({}): {}", res.status, stderr.trim());
     }
-    std::fs::copy(extracted.unwrap(), &out)?;
-    std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let stage = fw_dir.join(format!(".{name}.extract.tmp"));
+    std::fs::copy(extracted.unwrap(), &stage)?;
+    std::fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    std::fs::rename(&stage, &out)?;
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
 /// Extracts on-disk executables for cache-only frameworks hosting embedded `XPCServices/*.xpc` bundles.
+/// Runs up to 4 extractions concurrently (bounded by available CPU cores) so cold boot does not
+/// serialize 8× `ipsw dyld extract` invocations.
 pub fn extract_xpc_frameworks(runtime: &Path, scratch: &Path) -> Result<()> {
     let cache = runtime.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64");
     anyhow::ensure!(cache.is_file(), "missing cache {}", cache.display());
-    for (fw_dir, name) in discover_xpc_frameworks(runtime) {
-        if let Err(e) = extract_cached_framework(runtime, &fw_dir, scratch, &cache, &name) {
-            if name == "Metal" {
-                return Err(e);
-            }
-            warn!("{name}.framework: {e:#}; embedded XPC services may not resolve");
+    let pending: Vec<(PathBuf, String)> = discover_xpc_frameworks(runtime)
+        .into_iter()
+        .filter(|(fw_dir, name)| !std::fs::metadata(fw_dir.join(name)).is_ok_and(|m| m.len() > 0))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(pending.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let metal_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some((fw_dir, name)) = {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pending.get(idx)
+                } {
+                    if let Err(e) = extract_cached_framework(runtime, fw_dir, scratch, &cache, name) {
+                        if name == "Metal" {
+                            *metal_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        } else {
+                            warn!("{name}.framework: {e:#}; embedded XPC services may not resolve");
+                        }
+                    }
+                }
+            });
         }
+    });
+    if let Some(e) = metal_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
     }
     Ok(())
 }

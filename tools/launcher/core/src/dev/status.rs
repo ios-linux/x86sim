@@ -51,7 +51,7 @@ pub fn packages_command() -> String {
     if fam.contains("arch") {
         "sudo pacman -S --needed usbmuxd zip base-devel git libimobiledevice openssl poppler libheif ninja rsync".into()
     } else if fam.contains("debian") || fam.contains("ubuntu") {
-        "sudo apt install build-essential git zip unzip curl pkg-config libimobiledevice-dev libssl-dev libcurl4-openssl-dev libxml2-dev libncurses6 python3 python3-venv usbmuxd poppler-utils libheif-examples ninja-build rsync (Ubuntu 24.04's libimobiledevice is too old for xtool: docs/BUILDING-APPS.md)".into()
+        "sudo apt install build-essential git zip unzip curl pkg-config libimobiledevice-dev libssl-dev libcurl4-openssl-dev libxml2-dev libncurses6 python3 python3-venv usbmuxd poppler-utils libheif-examples libheif-plugin-libde265 ninja-build rsync (Ubuntu 24.04's libimobiledevice is too old for xtool: docs/BUILDING-APPS.md)".into()
     } else if fam.contains("fedora") || fam.contains("rhel") {
         "sudo dnf install gcc gcc-c++ make git zip unzip curl pkgconf libimobiledevice-devel openssl-devel libcurl-devel libxml2-devel ncurses-libs python3 usbmuxd poppler-utils libheif-tools ninja-build rsync".into()
     } else {
