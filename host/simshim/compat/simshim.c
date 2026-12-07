@@ -1687,3 +1687,121 @@ __attribute__((constructor)) static void shim_rwi_init(void)
 	if (getenv("X86SIM_RWI_SOCKET"))
 		_dyld_register_func_for_add_image(shim_rwi_added);
 }
+
+#if defined(__arm64__)
+// x86Sim (Wave 23B Rank 1): opt-in direct in-process libvkmtl.dylib (X86SIM_DIRECT_VKMTL).
+// Patches MTLCreateSystemDefaultDevice / MTLCopyAllDevices in Metal.framework (private shared-cache text
+// mapping) to lazily dlopen libvkmtl.dylib and talk straight to the host mtlvk daemon over AF_UNIX,
+// bypassing MTLSimDriver + darlingserver Mach IPC + metalhostd.
+static int shim_direct_vkmtl_match(const char* list, const char* prog)
+{
+	if (!list || !*list || !prog || !*prog)
+		return 0;
+	if (!strcmp(prog, "metalhostd") || !strcmp(prog, "iosurfaced") || !strcmp(prog, "MTLCompilerService"))
+		return 0;
+	if (!strcmp(list, "1") || !strcmp(list, "all"))
+		return 1;
+	size_t n = strlen(prog);
+	for (const char* s = list; *s; ) {
+		const char* e = strchr(s, ',');
+		size_t l = e ? (size_t) (e - s) : strlen(s);
+		if (l == n && !strncmp(s, prog, n))
+			return 1;
+		if (!e)
+			break;
+		s = e + 1;
+	}
+	return 0;
+}
+
+static int shim_vkmtl_patch_entry(void* fn, void* ours)
+{
+	if (!fn || !ours)
+		return 0;
+	uintptr_t page = (uintptr_t) fn & ~(uintptr_t) 4095;
+	if (mprotect((void*) page, 8192, PROT_READ | PROT_WRITE) != 0)
+		return 0;
+	uint32_t* w = (uint32_t*) fn;
+	w[0] = 0x58000050u; // ldr x16, #8
+	w[1] = 0xd61f0200u; // br x16
+	memcpy(&w[2], &ours, sizeof(ours));
+	mprotect((void*) page, 8192, PROT_READ | PROT_EXEC);
+	sys_icache_invalidate(fn, 16);
+	return 1;
+}
+
+static id (*shim_vkmtl_create_fn)(void);
+static id (*shim_vkmtl_copy_all_fn)(void);
+static pthread_once_t shim_vkmtl_load_once = PTHREAD_ONCE_INIT;
+
+static void shim_vkmtl_load_dylib(void)
+{
+	const char* path = getenv("X86SIM_VKMTL_DYLIB");
+	if (!path || !*path)
+		return;
+	void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (!h) {
+		char b[512];
+		int k = snprintf(b, sizeof b, "simshim: direct vkmtl dlopen(%s): %s\n", path, dlerror() ?: "failed");
+		write(2, b, k);
+		return;
+	}
+	void (*set_direct)(int) = (void (*)(int)) dlsym(h, "VKMTLSetDirectMode");
+	if (set_direct)
+		set_direct(1);
+	shim_vkmtl_create_fn = (id (*)(void)) dlsym(h, "VKMTLCreateSystemDefaultDevice");
+	shim_vkmtl_copy_all_fn = (id (*)(void)) dlsym(h, "VKMTLCopyAllDevices");
+}
+
+static id shim_vkmtl_tramp_create(void)
+{
+	pthread_once(&shim_vkmtl_load_once, shim_vkmtl_load_dylib);
+	return shim_vkmtl_create_fn ? shim_vkmtl_create_fn() : nil;
+}
+
+static id shim_vkmtl_tramp_copy_all(void)
+{
+	pthread_once(&shim_vkmtl_load_once, shim_vkmtl_load_dylib);
+	if (shim_vkmtl_copy_all_fn)
+		return shim_vkmtl_copy_all_fn();
+	Class arr = objc_getClass("NSArray");
+	return arr ? ((id (*)(id, SEL)) objc_msgSend)(((id (*)(id, SEL)) objc_msgSend)((id) arr, sel_registerName("alloc")), sel_registerName("init")) : nil;
+}
+
+static int shim_vkmtl_try_hook(void)
+{
+	static atomic_int hooked;
+	if (atomic_load_explicit(&hooked, memory_order_acquire))
+		return 1;
+	void* real_create = dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+	if (!real_create)
+		return 0;
+	if (atomic_exchange_explicit(&hooked, 1, memory_order_acq_rel))
+		return 1;
+	void* real_all = dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+	int n = shim_vkmtl_patch_entry(real_create, (void*) shim_vkmtl_tramp_create);
+	if (real_all)
+		n += shim_vkmtl_patch_entry(real_all, (void*) shim_vkmtl_tramp_copy_all);
+	char b[160];
+	int k = snprintf(b, sizeof b, "simshim: direct vkmtl hooked %d Metal entry points in %s (pid %d)\n", n, getprogname(), (int) getpid());
+	write(2, b, k);
+	return 1;
+}
+
+static void shim_vkmtl_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh;
+	(void) slide;
+	shim_vkmtl_try_hook();
+}
+
+__attribute__((constructor)) static void shim_direct_vkmtl_init(void)
+{
+	const char* list = getenv("X86SIM_DIRECT_VKMTL");
+	const char* dylib = getenv("X86SIM_VKMTL_DYLIB");
+	if (!dylib || !*dylib || !shim_direct_vkmtl_match(list, getprogname()))
+		return;
+	if (!shim_vkmtl_try_hook())
+		_dyld_register_func_for_add_image(shim_vkmtl_added);
+}
+#endif
