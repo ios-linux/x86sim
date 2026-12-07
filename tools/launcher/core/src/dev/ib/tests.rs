@@ -457,6 +457,11 @@ fn display_p3_xib_color_compiles_and_sweetpad_normalizer_rewrites() {
     let norm = normalize_unsupported_sweetpad_color_space(xib, "displayP3");
     assert!(norm.contains(r#"customColorSpace="sRGB""#));
     assert!(!norm.contains(r#"customColorSpace="displayP3""#));
+
+    let with_guides = "<view id=\"v1\"><userGuides><userLayoutGuide location=\"42\" affinity=\"minY\"/></userGuides><rect key=\"frame\" x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></view>";
+    let stripped = strip_unsupported_sweetpad_design_tag(with_guides, "userGuides");
+    assert!(!stripped.contains("userGuides"));
+    assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
 }
 
 #[test]
@@ -485,4 +490,35 @@ fn button_enabled_and_control_state_attrs_compile() {
     let raw = out.expect("button with enabled=NO should compile natively");
     let arch = Archive::parse(&raw).unwrap();
     assert!(arch.keys.iter().any(|k| k == "UIDisabled"));
+}
+
+#[test]
+fn textfield_clips_subviews_and_lenient_cosmetic_fallback() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1" someFutureCosmeticAttr="YES">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <textField opaque="NO" clipsSubviews="YES" contentMode="scaleToFill" contentHorizontalAlignment="left" contentVerticalAlignment="center" minimumFontSize="17" translatesAutoresizingMaskIntoConstraints="NO" id="tf-1">
+                    <rect key="frame" x="8" y="4" width="200" height="36"/>
+                    <fontDescription key="fontDescription" type="system" pointSize="14"/>
+                    <textInputTraits key="textInputTraits" autocapitalizationType="none"/>
+                </textField>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-tf-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    // Strict mode still refuses unknown attributes.
+    assert!(compile_xib(&ctx(None), tmp.to_str().unwrap()).is_err());
+    // Lenient fallback ignores cosmetic attributes and still encodes textField clipsSubviews.
+    let raw = with_lenient_shape(|| compile_xib(&ctx(None), tmp.to_str().unwrap())).expect("lenient xib should compile");
+    let _ = std::fs::remove_file(&tmp);
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.keys.iter().any(|k| k == "UIClipsToBounds"));
 }

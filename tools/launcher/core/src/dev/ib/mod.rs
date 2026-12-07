@@ -934,6 +934,19 @@ pub(crate) fn normalize_unsupported_sweetpad_color_space(xml: &str, cs: &str) ->
     out.replace(&format!("colorSpace=\"{cs}\""), "colorSpace=\"custom\" customColorSpace=\"sRGB\"")
 }
 
+pub(crate) fn strip_unsupported_sweetpad_design_tag(xml: &str, tag: &str) -> String {
+    let block = regex_lite::Regex::new(&format!(r"(?s)<{tag}\b[^>]*>.*?</{tag}>")).ok();
+    let self_close = regex_lite::Regex::new(&format!(r"<{tag}\b[^>]*/>")).ok();
+    let mut out = xml.to_string();
+    if let Some(re) = block {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    if let Some(re) = self_close {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out
+}
+
 /// Retries a failed sweetpad xib/storyboard compile after stripping top-level `<barButtonItem>` objects,
 /// unresolved bar/nav/sub-element connection sources & destinations, and unsupported color spaces (e.g.
 /// `displayP3`), then re-injects real `UIBarButtonItem` / `UINavigationItem` objects into the output nib.
@@ -969,7 +982,8 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let mut retry_argv = argv.to_vec();
     retry_argv[in_idx] = tmp.to_string_lossy().into_owned();
     let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
-    let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool encodes yet").ok()?;
+    let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool \w+ yet").ok()?;
+    let design_tag_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> in <[A-Za-z0-9_]+>[^'\n]*isn't something SweetPad's ibtool \w+ yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -992,6 +1006,16 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
             if next != *cur {
                 *cur = next;
                 found_any = true;
+            }
+        }
+        for cap in design_tag_re.captures_iter(combined) {
+            let tag = &cap[1];
+            if tag == "userGuides" || (tag.starts_with("simulated") && tag.ends_with("Metrics")) {
+                let next = strip_unsupported_sweetpad_design_tag(cur, tag);
+                if next != *cur {
+                    *cur = next;
+                    found_any = true;
+                }
             }
         }
         found_any
@@ -1125,6 +1149,30 @@ pub fn run(args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     Ok(main(&args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()))
 }
 
+thread_local! {
+    static LENIENT_SHAPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn lenient_shape() -> bool {
+    LENIENT_SHAPE.with(|c| c.get())
+}
+
+fn with_lenient_shape<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LENIENT_SHAPE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LENIENT_SHAPE.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
+fn is_cosmetic_shape_refusal(msg: &str) -> bool {
+    msg.contains("has unsupported attribute(s)") || msg.contains("has unsupported subelement(s)")
+}
+
 /// ibtool's exit status
 pub fn main(argv: &[String]) -> i32 {
     if argv.iter().any(|a| a == "--version") {
@@ -1177,7 +1225,22 @@ pub fn main(argv: &[String]) -> i32 {
                     eprintln!("/* {sbc} */");
                     0
                 }
-                Err(e) => failed(argv, e),
+                Err(e) => {
+                    let retry_lenient = matches!(&e, Fail::Refuse(m) if is_cosmetic_shape_refusal(m))
+                        && std::env::var("X86SIM_IBTOOL_STRICT").as_deref() != Ok("1");
+                    let rc = failed(argv, e);
+                    if rc != 0 && retry_lenient {
+                        match with_lenient_shape(|| compile_storyboard(&ctx, positional[0], dir).and_then(|sbc| partial_plists(argv).map(|_| sbc))) {
+                            Ok(sbc) => {
+                                eprintln!("/* {sbc} */");
+                                return 0;
+                            }
+                            Err(Fail::Refuse(m)) => eprintln!("error: ibtool: {m}"),
+                            Err(Fail::Crash(m)) => eprintln!("ibtool: {m}"),
+                        }
+                    }
+                    rc
+                }
             }
         }
         Some("--compile") => {
@@ -1185,12 +1248,29 @@ pub fn main(argv: &[String]) -> i32 {
                 eprintln!("error: ibtool: --compile needs OUT.nib and IN.xib");
                 return 2;
             };
-            let r = compile_xib(&ctx, xib).and_then(|data| {
-                partial_plists(argv)?;
-                let tmp = format!("{out}.tmp-nibarchive");
-                std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, out)).map_err(|e| Fail::Crash(oserror(&e, &tmp)))
-            });
-            r.map_or_else(|e| failed(argv, e), |_| 0)
+            let compile_once = || {
+                compile_xib(&ctx, xib).and_then(|data| {
+                    partial_plists(argv)?;
+                    let tmp = format!("{out}.tmp-nibarchive");
+                    std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, out)).map_err(|e| Fail::Crash(oserror(&e, &tmp)))
+                })
+            };
+            match compile_once() {
+                Ok(()) => 0,
+                Err(e) => {
+                    let retry_lenient = matches!(&e, Fail::Refuse(m) if is_cosmetic_shape_refusal(m))
+                        && std::env::var("X86SIM_IBTOOL_STRICT").as_deref() != Ok("1");
+                    let rc = failed(argv, e);
+                    if rc != 0 && retry_lenient {
+                        match with_lenient_shape(compile_once) {
+                            Ok(()) => return 0,
+                            Err(Fail::Refuse(m)) => eprintln!("error: ibtool: {m}"),
+                            Err(Fail::Crash(m)) => eprintln!("ibtool: {m}"),
+                        }
+                    }
+                    rc
+                }
+            }
         }
         Some(_) => {
             if action_args.len() < 2 {
