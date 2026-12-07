@@ -223,7 +223,7 @@ impl Config {
         let park = env("X86SIM_A64_SLIM_PARK").or_else(|| std::fs::read_to_string(Path::new(cfg.get("X86SIM_SCRATCH")?).join("a64-slim-park")).ok()).unwrap_or_default();
         let soft_nice = env("X86SIM_JETSAM_SOFT_NICE")
             .as_deref()
-            .map_or(Ok(4), |v| v.trim().parse::<i32>())
+            .map_or(Ok(10), |v| v.trim().parse::<i32>())
             .map_err(|_| anyhow::anyhow!("X86SIM_JETSAM_SOFT_NICE: not an integer"))?
             .clamp(0, 19);
         Ok(Config {

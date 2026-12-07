@@ -673,13 +673,12 @@ fn prepare_data(c: &Ctx) -> Result<()> {
         }
         write_binary(&gp, prefs)?;
     }
-    // Inv 148: seed standard simulator keyboard-assistant off defaults (autocorrect/prediction/spellcheck) to avoid
-    // synchronous kbd/InputUI/SpringBoard XPC storms on every keystroke; opt-out with X86SIM_KEYBOARD_ASSISTANTS=1.
+    // Inv 148 + Inv 152 (P2-2): seed standard simulator keyboard-assistant off defaults (autocorrect/prediction/
+    // spellcheck/smart-punctuation/QuickPath/dictation/onboarding tooltips) in BOTH com.apple.Preferences.plist and
+    // com.apple.keyboard.preferences.plist to avoid synchronous kbd/InputUI/SpringBoard XPC storms on every keystroke;
+    // opt-out with X86SIM_KEYBOARD_ASSISTANTS=1.
     if !c.env.is("X86SIM_KEYBOARD_ASSISTANTS", "1") {
-        let kp = data.join("Library/Preferences/com.apple.Preferences.plist");
-        let mut prefs = read_dict(&kp).unwrap_or_default();
-        let mut changed = false;
-        for key in [
+        const FALSE_KEYS: &[&str] = &[
             "KeyboardAutocorrection",
             "KeyboardPrediction",
             "KeyboardCheckSpelling",
@@ -687,14 +686,44 @@ fn prepare_data(c: &Ctx) -> Result<()> {
             "KeyboardShowPredictionBar",
             "KeyboardAssistant",
             "KeyboardCapsLock",
-        ] {
-            if !prefs.contains_key(key) {
-                prefs.insert(key.into(), Value::Boolean(false));
-                changed = true;
+            "KeyboardAutocapitalization",
+            "KeyboardPeriodShortcut",
+            "KeyboardContinuousPathEnabled",
+            "KeyboardAllowPaddle",
+            "SmartQuotes",
+            "SmartDashes",
+            "SmartInsertDelete",
+            "HWKeyboardAutocorrection",
+            "HWKeyboardPrediction",
+            "KeyboardMathExpressionCompletion",
+            "KeyboardDictationEnabled",
+            "DictationEnabled",
+            "KeyboardMultilingualEnabled",
+        ];
+        const TRUE_KEYS: &[&str] = &[
+            "DidShowContinuousPathIntroduction",
+            "UIKeyboardDidShowInternationalInfoIntroduction",
+            "DidShowGestureKeyboardIntroduction",
+        ];
+        for domain in ["com.apple.Preferences.plist", "com.apple.keyboard.preferences.plist"] {
+            let kp = data.join("Library/Preferences").join(domain);
+            let mut prefs = read_dict(&kp).unwrap_or_default();
+            let mut changed = false;
+            for key in FALSE_KEYS {
+                if !prefs.contains_key(*key) {
+                    prefs.insert((*key).into(), Value::Boolean(false));
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            write_binary(&kp, prefs)?;
+            for key in TRUE_KEYS {
+                if !prefs.contains_key(*key) {
+                    prefs.insert((*key).into(), Value::Boolean(true));
+                    changed = true;
+                }
+            }
+            if changed {
+                write_binary(&kp, prefs)?;
+            }
         }
     }
     Ok(())
