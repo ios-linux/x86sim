@@ -628,3 +628,42 @@ fn uda_real_number_and_storyboard_top_level_scene_switch_strip() {
     assert!(stripped.contains(r#"id="sw-sub""#));
     assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
 }
+
+#[test]
+fn nested_stackview_compiles_without_list_idx_crash() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="80"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <stackView opaque="NO" contentMode="scaleToFill" axis="horizontal" translatesAutoresizingMaskIntoConstraints="NO" id="sv-outer">
+                    <rect key="frame" x="0.0" y="0.0" width="320" height="80"/>
+                    <subviews>
+                        <stackView opaque="NO" contentMode="scaleToFill" axis="vertical" translatesAutoresizingMaskIntoConstraints="NO" id="sv-inner">
+                            <rect key="frame" x="0.0" y="0.0" width="160" height="80"/>
+                            <subviews>
+                                <label opaque="NO" userInteractionEnabled="NO" contentMode="left" text="Find" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="lbl-1">
+                                    <rect key="frame" x="0.0" y="0.0" width="160" height="40"/>
+                                    <fontDescription key="fontDescription" type="system" pointSize="15"/>
+                                    <nil key="textColor"/>
+                                    <nil key="highlightedColor"/>
+                                </label>
+                            </subviews>
+                        </stackView>
+                    </subviews>
+                </stackView>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-nested-stack-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let raw = compile_xib(&ctx(None), tmp.to_str().unwrap()).expect("nested stackView should compile natively");
+    let _ = std::fs::remove_file(&tmp);
+    let arch = Archive::parse(&raw).unwrap();
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIStackView").count(), 2);
+}

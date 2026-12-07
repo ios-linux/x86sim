@@ -394,6 +394,7 @@ static inline MTLResourceOptions vk_tracked(MTLResourceOptions o) {
 	NSString* _name;
 	uint64_t _registryID, _workingSet, _maxBufferLength;
 	BOOL _unified;
+	BOOL _simCaps;
 	NSUInteger _profile;
 	NSUInteger _linearAlignment;
 }
@@ -623,6 +624,7 @@ static size_t vk_region_bytes(MTLPixelFormat f, MTLRegion r, NSUInteger bpr, NSU
 	// gpuResourceID: mtlvk's (the runtime's set-1 index and its format word), what a shader reads of a texture
 	// written into an argument buffer; the object id is not one
 	uint64_t _rid;
+	pid_t _responsibleProcess;
 }
 @end
 
@@ -703,6 +705,8 @@ static _Atomic uint32_t* vk_pending(void);
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (BOOL)isShareable { return _iosurface != NULL || _shareToken != NULL; }  // Platforms 2
 - (NSUInteger)protectionOptions { return 0; }
+- (pid_t)responsibleProcess { return _responsibleProcess; }
+- (void)setResponsibleProcess:(pid_t)p { _responsibleProcess = p; }
 - (BOOL)isSparse { return NO; }
 - (IOSurfaceRef)iosurface { return _iosurface ?: _shareToken; }  // Platforms 2: MTLSimDriver rebuilds a shared texture from it
 // Platforms 2: a shared texture's handle is its IOSurface (Metal's MTLSharedTextureHandle sends the surface's port)
@@ -1046,6 +1050,9 @@ static void vk_check_all_listeners(void) {
 	// (which holds _olock while sending and releasing a CB) can never deadlock with -dealloc or block CB creation.
 	pthread_mutex_t _plock;
 	wb_pool _cmdPool;
+	dispatch_queue_t _submissionQueue;
+	dispatch_queue_t _completionQueue;
+	NSUInteger _gpuPriority;
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb;
 - (void)vkRemove:(VKMTLCommandBuffer*)cb;
@@ -1083,6 +1090,7 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	NSMutableArray* _pullCopied;
 	// x86Sim (direct mode): drawables registered via presentDrawable: (presented right after vkSend).
 	NSMutableArray* _drawables;
+	NSUInteger _protectionOptions;
 }
 - (void)vkSend;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
@@ -1397,7 +1405,14 @@ static size_t vk_data_type_size(MTLDataType t) {
 	case MTLDataTypeShort4: case MTLDataTypeUShort4: case MTLDataTypeHalf4: case MTLDataTypeInt2: case MTLDataTypeUInt2: case MTLDataTypeFloat2:
 	case MTLDataTypeLong: case MTLDataTypeULong: return 8;
 	case MTLDataTypeInt3: case MTLDataTypeUInt3: case MTLDataTypeFloat3: return 12;
-	case MTLDataTypeInt4: case MTLDataTypeUInt4: case MTLDataTypeFloat4: return 16;
+	case MTLDataTypeInt4: case MTLDataTypeUInt4: case MTLDataTypeFloat4:
+	case MTLDataTypeLong2: case MTLDataTypeULong2: return 16;
+	case MTLDataTypeLong3: case MTLDataTypeULong3: return 24;
+	case MTLDataTypeLong4: case MTLDataTypeULong4: return 32;
+	case 121: return 2; // MTLDataTypeBFloat
+	case 122: return 4; // MTLDataTypeBFloat2
+	case 123: return 6; // MTLDataTypeBFloat3
+	case 124: return 8; // MTLDataTypeBFloat4
 	default: return 0;
 	}
 }
@@ -1405,14 +1420,23 @@ static size_t vk_data_type_size(MTLDataType t) {
 static void (*real_setIndex)(id, SEL, const void*, MTLDataType, NSUInteger);
 static void (*real_setName)(id, SEL, const void*, MTLDataType, NSString*);
 static void (*real_setRange)(id, SEL, const void*, MTLDataType, NSRange);
+static id (*real_cv_copy)(id, SEL, NSZone*);
+static void (*real_cv_reset)(id, SEL);
+static NSMapTable* vk_cv_table_locked(void) {
+	if (!g_cv_records) {
+		g_cv_records = [[NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
+		                                     valueOptions:NSPointerFunctionsStrongMemory] retain];
+	}
+	return g_cv_records;
+}
 static void vk_cv_record(id cv, id key, MTLDataType t, const void* v) {
 	size_t n = vk_data_type_size(t);
 	if (!n || !v) return;
 	pthread_mutex_lock(&g_cv_lock);
-	if (!g_cv_records) g_cv_records = [[NSMapTable weakToStrongObjectsMapTable] retain];
-	NSMutableArray* a = [g_cv_records objectForKey:cv];
-	if (!a) { a = [NSMutableArray array]; [g_cv_records setObject:a forKey:cv]; }
-	[a addObject:@[ key, @(t), [NSData dataWithBytes:v length:n] ]];
+	NSMapTable* tbl = vk_cv_table_locked();
+	NSMutableDictionary* d = [tbl objectForKey:cv];
+	if (!d) { d = [NSMutableDictionary dictionary]; [tbl setObject:d forKey:cv]; }
+	d[key] = @[ @(t), [NSData dataWithBytes:v length:n] ];
 	pthread_mutex_unlock(&g_cv_lock);
 }
 static void my_setIndex(id self, SEL sel, const void* v, MTLDataType t, NSUInteger i) { vk_cv_record(self, @(i), t, v); real_setIndex(self, sel, v, t, i); }
@@ -1422,22 +1446,56 @@ static void my_setRange(id self, SEL sel, const void* v, MTLDataType t, NSRange 
 	for (NSUInteger i = 0; i < r.length && n; i++) vk_cv_record(self, @(r.location + i), t, (const char*)v + i * n);
 	real_setRange(self, sel, v, t, r);
 }
-static void vk_hook_constant_values(void) {
+static id my_cv_copy(id self, SEL sel, NSZone* zone) {
+	id copy = real_cv_copy(self, sel, zone);
+	if (copy && copy != self) {
+		pthread_mutex_lock(&g_cv_lock);
+		NSMutableDictionary* src = g_cv_records ? [g_cv_records objectForKey:self] : nil;
+		if (src.count) {
+			NSMutableDictionary* dst = [src mutableCopy];
+			[vk_cv_table_locked() setObject:dst forKey:copy];
+			[dst release];
+		}
+		pthread_mutex_unlock(&g_cv_lock);
+	}
+	return copy;
+}
+static void my_cv_reset(id self, SEL sel) {
+	pthread_mutex_lock(&g_cv_lock);
+	if (g_cv_records) [g_cv_records removeObjectForKey:self];
+	pthread_mutex_unlock(&g_cv_lock);
+	real_cv_reset(self, sel);
+}
+static pthread_once_t g_cv_hook_once = PTHREAD_ONCE_INIT;
+static void vk_hook_constant_values_impl(void) {
 	Class c = objc_getClass("MTLFunctionConstantValuesInternal") ?: [MTLFunctionConstantValues class];
 	Method m;
-	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:atIndex:)))) real_setIndex = (void*)method_setImplementation(m, (IMP)my_setIndex);
-	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:withName:)))) real_setName = (void*)method_setImplementation(m, (IMP)my_setName);
-	if ((m = class_getInstanceMethod(c, @selector(setConstantValues:type:withRange:)))) real_setRange = (void*)method_setImplementation(m, (IMP)my_setRange);
+	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:atIndex:))) && method_getImplementation(m) != (IMP)my_setIndex)
+		real_setIndex = (void*)method_setImplementation(m, (IMP)my_setIndex);
+	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:withName:))) && method_getImplementation(m) != (IMP)my_setName)
+		real_setName = (void*)method_setImplementation(m, (IMP)my_setName);
+	if ((m = class_getInstanceMethod(c, @selector(setConstantValues:type:withRange:))) && method_getImplementation(m) != (IMP)my_setRange)
+		real_setRange = (void*)method_setImplementation(m, (IMP)my_setRange);
+	if ((m = class_getInstanceMethod(c, @selector(copyWithZone:))) && method_getImplementation(m) != (IMP)my_cv_copy)
+		real_cv_copy = (void*)method_setImplementation(m, (IMP)my_cv_copy);
+	if ((m = class_getInstanceMethod(c, @selector(reset))) && method_getImplementation(m) != (IMP)my_cv_reset)
+		real_cv_reset = (void*)method_setImplementation(m, (IMP)my_cv_reset);
+}
+static void vk_hook_constant_values(void) {
+	pthread_once(&g_cv_hook_once, vk_hook_constant_values_impl);
+}
+__attribute__((constructor)) static void vk_early_hook_constant_values(void) {
+	vk_hook_constant_values();
 }
 uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 	pthread_mutex_lock(&g_cv_lock);
-	NSArray* a = [[[g_cv_records objectForKey:cv] copy] autorelease];
+	NSDictionary* dict = [[[g_cv_records objectForKey:cv] copy] autorelease];
 	pthread_mutex_unlock(&g_cv_lock);
 	uint32_t n = 0;
-	for (NSArray* e in a) {
-		id key = e[0];
-		NSData* d = e[2];
-		vkmtl_fconst fc = { 0, (uint32_t)[e[1] unsignedIntValue], (uint32_t)d.length, 0 };
+	for (id key in dict) {
+		NSArray* e = dict[key];
+		NSData* d = e[1];
+		vkmtl_fconst fc = { 0, (uint32_t)[e[0] unsignedIntValue], (uint32_t)d.length, 0 };
 		const char* name = NULL;
 		if ([key isKindOfClass:[NSString class]]) { fc.index = ~0u; name = [key UTF8String]; fc.nameLen = (uint32_t)strlen(name); }
 		else fc.index = [key unsignedIntValue];
@@ -1446,7 +1504,10 @@ uint32_t vk_constant_values(MTLFunctionConstantValues* cv, wbuf* out) {
 		wb_put(out, d.bytes, d.length);
 		n++;
 	}
-	if (cv && !a.count) VKLOG("function constant values %p: none recorded", cv);
+	if (cv && !dict.count) {
+		const char* desc = [[cv description] UTF8String];
+		VKLOG("function constant values %p (%s): none recorded (desc=%.160s)", cv, object_getClassName(cv), desc ?: "");
+	}
 	return n;
 }
 
@@ -2038,6 +2099,8 @@ static _Atomic uint32_t* vk_pending(void) {
 - (id<MTLCommandQueue>)commandQueue { return (id<MTLCommandQueue>)_queue; }
 - (BOOL)retainedReferences { return _retained; }
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
+- (NSUInteger)protectionOptions { return _protectionOptions; }
+- (void)setProtectionOptions:(NSUInteger)o { _protectionOptions = o; }
 - (MTLCommandBufferStatus)status { return _status; }
 - (NSError*)error { return _error; }
 - (CFTimeInterval)GPUStartTime { return _start; }
@@ -2350,10 +2413,20 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 	pthread_mutex_unlock(&g_inflight_lock);
 	if (!cb) { VKLOG("completion for unknown command buffer %llu", cbid); return; }
 	VKTRACE("cb %llu done: status %u", cbid, status);
-	dispatch_async(g_completion_queue, ^{
+	dispatch_queue_t cq = g_completion_queue;
+	if (cb->_queue) {
+		pthread_mutex_lock(&cb->_queue->_olock);
+		if (cb->_queue->_completionQueue) cq = cb->_queue->_completionQueue;
+		if (cq) dispatch_retain(cq);
+		pthread_mutex_unlock(&cb->_queue->_olock);
+	} else if (cq) {
+		dispatch_retain(cq);
+	}
+	dispatch_async(cq, ^{
 		@autoreleasepool { [cb finishWithStatus:status error:error start:start end:end]; }
 		[cb release];
 	});
+	if (cq) dispatch_release(cq);
 }
 
 @implementation VKMTLCommandQueue
@@ -2372,6 +2445,7 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 	pthread_mutex_init(&_olock, NULL);
 	pthread_mutex_init(&_plock, NULL);
 	wb_pool_init(&_cmdPool);
+	_gpuPriority = 2; // MTLGPUPriorityNormal
 	return self;
 }
 - (wbuf)vkTakeCmds {
@@ -2439,8 +2513,34 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 - (void)insertDebugCaptureBoundary {}
 - (void)setMaxCommandBufferCount:(NSUInteger)n { _max = n; }
 - (NSUInteger)maxCommandBufferCount { return _max; }
+- (void)setSubmissionQueue:(dispatch_queue_t)q {
+	pthread_mutex_lock(&_olock);
+	if (_submissionQueue != q) {
+		if (q) dispatch_retain(q);
+		if (_submissionQueue) dispatch_release(_submissionQueue);
+		_submissionQueue = q;
+	}
+	pthread_mutex_unlock(&_olock);
+}
+- (void)setCompletionQueue:(dispatch_queue_t)q {
+	pthread_mutex_lock(&_olock);
+	if (_completionQueue != q) {
+		if (q) dispatch_retain(q);
+		if (_completionQueue) dispatch_release(_completionQueue);
+		_completionQueue = q;
+	}
+	pthread_mutex_unlock(&_olock);
+}
+- (BOOL)setGPUPriority:(NSUInteger)p { _gpuPriority = p; return YES; }
+- (BOOL)setGPUPriority:(NSUInteger)p offset:(unsigned short)o { (void)o; _gpuPriority = p; return YES; }
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p { (void)p; return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p offset:(unsigned short)o { (void)p; (void)o; return YES; }
+- (NSUInteger)getBackgroundGPUPriority { return 2; }
 - (void)dealloc {
 	vk_send(VKMTL_OBJ_DEL, &_vkid, 8);
+	if (_submissionQueue) { dispatch_release(_submissionQueue); _submissionQueue = nil; }
+	if (_completionQueue) { dispatch_release(_completionQueue); _completionQueue = nil; }
 	wb_pool_drain(&_cmdPool);
 	pthread_mutex_destroy(&_plock);
 	pthread_mutex_destroy(&_olock);
@@ -2746,14 +2846,23 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (BOOL)supportsMXUNarrowTileSizes { return NO; }
 - (BOOL)supportsMXU { return NO; }
 - (BOOL)supportsSIMDGroupParallelForwardProgress { return NO; }
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)supportsYCBCRFormats12 { return NO; }
+- (BOOL)supportsYCBCRPackedFormats12 { return NO; }
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsSIMDGroup { return NO; }
+- (BOOL)supportsSIMDShuffleAndFill { return NO; }
+- (BOOL)supportsSIMDReduction { return NO; }
 - (void)useInternalResidencySet:(id)set { (void)set; }
 - (void)useInternalResidencySets:(const id*)sets count:(NSUInteger)count { (void)sets; (void)count; }
 - (id)genericAddressSpaceDispatchInfo { return nil; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4 || n == 8; }
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
+	if (_simCaps) return f == MTLGPUFamilyCommon1;
 	return f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3;
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
+	if (_simCaps) return fs == 0 || fs == 2 || fs == 4 || fs == 8 || fs == 12;
 	// Match MTLSimDevice / Common3 capability: iOS GPU families 1..4 (MTLFeatureSet_iOS_GPUFamily1_v1..4_v1 = 0..14).
 	return fs <= 14;
 }
@@ -3655,11 +3764,17 @@ static void vk_make_device(void) {
 	free(r);
 	// MTLDeviceFeatureProfile: 10001 = Mac2 + Common3 (a non-Apple GPU Mac: no tile shaders/imageblocks).
 	// The client derives its GPU families and limits from this value alone (PROTOCOL.md section 1).
+	// In direct mode for backboardd, match MTLSimDevice's Common1-only profile by default so QuartzCore keeps
+	// its Vfx/Xc + VfxU10/TimgXc_Isrc shaders (preserving mtlvk quad_fast clear-fold & blit-bypass wins).
+	const char* simCapsEnv = getenv("X86SIM_VKMTL_SIM_CAPS");
+	const char* prog = getprogname();
+	BOOL defaultSimCaps = g_direct_mode && prog && strcmp(prog, "backboardd") == 0;
+	d->_simCaps = simCapsEnv ? (atoi(simCapsEnv) != 0) : defaultSimCaps;
 	const char* prof = getenv("X86SIM_METAL_PROFILE");
-	d->_profile = prof ? strtoul(prof, NULL, 0) : 10001;
+	d->_profile = prof ? strtoul(prof, NULL, 0) : (d->_simCaps ? 1 : 10001);
 	d->_vkid = vk_new_id();
 	g_device = d;
-	VKLOG("device \"%s\" registryID %#llx featureProfile %lu linearAlign %lu", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile, (unsigned long)d->_linearAlignment);
+	VKLOG("device \"%s\" registryID %#llx featureProfile %lu linearAlign %lu simCaps %d", d->_name.UTF8String, d->_registryID, (unsigned long)d->_profile, (unsigned long)d->_linearAlignment, d->_simCaps ? 1 : 0);
 }
 
 id<MTLDevice> VKMTLCreateSystemDefaultDevice(void) {
