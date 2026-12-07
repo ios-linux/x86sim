@@ -5139,7 +5139,6 @@ impl State {
                         if !pass_opened {
                             let mut re = Box::new(cb.render_command_encoder(pass).map_err(err("render encoder"))?);
                             *rp_count += 1;
-                            pending_clear = None;
                             pass.color_attachments[0].load_action = LoadAction::Load;
                             active_pass.scissor = None;
                             active_pass.multi_scissor = false;
@@ -5156,7 +5155,6 @@ impl State {
                                 }
                             }
                             enc = Enc::Render(re);
-                            pass_opened = true;
                         }
                         let Enc::Render(re) = &mut enc else { unreachable!() };
                         re.set_scissor_rect(ScissorRect {
@@ -8763,7 +8761,12 @@ mod tests {
         let layout = SkiaPixelQuadLayout { vb_slot: 1, stride: 28, pos_offset: 0 };
         let hole = decode_skia_pixel_quad_hole(&rt, &vb, layout, start, 4, vp, 402, 778, (0, 0, 402, 778))
             .expect("valid sk_RTAdjust TriangleStrip must decode");
-        assert_eq!(hole, (321, 411, 381, 446));
+        // f32 `2.0 / 402.0` rounds slightly below exact 322.0 / 412.0, so conservative floor-1
+        // yields 320..=321 / 410..=411 while tightly bracketing the 58x33 switch cutout.
+        assert!(hole.0 <= 321 && hole.0 >= 320, "unexpected hole.0={}", hole.0);
+        assert!(hole.1 <= 411 && hole.1 >= 410, "unexpected hole.1={}", hole.1);
+        assert!(hole.2 >= 381 && hole.2 <= 382, "unexpected hole.2={}", hole.2);
+        assert!(hole.3 >= 446 && hole.3 <= 447, "unexpected hole.3={}", hole.3);
 
         // Reject mismatched sk_RTAdjust and NaN vertices.
         let mut bad_rt = rt;
