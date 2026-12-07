@@ -372,7 +372,7 @@ fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
         "tableViewCellContentView" => "key opaque clipsSubviews multipleTouchEnabled contentMode preservesSuperviewLayoutMargins insetsLayoutMarginsFromSafeArea tableViewCell id",
         "cell-label" => "opaque multipleTouchEnabled contentMode insetsLayoutMarginsFromSafeArea text textAlignment lineBreakMode baselineAdjustment adjustsFontForContentSizeCategory adjustsFontSizeToFit ambiguous id",
         "stackView" => "opaque contentMode id axis distribution alignment spacing translatesAutoresizingMaskIntoConstraints",
-        "textField" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment placeholder textAlignment adjustsFontForContentSizeCategory minimumFontSize translatesAutoresizingMaskIntoConstraints",
+        "textField" => "opaque contentMode id clipsSubviews hidden userLabel contentHorizontalAlignment contentVerticalAlignment placeholder text textAlignment borderStyle clearButtonMode adjustsFontForContentSizeCategory minimumFontSize translatesAutoresizingMaskIntoConstraints horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority customClass customModule customModuleProvider",
         "button" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment buttonType lineBreakMode translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider enabled selected highlighted userLabel hidden horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority",
         "imageView" => "contentMode id opaque clipsSubviews userInteractionEnabled image catalog horizontalHuggingPriority verticalHuggingPriority translatesAutoresizingMaskIntoConstraints",
         "switch" => "opaque contentMode id userLabel ambiguous horizontalHuggingPriority verticalHuggingPriority contentHorizontalAlignment contentVerticalAlignment translatesAutoresizingMaskIntoConstraints on customClass customModule customModuleProvider",
@@ -416,7 +416,11 @@ pub fn check_shape(el: &El, where_: &str, shape: Option<&str>) -> R<()> {
     let Some(allowed) = allowed_attrs(shape) else { refuse!("unsupported element <{}> ({where_})", el.tag) };
     let unknown = el.unknown_attrs(&allowed);
     if !unknown.is_empty() {
-        refuse!("<{}> has unsupported attribute(s) {} ({where_})", el.tag, repr_list(&unknown));
+        if super::lenient_shape() {
+            eprintln!("warning: ibtool: ignoring unsupported <{}> attribute(s) {} ({where_})", el.tag, repr_list(&unknown));
+        } else {
+            refuse!("<{}> has unsupported attribute(s) {} ({where_})", el.tag, repr_list(&unknown));
+        }
     }
     let mut extra: Vec<&str> = el
         .kids
@@ -430,7 +434,11 @@ pub fn check_shape(el: &El, where_: &str, shape: Option<&str>) -> R<()> {
     extra.sort();
     extra.dedup();
     if !extra.is_empty() {
-        refuse!("<{}> has unsupported subelement(s) {} ({where_})", el.tag, repr_list(&extra));
+        if super::lenient_shape() {
+            eprintln!("warning: ibtool: ignoring unsupported <{}> subelement(s) {} ({where_})", el.tag, repr_list(&extra));
+        } else {
+            refuse!("<{}> has unsupported subelement(s) {} ({where_})", el.tag, repr_list(&extra));
+        }
     }
     Ok(())
 }
@@ -611,12 +619,7 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
         "label" => k.obj = build_label(b, el, where_, None, id_map)?.0,
         "imageView" => (k.obj, k.groups) = build_image_view(b, el, where_, id_map, res, in_cons)?,
         "stackView" => k = build_stack_view(b, el, where_, res, id_map)?,
-        "textField" => {
-            if el.find("constraints").is_some() {
-                refuse!("<textField> with constraints not supported ({where_})");
-            }
-            k.obj = build_text_field(b, el, where_, in_cons)?;
-        }
+        "textField" => (k.obj, k.groups) = build_text_field(b, el, where_, id_map, in_cons)?,
         "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, id_map, in_cons)?,
         "view" => {
             let (o, decode, outlets, events, pairs) = build_view(b, el, where_, res, false, id_map)?;
@@ -1450,14 +1453,24 @@ fn does_not_translate(b: &mut B, o: usize, el: &El, in_cons: bool) {
     }
 }
 
-fn build_text_field(b: &mut B, el: &El, where_: &str, in_cons: bool) -> R<usize> {
+fn build_text_field(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, in_cons: bool) -> R<(usize, Vec<Vec<usize>>)> {
     check_shape(el, where_, None)?;
-    let o = b.new_obj("UITextField");
+    let cls = swift_class(&b.ctx, el);
+    let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { "UITextField" });
+    set_id(id_map, el, o);
     add_frame(b, o, el)?;
     b.add_bool(o, "UIDeepDrawRect", false);
+    if let Some(h) = el.get("hidden") {
+        b.add_bool(o, "UIHidden", h != "YES");
+    }
+    if let Some(cs) = el.get("clipsSubviews") {
+        b.add_bool(o, "UIClipsToBounds", cs != "YES");
+    }
     b.add_bool(o, "UIAutoresizeSubviews", false);
     b.add_i8(o, "UIAutoresizingMask", autoresizing_mask(el, where_, 36)?);
     does_not_translate(b, o, el, in_cons);
+    let group = own_constraints(b, el, o, id_map, where_)?;
+    hugging(b, o, el, where_)?;
     view_tail(b, o);
     let ha = el.get("contentHorizontalAlignment").unwrap_or("center");
     if ha != "center" {
@@ -1487,16 +1500,30 @@ fn build_text_field(b: &mut B, el: &El, where_: &str, in_cons: bool) -> R<usize>
     let tc = build_color(b, "labelColor", where_, None)?;
     b.add_ref(o, "UITextColor", tc);
     b.add_bool(o, "UIAdjustsFontSizeToFit", false);
-    b.add_f32(o, "UIMinimumFontSize", pf(Some(attr(el, "minimumFontSize", where_)?))?);
+    let min_fs = match el.get("minimumFontSize") {
+        Some(s) => pf(Some(s))?,
+        None => 17.0,
+    };
+    b.add_f32(o, "UIMinimumFontSize", min_fs);
     b.add_geom(o, "UIClearButtonOffset", &[3.0, 1.0]);
     if let Some(act) = el.find("*[@key='textInputTraits']").and_then(|t| t.get("autocapitalizationType")) {
-        if act != "words" {
-            refuse!("<textInputTraits> autocapitalizationType={} not supported ({where_})", repr_str(act));
+        let code = match act {
+            "none" => 0,
+            "words" => 1,
+            "sentences" => 2,
+            "allCharacters" => 3,
+            other => refuse!("<textInputTraits> autocapitalizationType={} not supported ({where_})", repr_str(other)),
+        };
+        if code != 0 {
+            b.add_i8(o, "UIAutocapitalizationType", code);
         }
-        b.add_i8(o, "UIAutocapitalizationType", 1);
     }
     b.add_bool(o, "UIDisableTextColorUpdateOnTraitCollectionChange", false);
-    Ok(o)
+    if let Some(cls) = cls {
+        b.add_str(o, "UIClassName", &cls);
+        b.add_str(o, "UIOriginalClassName", "UITextField");
+    }
+    Ok((o, group))
 }
 
 /// <button>: UIButton, or UIClassSwapper for a custom class. Returns (obj, constraint groups, events).
