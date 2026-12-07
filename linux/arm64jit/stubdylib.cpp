@@ -145,26 +145,9 @@ u64 g_pthread_mutex_lock_pc = 0, g_pthread_mutex_unlock_pc = 0, g_pthread_mutex_
 
 // PR #81: unified dynamic table of inline x86-64 hooks (os_unfair_lock + gheap malloc/free).
 constexpr size_t kMaxInlineHooks = 128;
-static Dynarmic::A64::UserConfig::InlineHookEntry g_inline_hooks[kMaxInlineHooks];
-static size_t g_inline_hook_count = 0;
-static std::mutex g_inline_hook_mu;
-
-void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind) {
-    if (!entry_pc || !slow_pc || kind == Dynarmic::A64::UserConfig::InlineHookKind::None) return;
-    std::lock_guard g(g_inline_hook_mu);
-    for (size_t i = 0; i < g_inline_hook_count; i++) {
-        if (g_inline_hooks[i].entry_pc == entry_pc) return;
-    }
-    if (g_inline_hook_count >= kMaxInlineHooks) return;
-    g_inline_hooks[g_inline_hook_count] = {entry_pc, slow_pc, kind};
-    __atomic_store_n(&g_inline_hook_count, g_inline_hook_count + 1, __ATOMIC_RELEASE);
-}
-
-void inline_hooks_configure_jit(Dynarmic::A64::UserConfig &c) {
-    if (getenv("X86SIM_A64_INLINE_ARC") && atoi(getenv("X86SIM_A64_INLINE_ARC")) == 0) return;
-    c.inline_hooks = g_inline_hooks;
-    c.inline_hook_count = &g_inline_hook_count;
-}
+Dynarmic::A64::UserConfig::InlineHookEntry g_inline_hooks[kMaxInlineHooks];
+size_t g_inline_hook_count = 0;
+std::mutex g_inline_hook_mu;
 // Platforms 1: the dyld cache's platform (its header's platform field: 7 iOS, 8 tvOS, 9 watchOS simulator). dyld_sim
 // refuses a dylib built for another platform ("incompatible platform (have 'iOS-simulator', need 'tvOS-simulator')"),
 // so the stubs carry the cache's own. Set by cache_exports, which every stub's export list comes from.
@@ -456,6 +439,23 @@ u64 stub_platform_bzero() { return g_platform_bzero_pc; }
 u64 stub_pthread_mutex_lock() { return g_pthread_mutex_lock_pc; }
 u64 stub_pthread_mutex_unlock() { return g_pthread_mutex_unlock_pc; }
 u64 stub_pthread_mutex_trylock() { return g_pthread_mutex_trylock_pc; }
+
+void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind) {
+    if (!entry_pc || !slow_pc || kind == Dynarmic::A64::UserConfig::InlineHookKind::None) return;
+    std::lock_guard g(g_inline_hook_mu);
+    for (size_t i = 0; i < g_inline_hook_count; i++) {
+        if (g_inline_hooks[i].entry_pc == entry_pc) return;
+    }
+    if (g_inline_hook_count >= kMaxInlineHooks) return;
+    g_inline_hooks[g_inline_hook_count] = {entry_pc, slow_pc, kind};
+    __atomic_store_n(&g_inline_hook_count, g_inline_hook_count + 1, __ATOMIC_RELEASE);
+}
+
+void inline_hooks_configure_jit(Dynarmic::A64::UserConfig &c) {
+    if (getenv("X86SIM_A64_INLINE_ARC") && atoi(getenv("X86SIM_A64_INLINE_ARC")) == 0) return;
+    c.inline_hooks = g_inline_hooks;
+    c.inline_hook_count = &g_inline_hook_count;
+}
 
 const char *stub_path_for_fd(int fd) {
     struct stat a, b;
