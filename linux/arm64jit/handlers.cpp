@@ -1103,6 +1103,23 @@ static void h_geteuid(GuestThread &t, u32) {
     t.set_x(0, real);
 }
 
+static void h_mac_syscall(GuestThread &t, u32 i) {
+    static const bool trace = [] { const char *e = getenv("X86SIM_A64_TRACE_MAC_SYSCALL"); return e && atoi(e) != 0; }();
+    const char *policy = trace ? (const char *)(t.x(0) & GuestThread::kTbi) : nullptr;
+    const int call = trace ? (int)t.x(1) : 0;
+    const void *arg = trace ? (const void *)(t.x(2) & GuestThread::kTbi) : nullptr;
+    h_generic(t, i);
+    if (trace) {
+        const int64_t rc = (int64_t)t.x(0);
+        const int err = rc < 0 && g_darwin->error ? *g_darwin->error() : 0;
+        const u64 *w = arg ? (const u64 *)arg : nullptr;
+        logf("mac_syscall policy=%s call=%d arg=%p w0=%#lx w1=%#lx w2=%#lx w3=%#lx rc=%ld errno=%d",
+             policy ? policy : "(null)", call, arg,
+             w ? (unsigned long)w[0] : 0ul, w ? (unsigned long)w[1] : 0ul,
+             w ? (unsigned long)w[2] : 0ul, w ? (unsigned long)w[3] : 0ul, (long)rc, err);
+    }
+}
+
 // task_info(mach_task_self(), TASK_DYLD_INFO): where the process's image list is. Darling answers with its own x86_64
 // dyld's (Darling's libraries), so whatever reads the list in a guest process saw none of the simulator's images:
 // CoreSymbolication's in-process symbolicator found no owner for any address, and XCTest's console, issues and
@@ -1382,6 +1399,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
     if (ren != renamed.end()) return h_generic;
     static const std::map<std::string, Handler> special = {
         {"____chkstk_darwin", h_noop}, {"_thread_chkstk_darwin", h_noop}, {"_geteuid", h_geteuid},
+        {"___mac_syscall", h_mac_syscall}, {"___sandbox_ms", h_mac_syscall},
         {"_task_info", h_task_info},
         {"_task_for_pid", h_task_for_pid}, {"_task_read_for_pid", h_task_for_pid}, {"_task_inspect_for_pid", h_task_for_pid},
         {"_task_suspend", h_task_suspend}, {"_task_suspend2", h_task_suspend},

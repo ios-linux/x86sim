@@ -55,10 +55,11 @@ const BACKGROUND_CPU: &[&str] = &[
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
     "com.apple.MobileAsset.DownloadService.Builtin", "mobileassetd",
     "assetsubscriptiond", "assetsubscripti", "localspeechrecognition", "assistant_cdmd", "siriknowledged",
-    "siriactionsd", "siriinferenced", "sirittsd", "corespeechd", "biomed", "passd", "financed", "assetsd",
+    "siriactionsd", "siriinferenced", "sirittsd", "corespeechd", "biomed", "passd", "financed",
     "medialibraryd", "itunescloudd",
-    // Keep `kbd` (foreground synchronous XPC typing responder) and `diagnosticd` (blocks os_log senders
-    // when stalled) at normal SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
+    // Keep `kbd` (foreground synchronous XPC typing responder), `diagnosticd` (blocks os_log senders
+    // when stalled), and `assetsd` (foreground PHPicker asset-export XPC responder) at normal
+    // SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
     "mediaremoted", "iconservicesagent", "cloudd",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app

@@ -386,28 +386,68 @@ pub fn heal(root: &Path, lower: &Path, prefix: &Path, force: bool) {
     }
 }
 
-/// iOS 27 ships Metal.framework's executable only in the dyld shared cache; its on-disk tree has the Info.plist,
-/// metallibs and XPCServices/MTLCompilerService.xpc. Without the on-disk executable CFBundle / xpc_bundle cannot
-/// resolve the framework for the embedded XPC service, so MTLCompilerService lookups fail ("No such process"; a
-/// LaunchDaemon for the label breaks multi-instance create-copy). So Metal is extracted from the cache into the
-/// framework (libarm64jit hides it from dyld_sim, which keeps the cache's copy: linux/arm64jit/host.cpp). runtimes/ is
-/// never committed.
-pub fn metal_framework(runtime: &Path, scratch: &Path) -> Result<()> {
-    let out = runtime.join("System/Library/Frameworks/Metal.framework/Metal");
+/// Cache-only frameworks whose on-disk bundle contains `XPCServices/*.xpc` (iOS 27 ships their executables only in
+/// `dyld_sim_shared_cache_arm64`). Without the on-disk executable `CFBundle` / `xpc_bundle` cannot resolve the host
+/// framework for the embedded XPC service, so lookups such as `MTLCompilerService.xpc`,
+/// `com.apple.photos.ImageConversionService.xpc`, `com.apple.photos.PCCService.xpc`, `ImageIOXPCService.xpc`,
+/// `ResolverService.xpc`, and `com.apple.DocumentManagerCore.{Downloads,Rename}.xpc` fail with "No such process".
+/// `libarm64jit` (`linux/arm64jit/host.cpp` `load_cached_paths` / `dyld_hides`) hides every extracted shared-cache
+/// image from `dyld_sim` while keeping it visible to `CFBundle` / `xpc_bundle`.
+const XPC_FRAMEWORKS: &[(&str, &str)] = &[
+    ("System/Library/Frameworks/Metal.framework", "Metal"),
+    ("System/Library/Frameworks/ImageIO.framework", "ImageIO"),
+    ("System/Library/PrivateFrameworks/MediaConversionService.framework", "MediaConversionService"),
+    ("System/Library/PrivateFrameworks/PhotoLibraryServicesCore.framework", "PhotoLibraryServicesCore"),
+    ("System/Library/PrivateFrameworks/FileProviderResolver.framework", "FileProviderResolver"),
+    ("System/Library/PrivateFrameworks/DocumentManagerCore.framework", "DocumentManagerCore"),
+    ("System/Library/PrivateFrameworks/FileBrowsingServices.framework", "FileBrowsingServices"),
+];
+
+fn extract_cached_framework(runtime: &Path, scratch: &Path, cache: &Path, fw_rel: &str, name: &str) -> Result<()> {
+    let fw_dir = runtime.join(fw_rel);
+    if !fw_dir.join("XPCServices").is_dir() {
+        return Ok(());
+    }
+    let out = fw_dir.join(name);
     if std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
         return Ok(());
     }
-    let cache = runtime.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64");
-    anyhow::ensure!(cache.is_file(), "missing cache {}", cache.display());
-    let tmp = scratch.join("metal-framework-extract");
+    let tmp = scratch.join(format!("xpc-framework-extract-{name}"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    info!("extracting Metal from the dyld cache...");
-    let ok = std::process::Command::new("ipsw").args(["dyld", "extract"]).arg(&cache).args(["Metal", "-o"]).arg(&tmp).status().map_err(|e| anyhow::anyhow!("need ipsw (dyld extract): {e}"))?;
-    anyhow::ensure!(ok.success() && tmp.join("Metal").is_file(), "ipsw dyld extract gave no Metal binary");
-    std::fs::copy(tmp.join("Metal"), &out)?;
+    info!("extracting {name} from the dyld cache...");
+    let ok = std::process::Command::new("ipsw")
+        .args(["dyld", "extract"])
+        .arg(cache)
+        .args([name, "-o"])
+        .arg(&tmp)
+        .status()
+        .map_err(|e| anyhow::anyhow!("need ipsw (dyld extract): {e}"))?;
+    anyhow::ensure!(ok.success() && tmp.join(name).is_file(), "ipsw dyld extract gave no {name} binary");
+    std::fs::copy(tmp.join(name), &out)?;
     std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
+}
+
+/// Extracts on-disk executables for cache-only frameworks hosting embedded `XPCServices/*.xpc` bundles.
+pub fn extract_xpc_frameworks(runtime: &Path, scratch: &Path) -> Result<()> {
+    let cache = runtime.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64");
+    anyhow::ensure!(cache.is_file(), "missing cache {}", cache.display());
+    for &(fw_rel, name) in XPC_FRAMEWORKS {
+        if let Err(e) = extract_cached_framework(runtime, scratch, &cache, fw_rel, name) {
+            if name == "Metal" {
+                return Err(e);
+            }
+            warn!("{name}.framework: {e:#}; embedded XPC services may not resolve");
+        }
+    }
+    Ok(())
+}
+
+/// Backwards-compatible wrapper for extracting Metal (plus peer XPC-hosting frameworks) from the dyld cache.
+pub fn metal_framework(runtime: &Path, scratch: &Path) -> Result<()> {
+    extract_xpc_frameworks(runtime, scratch)
 }
 
 #[cfg(test)]
