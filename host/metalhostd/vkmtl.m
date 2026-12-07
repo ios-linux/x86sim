@@ -1337,6 +1337,7 @@ static _Atomic int g_dump_n;
 - (NSString*)installName { return nil; }
 - (id<MTLFunction>)newFunctionWithName:(NSString*)name constants:(MTLFunctionConstantValues*)cv error:(NSError**)error {
 	if (!name) return nil;
+	if (g_probe_caps) vk_probe_log_once("fn", name.UTF8String);
 	wbuf b = { 0 };
 	uint64_t fid = vk_new_id();
 	const char* nm = name.UTF8String;
@@ -2799,17 +2800,45 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	if (g_probe_caps && !ok && cls) vk_probe_log_once("isKindOfClass=NO", class_getName(cls));
 	return ok;
 }
-- (NSString*)name { return _simCaps ? @"Apple iOS simulator GPU" : _name; }
+- (BOOL)conformsToProtocol:(Protocol*)proto {
+	BOOL ok = [super conformsToProtocol:proto];
+	if (g_probe_caps && !ok && proto) vk_probe_log_once("conformsToProtocol=NO", protocol_getName(proto));
+	return ok;
+}
+- (NSString*)name {
+	NSString* r = _simCaps ? @"Apple iOS simulator GPU" : _name;
+	if (g_probe_caps) vk_probe_log_once("cap:name", r.UTF8String ?: "nil");
+	return r;
+}
 - (uint64_t)registryID { return _registryID; }
-- (NSUInteger)featureProfile { return _profile; }
+- (NSUInteger)featureProfile {
+	if (g_probe_caps) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "%lu", (unsigned long)_profile);
+		vk_probe_log_once("cap:featureProfile", buf);
+	}
+	return _profile;
+}
 - (BOOL)isLowPower { return NO; }
-- (BOOL)isHeadless { return _simCaps ? NO : YES; }
+- (BOOL)isHeadless {
+	BOOL r = _simCaps ? NO : YES;
+	if (g_probe_caps) vk_probe_log_once("cap:isHeadless", r ? "1" : "0");
+	return r;
+}
 - (BOOL)isRemovable { return NO; }
-- (BOOL)hasUnifiedMemory { return _simCaps ? NO : _unified; }
+- (BOOL)hasUnifiedMemory {
+	BOOL r = _simCaps ? NO : _unified;
+	if (g_probe_caps) vk_probe_log_once("cap:hasUnifiedMemory", r ? "1" : "0");
+	return r;
+}
 - (uint64_t)recommendedMaxWorkingSetSize { return _simCaps ? 0 : _workingSet; }
 - (NSUInteger)maxBufferLength { return _simCaps ? (256u * 1024u * 1024u) : _maxBufferLength; }
 - (NSUInteger)currentAllocatedSize { return 0; }
-- (NSUInteger)location { return _simCaps ? 0 /* MTLDeviceLocationBuiltIn */ : 1 /* MTLDeviceLocationSlot */; }
+- (NSUInteger)location {
+	NSUInteger r = _simCaps ? 0 /* MTLDeviceLocationBuiltIn */ : 1 /* MTLDeviceLocationSlot */;
+	if (g_probe_caps) vk_probe_log_once("cap:location", r ? "1" : "0");
+	return r;
+}
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }
 - (uint64_t)peerGroupID { return 0; }
@@ -2840,7 +2869,11 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return a;
 }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 1024; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return _simCaps ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport {
+	MTLArgumentBuffersTier r = _simCaps ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+	if (g_probe_caps) vk_probe_log_once("cap:argBufTier", r == MTLArgumentBuffersTier2 ? "2" : "1");
+	return r;
+}
 // Platforms 2: heaps and argument encoders from reflection (see VKMTLHeap / VKMTLArgumentEncoder)
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)d {
 	VKMTLHeap* h = [[VKMTLHeap alloc] init];
@@ -2860,9 +2893,14 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	if (![layout isKindOfClass:[VKMTLArgumentLayout class]]) { VKLOG("newArgumentEncoderWithLayout: not our layout (%s)", object_getClassName(layout)); return nil; }
 	return (id<MTLArgumentEncoder>)[[VKMTLArgumentEncoder alloc] initWithLayout:layout];
 }
-- (MTLReadWriteTextureTier)readWriteTextureSupport { return _simCaps ? MTLReadWriteTextureTierNone : MTLReadWriteTextureTier2; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport {
+	MTLReadWriteTextureTier r = _simCaps ? MTLReadWriteTextureTierNone : MTLReadWriteTextureTier2;
+	if (g_probe_caps) vk_probe_log_once("cap:rwTexTier", r == MTLReadWriteTextureTier2 ? "2" : "0");
+	return r;
+}
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)supportsRasterOrderGroups { return NO; }
 - (BOOL)supports32BitFloatFiltering { return !_simCaps; }
 - (BOOL)supports32BitMSAA { return !_simCaps; }
 - (BOOL)supportsBCTextureCompression { return !_simCaps; }
@@ -2895,8 +2933,9 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (id)genericAddressSpaceDispatchInfo { return nil; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4 || n == 8; }
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
+	// Real MTLSimDevice (featureProfile 1) advertises MTLGPUFamilyCommon1 only (Apple1=0, Apple2=0).
 	BOOL ok = _simCaps
-		? (f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyApple1 || f == MTLGPUFamilyApple2)
+		? (f == MTLGPUFamilyCommon1)
 		: (f == MTLGPUFamilyMac2 || f == MTLGPUFamilyCommon1 || f == MTLGPUFamilyCommon2 || f == MTLGPUFamilyCommon3);
 	if (g_probe_caps) {
 		char buf[48];
@@ -2907,7 +2946,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
 	BOOL ok = _simCaps
-		? (fs == 0 || fs == 1 || fs == 2 || fs == 3 || fs == 4 || fs == 5 || fs == 8 || fs == 9 || fs == 12 || fs == 13)
+		? (fs == 0 || fs == 2 || fs == 4 || fs == 8 || fs == 12)
 		: (fs <= 14);
 	if (g_probe_caps) {
 		char buf[48];
@@ -3114,6 +3153,19 @@ static id vk_compiler_device(void) {
 		}
 		dev = [[cls alloc] init];
 		VKLOG("vk_compiler_device: initialized %s (%p)", dev ? object_getClassName(dev) : "nil", (void*)dev);
+		if (g_probe_caps && dev) {
+			NSUInteger fp = [dev respondsToSelector:@selector(featureProfile)]
+				? ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, @selector(featureProfile)) : 0;
+			NSString* nm = [dev respondsToSelector:@selector(name)]
+				? ((NSString* (*)(id, SEL))objc_msgSend)(dev, @selector(name)) : nil;
+			BOOL f1001 = [dev respondsToSelector:@selector(supportsFamily:)] && ((BOOL (*)(id, SEL, MTLGPUFamily))objc_msgSend)(dev, @selector(supportsFamily:), (MTLGPUFamily)1001);
+			BOOL f1002 = [dev respondsToSelector:@selector(supportsFamily:)] && ((BOOL (*)(id, SEL, MTLGPUFamily))objc_msgSend)(dev, @selector(supportsFamily:), (MTLGPUFamily)1002);
+			BOOL f1003 = [dev respondsToSelector:@selector(supportsFamily:)] && ((BOOL (*)(id, SEL, MTLGPUFamily))objc_msgSend)(dev, @selector(supportsFamily:), (MTLGPUFamily)1003);
+			BOOL f2002 = [dev respondsToSelector:@selector(supportsFamily:)] && ((BOOL (*)(id, SEL, MTLGPUFamily))objc_msgSend)(dev, @selector(supportsFamily:), (MTLGPUFamily)2002);
+			BOOL f3001 = [dev respondsToSelector:@selector(supportsFamily:)] && ((BOOL (*)(id, SEL, MTLGPUFamily))objc_msgSend)(dev, @selector(supportsFamily:), (MTLGPUFamily)3001);
+			VKLOG("probe_caps: real_sim name=\"%s\" featureProfile=%lu fam[1001=%d,1002=%d,1003=%d,2002=%d,3001=%d]",
+				nm ? nm.UTF8String : "nil", (unsigned long)fp, f1001 ? 1 : 0, f1002 ? 1 : 0, f1003 ? 1 : 0, f2002 ? 1 : 0, f3001 ? 1 : 0);
+		}
 	});
 	return dev;
 }

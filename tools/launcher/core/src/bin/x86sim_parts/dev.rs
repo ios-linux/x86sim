@@ -440,6 +440,7 @@ fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
         "lldb" => dev::setup_lldb(&mut say)?,
         "cocoapods" => setup::pods::install(&mut say)?,
         "swiftbuild" => setup::swiftbuild::install(&mut say)?,
+        "metal" => dev::metal::install(&mut say)?,
         "rust" => setup::rust::install(&mut say)?,
         "dotnet" => setup::dotnet::install(&mut say)?,
         "flutter" => setup::flutter::install(&mut say)?,

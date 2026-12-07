@@ -220,6 +220,11 @@ fn general(args: &[String], l: &dyn Look) -> Do {
         if matches!(n.as_str(), "clang" | "clang++" | "cc") {
             return Do::Out(clang().display().to_string(), 0);
         }
+        if matches!(n.as_str(), "metal" | "metallib") {
+            if let Ok(p) = tools::shim_path_in(&tools::dirs(tools::Place::Bin)[0], &n) {
+                return Do::Out(p.display().to_string(), 0);
+            }
+        }
         return match l.shim(&n).or_else(|| l.which(&format!("llvm-{n}"))).or_else(|| l.which(&n)) {
             Some(p) => Do::Out(p.display().to_string(), 0),
             None => Do::Status(1),
@@ -242,6 +247,12 @@ fn general(args: &[String], l: &dyn Look) -> Do {
             Do::Exec(clang(), a)
         }
         "codesign" => Do::Status(0),
+        "metal" => {
+            let mut a = vec!["-sdk".to_string(), sdk];
+            a.extend(rest.iter().cloned());
+            Do::Tool("metal", a)
+        }
+        "metallib" => Do::Tool("metallib", rest.to_vec()),
         t => match l.shim(t).or_else(|| l.which(&format!("llvm-{}", t.replace('_', "-")))) {
             Some(p) => Do::Exec(p, rest.to_vec()),
             None => Do::Exec(t.into(), rest.to_vec()),
