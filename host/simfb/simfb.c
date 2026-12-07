@@ -848,39 +848,47 @@ static void gpu_completed(uint64_t seq) {
 	pthread_cond_broadcast(&present_cond);
 	pthread_mutex_unlock(&gpu_lock);
 }
-static void hooked_commit(id self, SEL cmd) {
+static IMP orig_commit_vk;
+static void hooked_commit_impl(id self, SEL cmd, IMP orig) {
 	pthread_mutex_lock(&gpu_lock);
 	uint64_t seq = ++gpu_commits;
 	if (gpu_noutstanding < sizeof(gpu_outstanding) / sizeof(gpu_outstanding[0])) gpu_outstanding[gpu_noutstanding++] = seq;
 	pthread_mutex_unlock(&gpu_lock);
 	void (^h)(id) = ^(id cb) { gpu_completed(seq); };
 	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(self, sel_registerName("addCompletedHandler:"), h);
-	((void (*)(id, SEL))orig_commit)(self, cmd);
+	((void (*)(id, SEL))orig)(self, cmd);
+}
+static void hooked_commit(id self, SEL cmd) { hooked_commit_impl(self, cmd, orig_commit); }
+static void hooked_commit_vk(id self, SEL cmd) { hooked_commit_impl(self, cmd, orig_commit_vk); }
+
+static void gpu_hook_class(const char* name, _Atomic bool* done, IMP* orig_slot, IMP hook_fn) {
+	if (*done) return;
+	Class c = objc_getClass(name);
+	if (!c) return;
+	*done = true;
+	SEL sel = sel_registerName("commit");
+	Method m = class_getInstanceMethod(c, sel);
+	IMP cur = m ? method_getImplementation(m) : NULL;
+	if (cur && cur != hook_fn) {
+		*orig_slot = cur;
+		if (!class_addMethod(c, sel, hook_fn, method_getTypeEncoding(m))) {
+			IMP prev = method_setImplementation(class_getInstanceMethod(c, sel), hook_fn);
+			if (prev != hook_fn) *orig_slot = prev;
+		}
+		fprintf(stderr, "simfb: presents wait for GPU completion of %ss\n", name);
+	}
 }
 // x86Sim: under a lock. Each display's swapchain calls SwapBegin on its own thread, so on a two-display device
 // (iPhone Duo) two threads got past an unlocked `done` together: the second found hooked_commit already added,
 // method_setImplementation returned it as the "original", and every commit recursed into itself until the stack
 // overflowed (backboardd SIGSEGV right after both swapchains were made, GitHub issue #2).
-static void gpu_hook(void) {   // MTLSimDriver may load after us: retried at every SwapBegin until found
+static void gpu_hook(void) {   // MTLSimDriver / libvkmtl may load after us: retried at every SwapBegin until found
 	static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
-	static _Atomic bool done;
-	if (done) return;
+	static _Atomic bool done_sim, done_vk;
+	if (done_sim && done_vk) return;
 	pthread_mutex_lock(&hook_lock);
-	Class c = done ? Nil : objc_getClass("MTLSimCommandBuffer");
-	if (!c) { pthread_mutex_unlock(&hook_lock); return; }
-	done = true;
-	SEL sel = sel_registerName("commit");
-	Method m = class_getInstanceMethod(c, sel);   // inherited from Metal's _MTLCommandBuffer
-	IMP cur = m ? method_getImplementation(m) : NULL;
-	if (cur && cur != (IMP)hooked_commit) {
-		orig_commit = cur;
-		// override on MTLSimCommandBuffer only (class_addMethod), so other _MTLCommandBuffer subclasses keep theirs
-		if (!class_addMethod(c, sel, (IMP)hooked_commit, method_getTypeEncoding(m))) {
-			IMP prev = method_setImplementation(class_getInstanceMethod(c, sel), (IMP)hooked_commit);
-			if (prev != (IMP)hooked_commit) orig_commit = prev;
-		}
-		fprintf(stderr, "simfb: presents wait for GPU completion of MTLSimCommandBuffers\n");
-	}
+	gpu_hook_class("MTLSimCommandBuffer", &done_sim, &orig_commit, (IMP)hooked_commit);
+	gpu_hook_class("VKMTLCommandBuffer", &done_vk, &orig_commit_vk, (IMP)hooked_commit_vk);
 	pthread_mutex_unlock(&hook_lock);
 }
 // a present still waiting after 1 s (e.g. mtlvk died and completions never come) is copied anyway, with the older ones.

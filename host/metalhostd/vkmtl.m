@@ -34,6 +34,7 @@
 #import <stdatomic.h>
 #import <fcntl.h>
 #import <errno.h>
+#import <stdarg.h>
 #import <string.h>
 #import <unistd.h>
 #import <time.h>
@@ -41,10 +42,39 @@
 #include "vkmtl_send.h"
 #include "vkmtl_cmd.h"
 
-#define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
 static int g_direct_mode;
 static int g_present_on_complete;
+static _Atomic int g_direct_log_lines;
+static FILE* g_direct_log_fp;
+static pthread_mutex_t g_direct_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vk_log_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vk_log_line(const char* fmt, ...) {
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n < 0) return;
+	fprintf(stderr, "vkmtl: %s\n", buf);
+	fflush(stderr);
+	if (g_direct_mode && atomic_fetch_add(&g_direct_log_lines, 1) < 256) {
+		pthread_mutex_lock(&g_direct_log_lock);
+		if (!g_direct_log_fp) {
+			const char* prog = getprogname();
+			char path[256];
+			snprintf(path, sizeof(path), "/private/tmp/vkmtl-direct-%s-%d.log", prog ? prog : "proc", (int)getpid());
+			g_direct_log_fp = fopen(path, "a");
+		}
+		if (g_direct_log_fp) {
+			fprintf(g_direct_log_fp, "vkmtl: %s\n", buf);
+			fflush(g_direct_log_fp);
+		}
+		pthread_mutex_unlock(&g_direct_log_lock);
+	}
+}
+#define VKLOG(...) vk_log_line(__VA_ARGS__)
 #define VKTRACE(...) do { if (g_verbose) VKLOG(__VA_ARGS__); } while (0)
 
 void VKMTLSetDirectMode(int on) { g_direct_mode = on; }
@@ -1308,6 +1338,25 @@ static _Atomic int g_dump_n;
 	if (f) f->_fnOptions = d.options;
 	return (id<MTLFunction>)f;
 }
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor*)d options:(NSUInteger)options error:(NSError**)error {
+	(void)options;
+	return [self newFunctionWithDescriptor:d error:error];
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString*)name constantValues:(MTLFunctionConstantValues*)cv
+	pipelineLibrary:(id)pipelineLibrary error:(NSError**)error {
+	(void)pipelineLibrary;
+	return [self newFunctionWithName:name constants:cv error:error];
+}
+- (void)newFunctionWithName:(NSString*)name constantValues:(MTLFunctionConstantValues*)cv
+	pipelineLibrary:(id)pipelineLibrary completionHandler:(void (^)(id<MTLFunction>, NSError*))handler {
+	(void)pipelineLibrary;
+	[self newFunctionWithName:name constantValues:cv completionHandler:handler];
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString*)name constantValues:(MTLFunctionConstantValues*)cv
+	functionCache:(id)cache error:(NSError**)error {
+	(void)cache;
+	return [self newFunctionWithName:name constants:cv error:error];
+}
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor*)d completionHandler:(void (^)(id<MTLFunction>, NSError*))handler {
 	NSError* e = nil;
 	id<MTLFunction> f = [self newFunctionWithDescriptor:d error:&e];
@@ -1359,7 +1408,7 @@ static void my_setRange(id self, SEL sel, const void* v, MTLDataType t, NSRange 
 	real_setRange(self, sel, v, t, r);
 }
 static void vk_hook_constant_values(void) {
-	Class c = [MTLFunctionConstantValues class];
+	Class c = objc_getClass("MTLFunctionConstantValuesInternal") ?: [MTLFunctionConstantValues class];
 	Method m;
 	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:atIndex:)))) real_setIndex = (void*)method_setImplementation(m, (IMP)my_setIndex);
 	if ((m = class_getInstanceMethod(c, @selector(setConstantValue:type:withName:)))) real_setName = (void*)method_setImplementation(m, (IMP)my_setName);
@@ -2706,6 +2755,21 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (BOOL)shouldMaximizeConcurrentCompilation { return NO; }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)b { (void)b; }
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; }
+// MTLDeviceSPI limits queried directly by QuartzCore / Skia in direct mode
+- (NSUInteger)maxTextureWidth1D { return 16384; }
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureDimensionCube { return 16384; }
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxVertexAttributes { return 31; }
+- (NSUInteger)linearTextureAlignmentBytes { return _linearAlignment ?: 256; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return _linearAlignment ?: 256; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 256; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return 4096; }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
 	if (((opts >> 4) & 0xf) == MTLStorageModePrivate) {
@@ -2745,7 +2809,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return (id<MTLCommandQueue>)q;
 }
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor*)d {
-	return [self newCommandQueueWithMaxCommandBufferCount:d.maxCommandBufferCount];
+	return [self newCommandQueueWithMaxCommandBufferCount:(d.maxCommandBufferCount ?: 64)];
 }
 - (id<MTLSharedEvent>)newSharedEvent { return (id<MTLSharedEvent>)[[VKMTLSharedEvent alloc] initShared:YES]; }
 - (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)o { (void)o; return [self newSharedEvent]; }
@@ -2818,13 +2882,28 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	[map release];
 	return (id<MTLLibrary>)l;
 }
+- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data options:(NSUInteger)options error:(NSError**)error {
+	(void)options;
+	return [self newLibraryWithData:data error:error];
+}
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL*)url error:(NSError**)error {
 	NSData* d = [NSData dataWithContentsOfURL:url options:0 error:error];
 	return d ? (id<MTLLibrary>)[[VKMTLLibrary alloc] initWithBytes:d.bytes length:d.length error:error] : nil;
 }
+- (id<MTLLibrary>)newLibraryWithURL:(NSURL*)url options:(NSUInteger)options error:(NSError**)error {
+	(void)options;
+	return [self newLibraryWithURL:url error:error];
+}
 - (id<MTLLibrary>)newLibraryWithFile:(NSString*)path error:(NSError**)error { return [self newLibraryWithURL:[NSURL fileURLWithPath:path] error:error]; }
+- (id<MTLLibrary>)newLibraryWithFile:(NSString*)path options:(NSUInteger)options error:(NSError**)error {
+	(void)options;
+	return [self newLibraryWithFile:path error:error];
+}
 - (id<MTLLibrary>)newDefaultLibrary {
 	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];
+}
+- (id<MTLLibrary>)newDefaultLibraryWithError:(NSError**)error {
+	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:error];
 }
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle*)bundle error:(NSError**)error {
 	NSURL* url = [(bundle ?: [NSBundle mainBundle]) URLForResource:@"default" withExtension:@"metallib"];
@@ -2835,65 +2914,66 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return [self newLibraryWithURL:url error:error];
 }
 
-// x86Sim (direct mode): compile MSL source via Metal.framework's in-runtime _MTLDevice / MTLCompilerService.xpc
-// into AIR metallib bytes ("MTLB") and wrap them in VKMTLLibrary.
-static __thread dispatch_data_t g_captured_air;
-static id vk_compiler_capture_data(id self, SEL _cmd, dispatch_data_t data, NSError** error) {
-	(void)self; (void)_cmd; (void)error;
-	if (data && !g_captured_air) {
-		dispatch_retain(data);
-		g_captured_air = data;
-	}
-	return nil;
-}
+// x86Sim (direct mode): compile MSL source via MTLSimDriver's MTLSimDevice + MTLCompilerService.xpc into AIR
+// metallib bytes ("MTLB") and wrap them in VKMTLLibrary. Never initialized by processes that only load precompiled
+// metallibs (e.g. backboardd).
+static _Atomic uint64_t g_air_tmp_seq = 1;
 static id vk_compiler_device(void) {
 	static id dev;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		Class base = objc_getClass("_MTLDevice");
-		if (!base) return;
-		Class cls = objc_allocateClassPair(base, "_VKMTLCompilerDevice", 0);
-		if (cls) {
-			class_addMethod(cls, @selector(newLibraryWithData:error:), (IMP)vk_compiler_capture_data, "@@:@@^@");
-			objc_registerClassPair(cls);
-			dev = [[cls alloc] init];
+		dlopen("/System/Library/PrivateFrameworks/MTLSimDriver.framework/MTLSimDriver", RTLD_NOW);
+		Class cls = objc_getClass("MTLSimDevice");
+		if (!cls) {
+			VKLOG("vk_compiler_device: MTLSimDevice class unavailable");
+			return;
 		}
+		dev = [[cls alloc] init];
+		VKLOG("vk_compiler_device: initialized %s (%p)", dev ? object_getClassName(dev) : "nil", (void*)dev);
 	});
 	return dev;
 }
+static dispatch_data_t vk_data_if_mtlb(id obj) {
+	if (!obj) return nil;
+	if ([obj isKindOfClass:[NSData class]]) {
+		NSData* nd = (NSData*)obj;
+		if (nd.length >= 4 && memcmp(nd.bytes, "MTLB", 4) == 0) {
+			return dispatch_data_create(nd.bytes, nd.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		}
+		return nil;
+	}
+	return nil;
+}
 static dispatch_data_t vk_extract_air_from_library(id lib) {
 	if (!lib) return nil;
-	SEL ldSel = sel_registerName("libraryData");
-	id ld = [lib respondsToSelector:ldSel] ? ((id (*)(id, SEL))objc_msgSend)(lib, ldSel) : nil;
-	if (!ld) {
-		Ivar iv = class_getInstanceVariable(object_getClass(lib), "_libraryData");
-		if (iv) ld = object_getIvar(lib, iv);
+	SEL serSel = sel_registerName("serializeToURL:error:");
+	if ([lib respondsToSelector:serSel]) {
+		char path[160];
+		uint64_t seq = atomic_fetch_add(&g_air_tmp_seq, 1);
+		snprintf(path, sizeof(path), "/private/tmp/vkmtl-air-%d-%llu.metallib", (int)getpid(), (unsigned long long)seq);
+		NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+		NSError* serErr = nil;
+		BOOL ok = ((BOOL (*)(id, SEL, NSURL*, NSError**))objc_msgSend)(lib, serSel, url, &serErr);
+		NSData* data = ok ? [NSData dataWithContentsOfURL:url] : nil;
+		unlink(path);
+		dispatch_data_t air = vk_data_if_mtlb(data);
+		if (air) return air;
+		VKLOG("serializeToURL failed: ok=%d len=%lu err=%s", (int)ok, (unsigned long)data.length,
+			serErr ? serErr.localizedDescription.UTF8String : "none");
 	}
-	if (!ld) return nil;
+	SEL ldcSel = sel_registerName("libraryDataContents");
+	if ([lib respondsToSelector:ldcSel]) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)(lib, ldcSel);
+		dispatch_data_t air = vk_data_if_mtlb(obj);
+		if (air) return air;
+	}
 	SEL bcSel = sel_registerName("bitcodeData");
-	if ([ld respondsToSelector:bcSel]) {
-		id data = ((id (*)(id, SEL))objc_msgSend)(ld, bcSel);
-		if (data) {
-			if ([data isKindOfClass:[NSData class]]) {
-				NSData* nd = (NSData*)data;
-				return dispatch_data_create(nd.bytes, nd.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-			}
-			dispatch_retain((dispatch_data_t)data);
-			return (dispatch_data_t)data;
-		}
+	if ([lib respondsToSelector:bcSel]) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)(lib, bcSel);
+		dispatch_data_t air = vk_data_if_mtlb(obj);
+		if (air) return air;
 	}
-	Ivar contIv = class_getInstanceVariable(object_getClass(ld), "_container");
-	id cont = contIv ? object_getIvar(ld, contIv) : nil;
-	if (cont) {
-		Ivar dataIv = class_getInstanceVariable(object_getClass(cont), "_data");
-		id cdata = dataIv ? object_getIvar(cont, dataIv) : nil;
-		if (cdata) {
-			dispatch_retain((dispatch_data_t)cdata);
-			return (dispatch_data_t)cdata;
-		}
-	}
-	VKLOG("newLibraryWithSource: could not extract AIR from %s (libraryData=%s)",
-		object_getClassName(lib), ld ? object_getClassName(ld) : "nil");
+	VKLOG("newLibraryWithSource: could not extract AIR from %s", object_getClassName(lib));
 	return nil;
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error {
@@ -2902,14 +2982,9 @@ static dispatch_data_t vk_extract_air_from_library(id lib) {
 		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "MTLCompiler device unavailable", 30);
 		return nil;
 	}
-	g_captured_air = nil;
 	NSError* compErr = nil;
 	id rawLib = [comp newLibraryWithSource:source options:options error:&compErr];
-	dispatch_data_t air = g_captured_air;
-	g_captured_air = nil;
-	if (!air && rawLib) {
-		air = vk_extract_air_from_library(rawLib);
-	}
+	dispatch_data_t air = rawLib ? vk_extract_air_from_library(rawLib) : nil;
 	[rawLib release];
 	if (!air) {
 		if (error) *error = compErr ?: vk_error(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "MSL compile returned no AIR data", 32);
@@ -3133,6 +3208,10 @@ static void vk_iosurf_sweep_locked(const IosurfShmTable* shm, uint64_t now_ns, u
 }
 
 // x86Sim: stage 5
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane slice:(NSUInteger)slice {
+	(void)slice;
+	return [self newTextureWithDescriptor:d iosurface:s plane:plane];
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane {
 	if (!s) return nil;
 	uint32_t sid = IOSurfaceGetID(s);
@@ -3427,6 +3506,35 @@ static void vk_iosurf_sweep_locked(const IosurfShmTable* shm, uint64_t now_ns, u
 
 // Methods of Metal.framework's _MTLDevice that don't depend on the device (the pipeline-descriptor
 // deserializers MetalSerializer calls on its device): added to VKMTLDevice with Apple's implementation.
+static void vk_register_protocols(void) {
+	struct { const char* cls; Protocol* proto; } map[] = {
+		{ "VKMTLDevice", @protocol(MTLDevice) },
+		{ "VKMTLBuffer", @protocol(MTLBuffer) },
+		{ "VKMTLTexture", @protocol(MTLTexture) },
+		{ "VKMTLLibrary", @protocol(MTLLibrary) },
+		{ "VKMTLFunction", @protocol(MTLFunction) },
+		{ "VKMTLCommandQueue", @protocol(MTLCommandQueue) },
+		{ "VKMTLCommandBuffer", @protocol(MTLCommandBuffer) },
+		{ "VKMTLRenderPipelineState", @protocol(MTLRenderPipelineState) },
+		{ "VKMTLComputePipelineState", @protocol(MTLComputePipelineState) },
+		{ "VKMTLDepthStencilState", @protocol(MTLDepthStencilState) },
+		{ "VKMTLSamplerState", @protocol(MTLSamplerState) },
+		{ "VKMTLBlitCommandEncoder", @protocol(MTLBlitCommandEncoder) },
+		{ "VKMTLComputeCommandEncoder", @protocol(MTLComputeCommandEncoder) },
+		{ "VKMTLRenderCommandEncoder", @protocol(MTLRenderCommandEncoder) },
+		{ "VKMTLSharedEvent", @protocol(MTLSharedEvent) },
+		{ "VKMTLSharedEvent", @protocol(MTLEvent) },
+		{ "VKMTLFence", @protocol(MTLFence) },
+		{ "VKMTLHeap", @protocol(MTLHeap) },
+		{ "VKMTLArgumentEncoder", @protocol(MTLArgumentEncoder) },
+		{ NULL, NULL },
+	};
+	for (int i = 0; map[i].cls; i++) {
+		Class c = objc_getClass(map[i].cls);
+		if (c && map[i].proto) class_addProtocol(c, map[i].proto);
+	}
+}
+
 static void vk_borrow_device_methods(void) {
 	Class from = objc_getClass("_MTLDevice"), to = objc_getClass("VKMTLDevice");
 	const char* sels[] = { "newComputePipelineDescriptorWithSerializedData:deserializationContext:",
@@ -3482,6 +3590,7 @@ static void vk_make_device(void) {
 	g_dump_libs = getenv("X86SIM_VKMTL_DUMP") != NULL;
 	g_present_on_complete = getenv("X86SIM_VKMTL_PRESENT_ON_COMPLETE") != NULL;
 	vk_hook_constant_values();
+	vk_register_protocols();
 	vk_borrow_device_methods();
 	g_completion_queue = dispatch_queue_create("vkmtl.completion", DISPATCH_QUEUE_SERIAL);
 	if (vk_connect() < 0) return;
