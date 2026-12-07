@@ -318,9 +318,13 @@ u64 stub_fixed_address(const char *install);  // 0: anywhere (X86SIM_A64_STUB_FI
 u64 stub_platform_memmove();
 u64 stub_platform_memcpy();
 u64 stub_platform_bzero();
+u64 stub_pthread_mutex_lock();
+u64 stub_pthread_mutex_unlock();
+u64 stub_pthread_mutex_trylock();
 void *gheap_thread_cache();  // Perf 16: this thread's gheap Cache (guest-code malloc fast paths)
 bool gheap_zeroes();
 void gheap_set_default_zone(u64 z);
+constexpr int kSelfTidSlot = 765;  // PR #79: guest TSD slot holding pthread_threadid_np (inline pthread_mutex)
 constexpr int kHeapTsdSlot = 767;  // guest TSD slot holding gheap_thread_cache() (set by the native malloc handlers)
 struct StubLib { std::string install_name; int fd = -1; size_t size = 0; std::string path; };
 // Builds the arm64 stub dylib for one host library (exports from the cache placeholder's export trie).

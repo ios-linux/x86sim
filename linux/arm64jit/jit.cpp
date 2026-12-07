@@ -919,6 +919,12 @@ GuestThread::GuestThread() {
     {  // Perf 22: guest TSD slot 766 = 1 on the main thread, 2 elsewhere (pthread_main_np's guest code; 0: ask natively)
         static auto *main_np = (void *(*)())dsym("pthread_main_thread_np");
         if (gs && main_np) tsd[766] = tsd[0] == (u64)main_np() ? 1 : 2;
+        // PR #79: guest TSD slot 765 = pthread_threadid_np (Darling's gs:[-8] thread_id for inline pthread_mutex).
+        static auto *tid_np = (int (*)(void *, uint64_t *))dsym("pthread_threadid_np");
+        if (tid_np) {
+            uint64_t tid = 0;
+            if (tid_np(nullptr, &tid) == 0) tsd[kSelfTidSlot] = tid;
+        }
     }
     tpidrro = (u64)tsd;
     Dynarmic::A64::UserConfig &c = cfg;
@@ -988,6 +994,12 @@ GuestThread::GuestThread() {
         c.inline_platform_memmove = stub_platform_memmove();
         c.inline_platform_memcpy = stub_platform_memcpy();
         c.inline_platform_bzero = stub_platform_bzero();
+    }
+    if (!(getenv("X86SIM_A64_GUEST_LOCKS") && atoi(getenv("X86SIM_A64_GUEST_LOCKS")) == 0) &&
+        !(getenv("X86SIM_A64_INLINE_ARC") && atoi(getenv("X86SIM_A64_INLINE_ARC")) == 0)) {
+        c.inline_pthread_mutex_lock = stub_pthread_mutex_lock();
+        c.inline_pthread_mutex_unlock = stub_pthread_mutex_unlock();
+        c.inline_pthread_mutex_trylock = stub_pthread_mutex_trylock();
     }
     native_objc_configure_jit(c);
     // Per-thread caches (X86SIM_A64_SHARED=0): a full cache is cleared, which also drops its block metadata (in

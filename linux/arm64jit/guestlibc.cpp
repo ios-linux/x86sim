@@ -100,6 +100,9 @@ static const uint32_t kVoucherAdopt[] = {
 static const uint32_t kVoucherClear[] = {
     0xb9400008u, 0x7210111fu, 0x54000041u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
 };
+// PR #79: 3-word [nop, svc #0, ret] stubs for inline x86-64 pthread_mutex fast paths in dynarmic.
+// dynarmic covers [entry, entry+3] and falls back untouched to entry+4 (`svc #slow; ret`).
+static const uint32_t kPthreadMutexStub[] = {0xd503201fu, 0xd4000001u, 0xd65f03c0u};
 
 struct GuestFn { const char *name; const uint32_t *code; size_t n; };
 static const GuestFn kFns[] = {
@@ -124,13 +127,16 @@ static const GuestFn kFns[] = {
     {"_voucher_mach_msg_adopt", kVoucherAdopt, sizeof kVoucherAdopt / 4},
     {"_voucher_mach_msg_clear", kVoucherClear, sizeof kVoucherClear / 4},
     {"_voucher_mach_msg_set", kKdebugZero, sizeof kKdebugZero / 4},
+    {"_pthread_mutex_lock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
+    {"_pthread_mutex_unlock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
+    {"_pthread_mutex_trylock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
 };
 
 static const GuestFn *find(const std::string &n) {
     static const bool on = !(getenv("X86SIM_A64_GUEST_LIBC") && atoi(getenv("X86SIM_A64_GUEST_LIBC")) == 0);
     if (!on) return nullptr;
     static const bool locks = !(getenv("X86SIM_A64_GUEST_LOCKS") && atoi(getenv("X86SIM_A64_GUEST_LOCKS")) == 0);
-    if (!locks && n.rfind("_os_unfair_", 0) == 0) return nullptr;
+    if (!locks && (n.rfind("_os_unfair_", 0) == 0 || n.rfind("_pthread_mutex_", 0) == 0)) return nullptr;
     for (const auto &f : kFns) if (n == f.name) return &f;
     return nullptr;
 }

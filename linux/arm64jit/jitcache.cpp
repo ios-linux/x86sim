@@ -107,9 +107,10 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //   0x18 RSB on
 //   0x17 Swift scan steps found per runtime
 //   0x15 Speed 20: lock-free exclusive monitor
+//   0x4b PR #79: inline pthread_mutex_lock/unlock/trylock, 32-bit _tlv_get_addr fix, _dispatch_once w0 replay
 //   0x4a PR #76: inline _objc_msgSendSuper2, _dispatch_once/_f, _tlv_get_addr; kFastRealloc, kFastZoneFromPtr, kFastZoneMallocOpt fix
 //   0x49 PR #74: inline x86-64 platform memmove/memcpy/bzero, msgSend nil PopRSBHint, voucher/malloc_opt fast paths
-constexpr u64 kCodegenVersion = 0x0000004aull;
+constexpr u64 kCodegenVersion = 0x0000004bull;
 // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
 // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
 // layout instead, see LoadPersistentCache).
