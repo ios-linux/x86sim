@@ -438,6 +438,455 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
     Ok(0)
 }
 
+// ------------------------------------------------------------------------------------------------ PlistBuddy
+
+fn pb_parse_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            if ch == '\\' && q == '"' {
+                if let Some(nxt) = chars.next() {
+                    buf.push(nxt);
+                    continue;
+                }
+            }
+            if ch == q {
+                in_quote = None;
+            } else {
+                buf.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            in_quote = Some(ch);
+        } else if ch == '\\' {
+            if let Some(nxt) = chars.next() {
+                if nxt == ':' {
+                    buf.push_str("\\:");
+                } else {
+                    buf.push(nxt);
+                }
+            }
+        } else if ch.is_whitespace() {
+            if !buf.is_empty() {
+                tokens.push(std::mem::take(&mut buf));
+            }
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() || in_quote.is_some() {
+        tokens.push(buf);
+    }
+    tokens
+}
+
+fn pb_split_entry(entry: &str) -> Vec<String> {
+    if entry.is_empty() || entry == ":" {
+        return Vec::new();
+    }
+    let s = entry.strip_prefix(':').unwrap_or(entry);
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&':') {
+            chars.next();
+            buf.push(':');
+        } else if ch == ':' {
+            parts.push(std::mem::take(&mut buf));
+        } else {
+            buf.push(ch);
+        }
+    }
+    parts.push(buf);
+    parts
+}
+
+fn pb_typed(kind: &str, raw: Option<&str>) -> Result<P> {
+    let val = raw.unwrap_or("");
+    match kind.to_ascii_lowercase().as_str() {
+        "dict" | "dictionary" => Ok(P::Dictionary(Default::default())),
+        "array" => Ok(P::Array(Vec::new())),
+        "string" => Ok(P::String(val.to_string())),
+        "bool" => Ok(P::Boolean(matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))),
+        "integer" => {
+            if raw.is_none() {
+                Ok(P::Integer(0i64.into()))
+            } else {
+                typed("integer", val)
+            }
+        }
+        "real" | "float" => {
+            if raw.is_none() {
+                Ok(P::Real(0.0))
+            } else {
+                typed("float", val)
+            }
+        }
+        "data" => {
+            if raw.is_none() {
+                Ok(P::Data(Vec::new()))
+            } else {
+                typed("data", val).or_else(|_| Ok(P::Data(val.as_bytes().to_vec())))
+            }
+        }
+        "date" => {
+            if raw.is_none() {
+                Ok(P::Date(plist::Date::from(std::time::SystemTime::now())))
+            } else {
+                typed("date", val)
+            }
+        }
+        other => typed(other, val),
+    }
+}
+
+fn pb_coerce_existing(existing: &P, raw: &str) -> Result<P> {
+    match existing {
+        P::Boolean(_) => pb_typed("bool", Some(raw)),
+        P::Integer(_) => pb_typed("integer", Some(raw)),
+        P::Real(_) => pb_typed("real", Some(raw)),
+        P::Data(_) => pb_typed("data", Some(raw)),
+        P::Date(_) => pb_typed("date", Some(raw)),
+        _ => Ok(P::String(raw.to_string())),
+    }
+}
+
+fn pb_plain(v: &P, ind: usize) -> String {
+    let pad = " ".repeat(ind);
+    match v {
+        P::Dictionary(d) => {
+            let mut out = String::from("Dict {\n");
+            for (k, val) in d.iter() {
+                out.push_str(&format!("{pad}    {k} = {}\n", pb_plain(val, ind + 4)));
+            }
+            out.push_str(&format!("{pad}}}"));
+            out
+        }
+        P::Array(a) => {
+            let mut out = String::from("Array {\n");
+            for val in a.iter() {
+                out.push_str(&format!("{pad}    {}\n", pb_plain(val, ind + 4)));
+            }
+            out.push_str(&format!("{pad}}}"));
+            out
+        }
+        P::Boolean(b) => if *b { "true" } else { "false" }.to_string(),
+        P::String(s) => s.clone(),
+        P::Data(d) => String::from_utf8_lossy(d).into_owned(),
+        v => scalar(v),
+    }
+}
+
+/// Apple `/usr/libexec/PlistBuddy` compatible plist editor for Xcode Run Script phases.
+pub fn plist_buddy(argv: Vec<OsString>) -> Result<i32> {
+    let a = strings(argv);
+    let mut commands: Vec<String> = Vec::new();
+    let mut xml_out = false;
+    let mut file_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < a.len() {
+        match a[i].as_str() {
+            "-c" => {
+                let Some(cmd) = a.get(i + 1) else {
+                    eprintln!("PlistBuddy: -c requires an argument");
+                    return Ok(1);
+                };
+                commands.push(cmd.clone());
+                i += 2;
+            }
+            "-x" => {
+                xml_out = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!("Usage: PlistBuddy [-x] [-h] [-c command]... file.plist");
+                return Ok(0);
+            }
+            s if s.starts_with('-') && s.len() > 1 && file_path.is_none() => {
+                if s.contains('x') {
+                    xml_out = true;
+                }
+                if s.contains('c') {
+                    if let Some(cmd) = a.get(i + 1) {
+                        commands.push(cmd.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            s => {
+                file_path = Some(s.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(path) = file_path else {
+        eprintln!("Usage: PlistBuddy [-x] [-h] [-c command]... file.plist");
+        return Ok(1);
+    };
+
+    let (mut root, in_fmt, existed) = match std::fs::read(&path) {
+        Ok(raw) if !raw.is_empty() => {
+            let fmt = if raw.starts_with(b"bplist") { "binary1" } else { "xml1" };
+            let val: P = plist::from_bytes(&raw).with_context(|| format!("{path}: not a property list"))?;
+            (val, fmt, true)
+        }
+        _ => {
+            eprintln!("File Doesn't Exist, Will Create: {path}");
+            (P::Dictionary(Default::default()), "xml1", false)
+        }
+    };
+
+    let mut dirty = false;
+    let save_file = |val: &P| -> Result<()> {
+        if let Some(parent) = Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        write(&path, &dump(val, in_fmt)?)
+    };
+
+    for raw_cmd in &commands {
+        let tokens = pb_parse_tokens(raw_cmd.trim());
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].to_ascii_lowercase().as_str() {
+            "exit" => break,
+            "save" => {
+                save_file(&root)?;
+                dirty = false;
+            }
+            "clear" => {
+                let kind = tokens.get(1).map(String::as_str).unwrap_or("dict");
+                root = pb_typed(kind, None)?;
+                dirty = true;
+            }
+            "print" => {
+                let entry = tokens.get(1).map(String::as_str).unwrap_or("");
+                let parts = pb_split_entry(entry);
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                let Some(val) = walk(&mut root, &refs) else {
+                    eprintln!("Print: Entry, \"{entry}\", Does Not Exist");
+                    return Ok(1);
+                };
+                if xml_out {
+                    let bytes = dump(val, "xml1")?;
+                    std::io::stdout().write_all(&bytes)?;
+                } else {
+                    println!("{}", pb_plain(val, 0));
+                }
+            }
+            "add" => {
+                if tokens.len() < 3 {
+                    eprintln!("Add: missing arguments");
+                    return Ok(1);
+                }
+                let entry = &tokens[1];
+                let kind = &tokens[2];
+                let raw_val = (tokens.len() > 3).then(|| tokens[3..].join(" "));
+                let new_val = pb_typed(kind, raw_val.as_deref())?;
+                let parts = pb_split_entry(entry);
+                if parts.is_empty() {
+                    root = new_val;
+                    dirty = true;
+                    continue;
+                }
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                let (last, up) = refs.split_last().unwrap();
+                let Some(parent) = walk(&mut root, up) else {
+                    eprintln!("Add: \"{entry}\" parent Does Not Exist");
+                    return Ok(1);
+                };
+                match parent {
+                    P::Dictionary(d) => {
+                        if d.contains_key(*last) {
+                            eprintln!("Add: \"{entry}\" Entry Already Exists");
+                            return Ok(1);
+                        }
+                        d.insert((*last).to_string(), new_val);
+                    }
+                    P::Array(arr) => {
+                        if last.is_empty() {
+                            arr.push(new_val);
+                        } else if let Ok(idx) = last.parse::<usize>() {
+                            if idx >= arr.len() {
+                                arr.push(new_val);
+                            } else {
+                                arr.insert(idx, new_val);
+                            }
+                        } else {
+                            eprintln!("Add: \"{entry}\" invalid array index");
+                            return Ok(1);
+                        }
+                    }
+                    _ => {
+                        eprintln!("Add: \"{entry}\" parent is not a container");
+                        return Ok(1);
+                    }
+                }
+                dirty = true;
+            }
+            "set" => {
+                if tokens.len() < 2 {
+                    eprintln!("Set: missing arguments");
+                    return Ok(1);
+                }
+                let entry = &tokens[1];
+                let raw_val = if tokens.len() > 2 { tokens[2..].join(" ") } else { String::new() };
+                let parts = pb_split_entry(entry);
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                let Some(slot) = walk(&mut root, &refs) else {
+                    eprintln!("Set: Entry, \"{entry}\", Does Not Exist");
+                    return Ok(1);
+                };
+                *slot = pb_coerce_existing(slot, &raw_val)?;
+                dirty = true;
+            }
+            "delete" => {
+                if tokens.len() < 2 {
+                    eprintln!("Delete: missing entry");
+                    return Ok(1);
+                }
+                let entry = &tokens[1];
+                let parts = pb_split_entry(entry);
+                if parts.is_empty() {
+                    root = P::Dictionary(Default::default());
+                    dirty = true;
+                    continue;
+                }
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                let (last, up) = refs.split_last().unwrap();
+                let Some(parent) = walk(&mut root, up) else {
+                    eprintln!("Delete: Entry, \"{entry}\", Does Not Exist");
+                    return Ok(1);
+                };
+                match parent {
+                    P::Dictionary(d) => {
+                        if d.remove(*last).is_none() {
+                            eprintln!("Delete: Entry, \"{entry}\", Does Not Exist");
+                            return Ok(1);
+                        }
+                    }
+                    P::Array(arr) => {
+                        let Some(idx) = index(last, arr.len()) else {
+                            eprintln!("Delete: Entry, \"{entry}\", Does Not Exist");
+                            return Ok(1);
+                        };
+                        arr.remove(idx);
+                    }
+                    _ => {
+                        eprintln!("Delete: Entry, \"{entry}\", Does Not Exist");
+                        return Ok(1);
+                    }
+                }
+                dirty = true;
+            }
+            "copy" => {
+                if tokens.len() < 3 {
+                    eprintln!("Copy: missing arguments");
+                    return Ok(1);
+                }
+                let (src_entry, dst_entry) = (&tokens[1], &tokens[2]);
+                let src_parts = pb_split_entry(src_entry);
+                let src_refs: Vec<&str> = src_parts.iter().map(String::as_str).collect();
+                let Some(cloned) = walk(&mut root, &src_refs).cloned() else {
+                    eprintln!("Copy: Entry, \"{src_entry}\", Does Not Exist");
+                    return Ok(1);
+                };
+                let dst_parts = pb_split_entry(dst_entry);
+                if dst_parts.is_empty() {
+                    root = cloned;
+                    dirty = true;
+                    continue;
+                }
+                let dst_refs: Vec<&str> = dst_parts.iter().map(String::as_str).collect();
+                let (last, up) = dst_refs.split_last().unwrap();
+                let Some(parent) = walk(&mut root, up) else {
+                    eprintln!("Copy: Destination \"{dst_entry}\" parent Does Not Exist");
+                    return Ok(1);
+                };
+                match parent {
+                    P::Dictionary(d) => {
+                        if d.contains_key(*last) {
+                            eprintln!("Copy: \"{dst_entry}\" Entry Already Exists");
+                            return Ok(1);
+                        }
+                        d.insert((*last).to_string(), cloned);
+                    }
+                    P::Array(arr) => {
+                        if last.is_empty() {
+                            arr.push(cloned);
+                        } else if let Ok(idx) = last.parse::<usize>() {
+                            if idx >= arr.len() {
+                                arr.push(cloned);
+                            } else {
+                                arr.insert(idx, cloned);
+                            }
+                        } else {
+                            eprintln!("Copy: \"{dst_entry}\" invalid array index");
+                            return Ok(1);
+                        }
+                    }
+                    _ => {
+                        eprintln!("Copy: \"{dst_entry}\" parent is not a container");
+                        return Ok(1);
+                    }
+                }
+                dirty = true;
+            }
+            "merge" => {
+                if tokens.len() < 2 {
+                    eprintln!("Merge: missing source file");
+                    return Ok(1);
+                }
+                let src_val = load(&tokens[1])?;
+                let dst_entry = tokens.get(2).map(String::as_str).unwrap_or("");
+                let dst_parts = pb_split_entry(dst_entry);
+                let dst_refs: Vec<&str> = dst_parts.iter().map(String::as_str).collect();
+                let Some(target) = walk(&mut root, &dst_refs) else {
+                    eprintln!("Merge: Entry, \"{dst_entry}\", Does Not Exist");
+                    return Ok(1);
+                };
+                match (target, src_val) {
+                    (P::Dictionary(dst), P::Dictionary(src)) => {
+                        for (k, v) in src {
+                            if dst.contains_key(&k) {
+                                eprintln!("Skipping duplicate key: {k}");
+                            } else {
+                                dst.insert(k, v);
+                            }
+                        }
+                    }
+                    (P::Array(dst), P::Array(src)) => dst.extend(src),
+                    (P::Array(dst), other) => dst.push(other),
+                    _ => {
+                        eprintln!("Merge: cannot merge into \"{dst_entry}\"");
+                        return Ok(1);
+                    }
+                }
+                dirty = true;
+            }
+            other => {
+                eprintln!("Unrecognized command: {other}");
+                return Ok(1);
+            }
+        }
+    }
+
+    if dirty || !existed {
+        save_file(&root)?;
+    }
+    Ok(0)
+}
+
 // ------------------------------------------------------------------------------------------------ Flutter's / LLVM's
 
 /// Flutter ad hoc signs frameworks mid-build; xtool signs the finished app
@@ -745,5 +1194,36 @@ mod tests {
         assert!(walk(&mut v, &["b", "3"]).is_none());
         assert_eq!(dump(&P::Real(2.0), "raw").unwrap(), b"2.0");
         assert!(dump(&v, "raw").is_err());
+    }
+
+    #[test]
+    fn plist_buddy_commands() {
+        let dir = std::env::temp_dir().join(format!("x86sim-pb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plist_path = dir.join("Info.plist");
+        let pstr = plist_path.to_string_lossy().to_string();
+        let run = |args: &[&str]| plist_buddy(args.iter().map(OsString::from).collect()).unwrap();
+
+        assert_eq!(run(&["-c", "Add :CFBundleIdentifier string org.example.app", &pstr]), 0);
+        assert_eq!(run(&["-c", "Add :CFBundleIdentifier string dup", &pstr]), 1);
+        assert_eq!(run(&["-c", "Set :CFBundleIdentifier org.example.firefox", &pstr]), 0);
+        assert_eq!(run(&["-c", "Add :NSUserActivityTypes array", &pstr]), 0);
+        assert_eq!(run(&["-c", "Add :NSUserActivityTypes: string com.apple.datatransfer", &pstr]), 0);
+        assert_eq!(run(&["-c", "Add :Flag bool true", &pstr]), 0);
+        assert_eq!(run(&["-c", "Set :Flag false", &pstr]), 0);
+        assert_eq!(run(&["-c", "Print :NSUserActivityTypes:0", &pstr]), 0);
+        assert_eq!(run(&["-c", "Print :MissingKey", &pstr]), 1);
+        assert_eq!(run(&["-c", "Copy :NSUserActivityTypes :CopiedTypes", &pstr]), 0);
+        assert_eq!(run(&["-c", "Delete :CopiedTypes:0", &pstr]), 0);
+
+        let loaded = load(&pstr).unwrap();
+        let dict = loaded.as_dictionary().unwrap();
+        assert_eq!(dict.get("CFBundleIdentifier").and_then(|v| v.as_string()), Some("org.example.firefox"));
+        assert_eq!(dict.get("Flag").and_then(|v| v.as_boolean()), Some(false));
+        assert_eq!(dict.get("NSUserActivityTypes").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+        assert_eq!(dict.get("CopiedTypes").and_then(|v| v.as_array()).map(|a| a.len()), Some(0));
+        assert_eq!(pb_split_entry(r":A\:B:0:C"), vec!["A:B", "0", "C"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
