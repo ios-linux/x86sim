@@ -704,3 +704,51 @@ fn scroll_view_subview_with_layout_guides_compiles_natively() {
     let arch = Archive::parse(&raw).unwrap();
     assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIScrollView").count(), 1);
 }
+
+#[test]
+fn cross_hierarchy_descendant_constraint_compiles_natively() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" toolsVersion="23504" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" useTraitCollections="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="root-1">
+            <rect key="frame" x="0.0" y="0.0" width="467" height="44"/>
+            <subviews>
+                <scrollView clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="sv-1">
+                    <rect key="frame" x="0.0" y="0.0" width="467" height="44"/>
+                    <subviews>
+                        <view contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="content-1">
+                            <rect key="frame" x="0.0" y="0.0" width="954" height="44"/>
+                            <subviews>
+                                <stackView opaque="NO" contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="stk-1">
+                                    <rect key="frame" x="0.0" y="0.0" width="954" height="44"/>
+                                    <subviews>
+                                        <view contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="desc-1">
+                                            <rect key="frame" x="0.0" y="0.0" width="467" height="44"/>
+                                        </view>
+                                        <view contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="desc-2">
+                                            <rect key="frame" x="487" y="0.0" width="467" height="44"/>
+                                        </view>
+                                    </subviews>
+                                </stackView>
+                            </subviews>
+                        </view>
+                    </subviews>
+                    <constraints>
+                        <constraint firstItem="content-1" firstAttribute="leading" secondItem="sv-1" secondAttribute="leading" id="c-lead"/>
+                        <constraint firstItem="desc-1" firstAttribute="width" secondItem="sv-1" secondAttribute="width" id="c-desc-w1"/>
+                        <constraint firstItem="desc-2" firstAttribute="width" secondItem="sv-1" secondAttribute="width" id="c-desc-w2"/>
+                    </constraints>
+                </scrollView>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-cross-hier-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let raw = compile_xib(&ctx(None), tmp.to_str().unwrap()).expect("cross-hierarchy descendant constraint should compile natively");
+    let _ = std::fs::remove_file(&tmp);
+    let arch = Archive::parse(&raw).unwrap();
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "NSLayoutConstraint").count(), 3);
+}
