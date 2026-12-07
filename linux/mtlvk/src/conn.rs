@@ -6004,7 +6004,7 @@ impl State {
             }
             if meta.single_color_only
                 && !meta.may_write_texture
-                && names == "fixed_vert_lpf_spc/fixed_frag_lpf_cpf"
+                && &*names == "fixed_vert_lpf_spc/fixed_frag_lpf_cpf"
             {
                 static FIXED_LPF_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 match verify_fixed_lpf_quad_rps(&desc, self.device.translator(), meta.blend) {
