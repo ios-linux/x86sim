@@ -89,6 +89,120 @@ fn replace_sweetpad_cached_actool(dir: &Path, patched_actool: &Path) -> bool {
     false
 }
 
+/// Marker header written into `SweetPad/Tools/<hash>/strip` wrappers so replacement is idempotent.
+const STRIP_WRAPPER_MARKER: &str = "#!/bin/sh\n# x86sim-strip-wrapper\n";
+
+/// Formats a self-contained POSIX shell wrapper around SweetPad's cached `strip` that falls back to leaving
+/// Mach-O binaries unstripped when `llvm-strip` rejects newer Apple load commands such as `LC_ATOM_INFO` (`cmd=0x36`).
+fn strip_exec_wrapper_bytes(orig_strip: &Path) -> Vec<u8> {
+    let escaped = orig_strip.to_string_lossy().replace('\'', "'\\''");
+    format!(
+        "{STRIP_WRAPPER_MARKER}\
+PATH=\"${{PATH:-/usr/local/bin:/usr/bin:/bin}}\"\n\
+orig='{escaped}'\n\
+err=$(mktemp \"${{TMPDIR:-/tmp}}/x86sim-strip.XXXXXX\") || exec \"$orig\" \"$@\"\n\
+\"$orig\" \"$@\" 2>\"$err\"\n\
+rc=$?\n\
+if [ \"$rc\" -eq 0 ]; then\n\
+    cat \"$err\" >&2\n\
+    rm -f \"$err\"\n\
+    exit 0\n\
+fi\n\
+if grep -q \"unsupported load command\" \"$err\"; then\n\
+    input=\"\"\n\
+    output=\"\"\n\
+    prev=\"\"\n\
+    for arg in \"$@\"; do\n\
+        if [ \"$prev\" = \"-o\" ]; then\n\
+            output=\"$arg\"\n\
+            prev=\"\"\n\
+            continue\n\
+        elif [ \"$prev\" = \"skip\" ]; then\n\
+            prev=\"\"\n\
+            continue\n\
+        fi\n\
+        case \"$arg\" in\n\
+            -o) prev=\"-o\" ;;\n\
+            -arch|-s|-R|-d) prev=\"skip\" ;;\n\
+            -*) prev=\"\" ;;\n\
+            *) input=\"$arg\"; prev=\"\" ;;\n\
+        esac\n\
+    done\n\
+    if [ -n \"$input\" ] && [ -f \"$input\" ]; then\n\
+        if [ -n \"$output\" ] && [ \"$output\" != \"$input\" ]; then\n\
+            if cp -f \"$input\" \"$output\"; then\n\
+                rm -f \"$err\"\n\
+                exit 0\n\
+            fi\n\
+        else\n\
+            rm -f \"$err\"\n\
+            exit 0\n\
+        fi\n\
+    fi\n\
+fi\n\
+cat \"$err\" >&2\n\
+rm -f \"$err\"\n\
+exit \"$rc\"\n"
+    )
+    .into_bytes()
+}
+
+/// Atomically wraps any cached `.../SweetPad/Tools/<hash>/strip` symlink so `llvm-strip` failures on newer
+/// Apple Mach-O load commands (e.g. `LC_ATOM_INFO`, `cmd=0x36` in Xcode 15+ prebuilt xcframeworks) fall back
+/// cleanly to copying/leaving the valid unstripped Mach-O binary.
+fn replace_sweetpad_cached_strip(dir: &Path) -> bool {
+    let target = dir.join("strip");
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        if let Ok(existing) = std::fs::read(&target) {
+            if existing.starts_with(STRIP_WRAPPER_MARKER.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    let orig_dir = dir.join(".x86sim-orig");
+    if std::fs::create_dir_all(&orig_dir).is_err() {
+        return false;
+    }
+    let orig_strip = orig_dir.join("strip");
+    if meta.file_type().is_symlink() {
+        let Ok(link_dest) = std::fs::read_link(&target) else {
+            return false;
+        };
+        let resolved = if link_dest.is_relative() { dir.join(&link_dest) } else { link_dest };
+        let _ = std::fs::remove_file(&orig_strip);
+        if std::os::unix::fs::symlink(&resolved, &orig_strip).is_err() {
+            return false;
+        }
+    } else if std::fs::copy(&target, &orig_strip).is_err() {
+        return false;
+    }
+    let bytes = strip_exec_wrapper_bytes(&orig_strip);
+    let tmp = dir.join(format!(".strip.x86sim.{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    if std::fs::rename(&tmp, &target).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
+
+/// Extracts the `.../SweetPad/Tools/<hash>` directory from any path inside it.
+fn sweetpad_tools_hash_dir(p: &Path) -> Option<PathBuf> {
+    let s = p.to_string_lossy();
+    let idx = s.find("SweetPad/Tools/")?;
+    let after = &s[idx + "SweetPad/Tools/".len()..];
+    let hash = after.split('/').next().filter(|h| !h.is_empty())?;
+    let dir = PathBuf::from(format!("{}{}", &s[..idx + "SweetPad/Tools/".len()], hash));
+    dir.is_dir().then_some(dir)
+}
+
 /// Public helper for `passthrough()` to obtain the patched `actool` path directly (safe under `env -i`).
 pub(crate) fn actool_wrapper_path() -> Option<PathBuf> {
     resolve_patched_actool()
@@ -124,35 +238,35 @@ pub fn swbuild_events_main(argv: Vec<OsString>) -> Result<i32> {
     // Apple's tools' own lines around sweetpad's stand-ins: first on swbuild's PATH
     if env("X86SIM_SWBUILD_TOOL_LINES").unwrap_or("1".into()) == "1" {
         if let Ok(d) = tool_lines_dir() {
-            // Also override any cached SweetPad/Tools/<hash>/actool symlink with a self-contained wrapper (#55).
-            if let Some(patched_actool) = resolve_patched_actool() {
-                let mut tool_dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .filter(|p| p.to_string_lossy().contains("SweetPad/Tools/"))
-                    .collect();
-                if let Some(req) = args.iter().position(|a| a == "--buildRequestFile").and_then(|i| args.get(i + 1)) {
-                    if let Ok(txt) = std::fs::read_to_string(req) {
-                        let mut rest = txt.as_str();
-                        while let Some(idx) = rest.find("SweetPad/Tools/") {
-                            let start = rest[..idx].rfind('"').map(|i| i + 1).unwrap_or(0);
-                            let tail = &rest[idx..];
-                            let end = tail.find('"').unwrap_or(tail.len());
-                            let full = &rest[start..idx + end];
-                            let p = Path::new(full);
-                            let dir = if p.file_name().is_some_and(|n| n == "actool") {
-                                p.parent().unwrap_or(p)
-                            } else {
-                                p
-                            };
-                            if dir.is_dir() && !tool_dirs.iter().any(|x| x == dir) {
-                                tool_dirs.push(dir.to_path_buf());
+            // Override cached SweetPad/Tools/<hash>/{actool,strip} symlinks with self-contained wrappers:
+            // - actool: invoke our patched Linux actool even under `env -i` (#55).
+            // - strip: fall back to unstripped Mach-O when llvm-strip hits unsupported Apple load commands (e.g. LC_ATOM_INFO cmd=0x36).
+            let mut tool_dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter_map(|p| sweetpad_tools_hash_dir(&p))
+                .collect();
+            if let Some(req) = args.iter().position(|a| a == "--buildRequestFile").and_then(|i| args.get(i + 1)) {
+                if let Ok(txt) = std::fs::read_to_string(req) {
+                    let mut rest = txt.as_str();
+                    while let Some(idx) = rest.find("SweetPad/Tools/") {
+                        let start = rest[..idx].rfind('"').map(|i| i + 1).unwrap_or(0);
+                        let tail = &rest[idx..];
+                        let end = tail.find('"').unwrap_or(tail.len());
+                        let full = &rest[start..idx + end];
+                        if let Some(dir) = sweetpad_tools_hash_dir(Path::new(full)) {
+                            if !tool_dirs.iter().any(|x| x == &dir) {
+                                tool_dirs.push(dir);
                             }
-                            rest = &rest[idx + 15..];
                         }
+                        rest = &rest[idx + 15..];
                     }
                 }
-                for td in tool_dirs {
-                    let _ = replace_sweetpad_cached_actool(&td, &patched_actool);
+            }
+            let patched_actool = resolve_patched_actool();
+            for td in tool_dirs {
+                if let Some(ref pa) = patched_actool {
+                    let _ = replace_sweetpad_cached_actool(&td, pa);
                 }
+                let _ = replace_sweetpad_cached_strip(&td);
             }
             cmd.env("PATH", std::env::join_paths(std::iter::once(d).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?);
         }
@@ -644,6 +758,63 @@ mod tests {
             format!("#!/bin/sh\nexec '{}' \"$@\"\n", fake_patched.display()).into_bytes()
         );
         assert_eq!(std::fs::read(&fake_sweetpad).unwrap(), b"original-sweetpad-binary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_sweetpad_cached_strip_and_falls_back_on_unsupported_load_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("x86sim-strip-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools_dir = dir.join("DerivedData/Build/Intermediates.noindex/SweetPad/Tools/3632f8cded8ad021");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let fake_sweetpad = dir.join("sweetpad-tools");
+        std::fs::write(
+            &fake_sweetpad,
+            "#!/bin/sh\n\
+if [ \"$(basename \"$0\")\" != \"strip\" ]; then echo \"bad argv0: $0\" >&2; exit 2; fi\n\
+for a in \"$@\"; do\n\
+  case \"$a\" in\n\
+    *bad_load_cmd*) echo 'strip: llvm-strip: error: unsupported load command (cmd=0x36)' >&2; exit 1 ;;\n\
+    *missing_file*) echo 'strip: llvm-strip: error: no such file' >&2; exit 1 ;;\n\
+  esac\n\
+done\n\
+exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_sweetpad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_sweetpad, tools_dir.join("strip")).unwrap();
+
+        assert!(replace_sweetpad_cached_strip(&tools_dir));
+        // Idempotent on second call.
+        assert!(replace_sweetpad_cached_strip(&tools_dir));
+
+        let input = dir.join("bad_load_cmd.bin");
+        let output = dir.join("out.bin");
+        std::fs::write(&input, b"fake-macho-with-lc-atom-info").unwrap();
+
+        // Works even under `env -i` (empty environment).
+        let out = Command::new(tools_dir.join("strip"))
+            .env_clear()
+            .args(["-D", "-S", "-no_atom_info"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(&output).unwrap(), b"fake-macho-with-lc-atom-info");
+
+        // Real errors (not unsupported load command) still propagate failure + stderr.
+        let fail = Command::new(tools_dir.join("strip"))
+            .env_clear()
+            .args(["-S", "missing_file.bin", "-o"])
+            .arg(dir.join("never.bin"))
+            .output()
+            .unwrap();
+        assert!(!fail.status.success());
+        assert!(String::from_utf8_lossy(&fail.stderr).contains("no such file"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

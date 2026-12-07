@@ -482,23 +482,58 @@ pub fn strip(args: Vec<OsString>) -> Result<i32> {
 /// strip; `objcopy`: without llvm-strip on the host, `llvm-objcopy -x` (the Swift toolchain ships it; the no-Xcode mode's)
 pub(crate) fn strip_with(args: Vec<OsString>, objcopy: bool) -> Result<i32> {
     let a = strings(args.clone());
-    // the image: the last argument that is no option and not -o's value; the output: -o's value, else the image
+    // the image: the last argument that is no option and not a value-taking option's argument; the output: -o's value, else the image
     let (mut input, mut output, mut prev) = (None, None, "");
     for x in &a {
         if prev == "-o" {
             output = Some(x.as_str());
-        } else if !x.starts_with('-') {
-            input = Some(x.as_str());
+            prev = "";
+            continue;
+        } else if matches!(prev, "-arch" | "-s" | "-R" | "-d") {
+            prev = "";
+            continue;
         }
-        prev = x;
+        if x.starts_with('-') {
+            prev = x.as_str();
+        } else {
+            input = Some(x.as_str());
+            prev = "";
+        }
     }
     let input = input.context("no file")?;
     let output = output.unwrap_or(input);
     let keep = std::fs::read(input).with_context(|| input.to_string())?;
-    let rc = if objcopy && on_path("llvm-strip").is_none() { status("llvm-objcopy", &["-x".into(), input.into(), output.into()])? } else { status("llvm-strip", &args)? };
+    let use_objcopy = objcopy && on_path("llvm-strip").is_none();
+    let (prog, prog_args): (&str, Vec<OsString>) = if use_objcopy {
+        ("llvm-objcopy", vec!["-x".into(), input.into(), output.into()])
+    } else {
+        // Filter Darwin-only `-no_atom_info` which llvm-strip does not recognize.
+        let filtered = args.into_iter().filter(|a| a != "-no_atom_info").collect();
+        ("llvm-strip", filtered)
+    };
+    let out = match Command::new(prog).args(&prog_args).output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{prog}: {e}");
+            return Ok(127);
+        }
+    };
+    let rc = out.status.code().unwrap_or(1);
     if rc != 0 {
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        if stderr_str.contains("unsupported load command") {
+            // LLVM llvm-strip lacks support for newer Apple Mach-O load commands (e.g. LC_ATOM_INFO cmd=0x36).
+            // Leave the Mach-O binary unstripped (larger, but valid and dyld-loadable).
+            std::fs::write(output, &keep)?;
+            log(&format!("strip: left {output} unstripped (unsupported Mach-O load command)"));
+            return Ok(0);
+        }
+        let _ = std::io::stdout().write_all(&out.stdout);
+        let _ = std::io::stderr().write_all(&out.stderr);
         return Ok(rc);
     }
+    let _ = std::io::stdout().write_all(&out.stdout);
+    let _ = std::io::stderr().write_all(&out.stderr);
     if !align(Path::new(output)).unwrap_or(false) {
         std::fs::write(output, keep)?;
         log(&format!("strip: left {output} unstripped (layout could not be repaired)"));
