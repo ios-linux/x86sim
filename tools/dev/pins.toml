@@ -12,7 +12,7 @@ sdk_stamp = "epoch=6,darwinTools=1.2.0-x86sim.1,oam=1.4.1"
 # OpenAppleMacros with AppIntents, TipKit, SwiftData, #Preview and #Predicate macros (the SDK's macro plugin server)
 [oam]
 repo = "https://github.com/ios-linux/OpenAppleMacros"
-commit = "b6c0a9942efe2e1e37c61ca9c96d0427028fcf94"
+commit = "4b4d159f1ddbc0dc02c8410dfa1b941adfbb97ad"
 
 [rcodesign]
 version = "0.29.0"
