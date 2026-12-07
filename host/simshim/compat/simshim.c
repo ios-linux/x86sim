@@ -22,6 +22,7 @@
 #include <mach/mach_time.h>
 #include <time.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -278,6 +279,18 @@ DYLD_INTERPOSE(shim_os_state_remove_handler, os_state_remove_handler)
 // (alm 6, no launch measured) where Apple's answers 4 (unknown task; sdkcov func:MetricKit). Give an id the way
 // libtrace does when signposts are on (a process-wide counter); emitting with it stays a no-op while os_log is off.
 // (With OS_ACTIVITY_MODE=disable os_log_create itself hands out OS_LOG_DISABLED, so that log gets ids too.)
+static int g_quiet_apple_app_logs = 0;
+
+// Inv 152 (P2-1): under default X86SIM_OS_LOG=off (and not DT mode), silence com.apple.* framework subsystems
+// (UIKit/RemoteTextInput/TextInput/FrontBoard) inside installed apps while preserving all user-app subsystems and OSLogStore.
+static os_log_t shim_os_log_create(const char* subsystem, const char* category)
+{
+	if (g_quiet_apple_app_logs && subsystem && strncmp(subsystem, "com.apple.", 10) == 0)
+		return OS_LOG_DISABLED;
+	return os_log_create(subsystem, category);
+}
+DYLD_INTERPOSE(shim_os_log_create, os_log_create)
+
 typedef uint64_t shim_signpost_id_t;
 extern shim_signpost_id_t os_signpost_id_generate(void* log);
 static shim_signpost_id_t shim_os_signpost_id_generate(void* log)
@@ -286,9 +299,11 @@ static shim_signpost_id_t shim_os_signpost_id_generate(void* log)
 	shim_signpost_id_t id = os_signpost_id_generate(log);
 	if (id)
 		return id;
-	const char* m = getenv("OS_ACTIVITY_MODE");
-	if (!m || strcmp(m, "disable"))
-		return id;
+	if (!g_quiet_apple_app_logs) {
+		const char* m = getenv("OS_ACTIVITY_MODE");
+		if (!m || strcmp(m, "disable"))
+			return id;
+	}
 	return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
 }
 DYLD_INTERPOSE(shim_os_signpost_id_generate, os_signpost_id_generate)
@@ -1558,8 +1573,11 @@ static void shim_quiet_os_log(void)
 		return;
 	char exe[1024];
 	uint32_t exelen = sizeof exe;
-	if (!quiet_all && _NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/"))
+	if (!quiet_all && _NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/")) {
+		if (!getenv("OS_ACTIVITY_MODE") && !getenv("OS_ACTIVITY_DT_MODE"))
+			g_quiet_apple_app_logs = 1;
 		return;
+	}
 	if (!getenv("OS_ACTIVITY_MODE") && !getenv("OS_ACTIVITY_DT_MODE"))
 		setenv("OS_ACTIVITY_MODE", "disable", 1);
 }
