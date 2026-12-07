@@ -13,16 +13,39 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef IOSURF_PENDING_PATH
 #define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
+#endif
+#ifndef IOSURF_PENDING_N
 #define IOSURF_PENDING_N 65536u
+#endif
 #define kIOSurfaceLockAvoidSync 2u
 
 #define IOSURF_SHM_PATH "/private/tmp/x86sim-iosurface-shm"
 #define IOSURF_SHM_MAGIC 0x58384953u /* 'X8IS' */
-#define IOSURF_SHM_VERSION 1u
+#define IOSURF_SHM_VERSION 2u
 #define IOSURF_SHM_SLOTS 4096u
 #define IOSURF_SHM_MASK (IOSURF_SHM_SLOTS - 1u)
 #define IOSURF_MAXPLANES 20u
+
+#define IOSURF_BULK_COUNT 15u
+#define IOSURF_BULK_EMPTY 0u
+#define IOSURF_BULK_SCALAR 1u
+#define IOSURF_BULK_FALLBACK 2u
+
+#define IOSURF_VAL_NONE 0u
+#define IOSURF_VAL_UINT64 1u
+#define IOSURF_VAL_INT64 2u
+#define IOSURF_VAL_BOOL 3u
+#define IOSURF_VAL_DOUBLE 4u
+
+__attribute__((unused))
+static const char* const kIosurfBulkKeys[IOSURF_BULK_COUNT + 1] = {
+	"CleanAperture", "PixelAspectRatio", "MasteringDisplayColorVolume", "GammaLevel",
+	"EDRFactor", "ContentLightLevelInfo", "FieldCount", "FieldDetail", "YCbCrMatrixIndex", "ColorPrimariesIndex",
+	"TransferFunctionIndex", "ChromaLocationTopField", "ChromaLocationBottomField", "ChromaSubsampling",
+	"PremultipliedAlpha", NULL
+};
 
 #pragma pack(push, 1)
 typedef struct {
@@ -46,6 +69,13 @@ _Static_assert(sizeof(SurfaceState) == 0x48, "SurfaceState");
 _Static_assert(sizeof(PlaneState) == 0x48, "PlaneState");
 
 typedef struct {
+	uint32_t state;
+	uint32_t mask;
+	uint8_t kind[IOSURF_BULK_COUNT];
+	uint64_t val[IOSURF_BULK_COUNT];
+} IosurfBulkSnapshot;
+
+typedef struct {
 	_Atomic uint32_t seq;       // even = stable, odd = writer in progress
 	_Atomic uint32_t alive;     // 1 = live, 0 = unused/freed
 	uint32_t sid;
@@ -53,6 +83,10 @@ typedef struct {
 	_Atomic uint32_t useCount;
 	_Atomic uint32_t catUse[16];
 	_Atomic uint32_t yuvMatrix;
+	_Atomic uint32_t bulkState; // 0 = empty, 1 = scalar cached, 2 = non-scalar (XPC fallback)
+	uint32_t bulkMask;
+	uint8_t bulkKind[IOSURF_BULK_COUNT];
+	uint64_t bulkVal[IOSURF_BULK_COUNT];
 	SurfaceState st;
 	PlaneState planes[IOSURF_MAXPLANES];
 } IosurfShmSlot;
@@ -112,9 +146,38 @@ static inline IosurfShmSlot* iosurf_shm_publish(
 	atomic_store_explicit(&slot->useCount, 0u, memory_order_relaxed);
 	for (uint32_t i = 0; i < 16; i++) atomic_store_explicit(&slot->catUse[i], 0u, memory_order_relaxed);
 	atomic_store_explicit(&slot->yuvMatrix, yuvMatrix, memory_order_relaxed);
+	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_EMPTY, memory_order_relaxed);
+	slot->bulkMask = 0;
+	memset(slot->bulkKind, 0, sizeof slot->bulkKind);
+	memset(slot->bulkVal, 0, sizeof slot->bulkVal);
 	atomic_store_explicit(&slot->alive, 1u, memory_order_release);
 	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
 	return slot;
+}
+
+static inline void iosurf_shm_set_bulk_scalar(
+	IosurfShmSlot* slot,
+	uint32_t idx,
+	uint8_t kind,
+	uint64_t val
+) {
+	if (!slot || idx >= IOSURF_BULK_COUNT) return;
+	if (atomic_load_explicit(&slot->bulkState, memory_order_relaxed) == IOSURF_BULK_FALLBACK) return;
+	uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+	slot->bulkKind[idx] = kind;
+	slot->bulkVal[idx] = val;
+	slot->bulkMask |= (1u << idx);
+	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_SCALAR, memory_order_release);
+	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+}
+
+static inline void iosurf_shm_mark_bulk_fallback(IosurfShmSlot* slot) {
+	if (!slot) return;
+	uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_FALLBACK, memory_order_release);
+	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
 }
 
 static inline void iosurf_shm_unpublish(IosurfShmSlot* slot) {
@@ -123,7 +186,59 @@ static inline void iosurf_shm_unpublish(IosurfShmSlot* slot) {
 	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
 	atomic_store_explicit(&slot->alive, 0u, memory_order_release);
 	slot->sid = 0;
+	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_EMPTY, memory_order_relaxed);
+	slot->bulkMask = 0;
 	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+}
+
+static inline bool iosurf_shm_is_alive(const IosurfShmTable* tbl, uint32_t sid) {
+	if (!tbl || sid == 0) return false;
+	const IosurfShmSlot* slot = &tbl->slots[sid & IOSURF_SHM_MASK];
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+		if (s1 & 1u) continue;
+		bool ok = atomic_load_explicit(&slot->alive, memory_order_acquire) != 0 && slot->sid == sid;
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&slot->seq, memory_order_acquire) == s1)
+			return ok;
+	}
+	return true; // conservative under rare write contention
+}
+
+static inline IosurfShmSlot* iosurf_shm_read_bulk(
+	IosurfShmTable* tbl,
+	uint32_t sid,
+	SurfaceState* outSt,
+	IosurfBulkSnapshot* outBulk,
+	uint32_t* outSeq
+) {
+	if (!tbl || sid == 0 || !outBulk) return NULL;
+	IosurfShmSlot* slot = &tbl->slots[sid & IOSURF_SHM_MASK];
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+		if (s1 & 1u) continue;
+		if (atomic_load_explicit(&slot->alive, memory_order_acquire) == 0) return NULL;
+		if (slot->sid != sid) return NULL;
+		uint32_t bstate = atomic_load_explicit(&slot->bulkState, memory_order_acquire);
+		if (bstate == IOSURF_BULK_FALLBACK) return NULL;
+		SurfaceState st = slot->st;
+		st.seed = atomic_load_explicit(&slot->seed, memory_order_acquire);
+		IosurfBulkSnapshot b;
+		b.state = bstate;
+		b.mask = slot->bulkMask;
+		if (bstate == IOSURF_BULK_SCALAR && b.mask) {
+			memcpy(b.kind, slot->bulkKind, sizeof b.kind);
+			memcpy(b.val, slot->bulkVal, sizeof b.val);
+		}
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&slot->seq, memory_order_acquire) == s1) {
+			if (outSt) *outSt = st;
+			*outBulk = b;
+			if (outSeq) *outSeq = s1;
+			return slot;
+		}
+	}
+	return NULL;
 }
 
 // Seqlocked snapshot read for client fast-path. If planeIndex >= 0, also validates and

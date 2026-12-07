@@ -23,6 +23,7 @@
 #include <time.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -1214,7 +1215,7 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 	uint64_t method = xpc_dictionary_get_uint64(msg, "Method");
 	switch (method) {
 	case 4: case 5: case 6: case 7: case 8: case 13:
-	case 15: case 16: case 17: case 19:
+	case 15: case 16: case 17: case 19: case 21:
 	case 22: case 23: case 24: case 25: case 26:
 		break;
 	default:
@@ -1230,9 +1231,73 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 		uint64_t opts = xpc_dictionary_get_uint64(msg, "Options");
 		if (!(opts & kIOSurfaceLockAvoidSync)) {
 			_Atomic uint32_t* pend = (_Atomic uint32_t*)atomic_load_explicit(&g_iosurf_pending, memory_order_acquire);
-			if (!pend || atomic_load_explicit(&pend[sid % IOSURF_PENDING_N], memory_order_acquire) != 0)
+			if (!pend)
 				return NULL;
+			uint32_t idx = sid % IOSURF_PENDING_N;
+			if (atomic_load_explicit(&pend[idx], memory_order_acquire) != 0) {
+				// Wait in-process for pending GPU command buffers on this surface (up to ~50 ms)
+				// instead of bouncing through iosurfaced's dispatch_after XPC loop.
+				bool ready = false;
+				for (int spin = 0; spin < 16; spin++) {
+					sched_yield();
+					if (atomic_load_explicit(&pend[idx], memory_order_acquire) == 0) {
+						ready = true;
+						break;
+					}
+				}
+				for (int poll = 0; !ready && poll < 100; poll++) {
+					if (!iosurf_shm_is_alive(tbl, sid))
+						return NULL;
+					usleep(500);
+					if (atomic_load_explicit(&pend[idx], memory_order_acquire) == 0) {
+						ready = true;
+						break;
+					}
+				}
+				if (!ready)
+					return NULL;
+			}
 		}
+	}
+	if (method == 21) {
+		SurfaceState st;
+		IosurfBulkSnapshot bulk;
+		uint32_t seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_bulk(tbl, sid, &st, &bulk, &seq);
+		if (!slot)
+			return NULL;
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply)
+			return NULL;
+		if (bulk.state == IOSURF_BULK_SCALAR && bulk.mask) {
+			for (uint32_t i = 0; i < IOSURF_BULK_COUNT; i++) {
+				if (!(bulk.mask & (1u << i)))
+					continue;
+				const char* key = kIosurfBulkKeys[i];
+				switch (bulk.kind[i]) {
+				case IOSURF_VAL_UINT64:
+					xpc_dictionary_set_uint64(reply, key, bulk.val[i]);
+					break;
+				case IOSURF_VAL_INT64:
+					xpc_dictionary_set_int64(reply, key, (int64_t)bulk.val[i]);
+					break;
+				case IOSURF_VAL_BOOL:
+					xpc_dictionary_set_bool(reply, key, bulk.val[i] != 0);
+					break;
+				case IOSURF_VAL_DOUBLE: {
+					double dv = 0.0;
+					memcpy(&dv, &bulk.val[i], sizeof dv);
+					xpc_dictionary_set_double(reply, key, dv);
+					break;
+				}
+				default:
+					break;
+				}
+			}
+		}
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+		return reply;
 	}
 	int planeIdx = -1;
 	if (method == 6) {
@@ -1327,10 +1392,77 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 	return reply;
 }
 
+enum { IOSURF_CONN_RING = 16 };
+static _Atomic(void*) g_iosurf_conns[IOSURF_CONN_RING];
+static _Atomic uint32_t g_iosurf_conn_cursor = 0;
+
+static bool is_iosurf_conn(xpc_connection_t c)
+{
+	if (!c)
+		return false;
+	const char* name = xpc_connection_get_name(c);
+	if (name && name[0] == 'c' && strcmp(name, "com.apple.IOSurface.Remote") == 0)
+		return true;
+	for (uint32_t i = 0; i < IOSURF_CONN_RING; i++) {
+		if (atomic_load_explicit(&g_iosurf_conns[i], memory_order_relaxed) == (void*)c)
+			return true;
+	}
+	return false;
+}
+
+extern xpc_connection_t x86_xpc_connection_create_mach_service(const char* name, dispatch_queue_t q, uint64_t flags)
+	__asm__("_xpc_connection_create_mach_service");
+
+static xpc_connection_t shim_xpc_create_mach_service(const char* name, dispatch_queue_t q, uint64_t flags)
+{
+	xpc_connection_t c = x86_xpc_connection_create_mach_service(name, q, flags);
+	if (c && name && name[0] == 'c' && strcmp(name, "com.apple.IOSurface.Remote") == 0) {
+		uint32_t idx = atomic_fetch_add_explicit(&g_iosurf_conn_cursor, 1u, memory_order_relaxed) % IOSURF_CONN_RING;
+		atomic_store_explicit(&g_iosurf_conns[idx], (void*)c, memory_order_release);
+	}
+	return c;
+}
+DYLD_INTERPOSE(shim_xpc_create_mach_service, x86_xpc_connection_create_mach_service)
+
+typedef struct {
+	xpc_handler_t handler;
+	xpc_object_t reply;
+} iosurf_async_reply_ctx;
+
+static void iosurf_deliver_async_reply(void* raw)
+{
+	iosurf_async_reply_ctx* ctx = (iosurf_async_reply_ctx*)raw;
+	if (ctx->handler) {
+		ctx->handler(ctx->reply);
+		Block_release(ctx->handler);
+	}
+	xpc_release(ctx->reply);
+	free(ctx);
+}
+
+static void shim_xpc_send_with_reply(xpc_connection_t c, xpc_object_t msg, dispatch_queue_t q, xpc_handler_t handler)
+{
+	if (handler && is_iosurf_conn(c)) {
+		xpc_object_t fast = iosurf_shm_fast_reply(msg);
+		if (fast) {
+			iosurf_async_reply_ctx* ctx = (iosurf_async_reply_ctx*)malloc(sizeof *ctx);
+			if (ctx) {
+				ctx->handler = (xpc_handler_t)Block_copy(handler);
+				ctx->reply = fast;
+				dispatch_queue_t target = q ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+				dispatch_async_f(target, ctx, iosurf_deliver_async_reply);
+				return;
+			}
+			xpc_release(fast);
+		}
+	}
+	xpc_connection_send_message_with_reply(c, msg, q, handler);
+}
+DYLD_INTERPOSE(shim_xpc_send_with_reply, xpc_connection_send_message_with_reply)
+
 static xpc_object_t shim_xpc_send_sync(xpc_connection_t c, xpc_object_t msg)
 {
-	const char* name = c ? xpc_connection_get_name(c) : NULL;
-	if (name && name[0] == 'c' && strcmp(name, "com.apple.IOSurface.Remote") == 0) {
+	if (is_iosurf_conn(c)) {
 		xpc_object_t fast = iosurf_shm_fast_reply(msg);
 		if (fast)
 			return fast;

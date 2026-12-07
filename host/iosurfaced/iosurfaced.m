@@ -574,9 +574,27 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 	case 19: break;  // SignalEvent: no GPU events behind surfaces here
 	case 20: {  // SetBulkAttachments
 		if (!s->bulk) s->bulk = xpc_dictionary_create(NULL, NULL, 0);
-		for (int i = 0; kBulkKeys[i]; i++) {
+		for (uint32_t i = 0; i < IOSURF_BULK_COUNT && kBulkKeys[i]; i++) {
 			xpc_object_t v = xpc_dictionary_get_value(msg, kBulkKeys[i]);
-			if (v) xpc_dictionary_set_value(s->bulk, kBulkKeys[i], v);
+			if (!v) continue;
+			xpc_dictionary_set_value(s->bulk, kBulkKeys[i], v);
+			if (s->shmSlot) {
+				xpc_type_t t = xpc_get_type(v);
+				if (t == XPC_TYPE_UINT64) {
+					iosurf_shm_set_bulk_scalar(s->shmSlot, i, IOSURF_VAL_UINT64, xpc_uint64_get_value(v));
+				} else if (t == XPC_TYPE_INT64) {
+					iosurf_shm_set_bulk_scalar(s->shmSlot, i, IOSURF_VAL_INT64, (uint64_t)xpc_int64_get_value(v));
+				} else if (t == XPC_TYPE_BOOL) {
+					iosurf_shm_set_bulk_scalar(s->shmSlot, i, IOSURF_VAL_BOOL, xpc_bool_get_value(v) ? 1u : 0u);
+				} else if (t == XPC_TYPE_DOUBLE) {
+					double dv = xpc_double_get_value(v);
+					uint64_t bits = 0;
+					memcpy(&bits, &dv, sizeof bits);
+					iosurf_shm_set_bulk_scalar(s->shmSlot, i, IOSURF_VAL_DOUBLE, bits);
+				} else {
+					iosurf_shm_mark_bulk_fallback(s->shmSlot);
+				}
+			}
 		}
 		break;
 	}
