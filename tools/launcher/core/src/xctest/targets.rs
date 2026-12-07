@@ -518,6 +518,19 @@ pub fn spm_targets(dir: &str, p: &Platform, given: Option<&str>, coverage: bool,
         let f = fw.display().to_string();
         cmd.extend(["-Xswiftc", "-F", "-Xswiftc", &f, "-Xlinker", "-F", "-Xlinker", &f].map(String::from));
     }
+    // Pass the Darwin SDK's OpenAppleMacros server/plugins ahead of the host Linux toolchain's FoundationEssentials
+    // plugins so SwiftPM test targets using @Model/@Parameter/@AppIntent/etc. resolve Apple SDK macros (#46/#58/#62).
+    let sdk = crate::dev::sdk_bundle();
+    let oam_server = sdk.join("OpenAppleMacrosServer");
+    let oam_plugins = sdk.join("OpenAppleMacrosPlugins");
+    if oam_server.is_file() && oam_plugins.is_dir() {
+        cmd.extend([
+            "-Xswiftc".into(),
+            "-external-plugin-path".into(),
+            "-Xswiftc".into(),
+            format!("{}#{}", oam_plugins.display(), oam_server.display()),
+        ]);
+    }
     if coverage {
         cmd.push("--enable-code-coverage".into());
     }

@@ -474,7 +474,15 @@ pub fn install_oam(say: Say) -> Result<()> {
     let oam_plugins = bundle.join("OpenAppleMacrosPlugins");
     std::fs::create_dir_all(&plugins)?;
     std::fs::create_dir_all(&oam_plugins)?;
-    for f in ["libAppIntentsMacros.so", "libSwiftDataMacros.so", "libFoundationMacros.so", "libTipKitMacros.so"] {
+    for f in [
+        "libAppIntentsMacros.so",
+        "libFoundationMacros.so",
+        "libFoundationModelsMacros.so",
+        "libPreviewsMacros.so",
+        "libSwiftDataMacros.so",
+        "libSwiftUIMacros.so",
+        "libTipKitMacros.so",
+    ] {
         std::fs::write(plugins.join(f), b"")?;
         std::fs::write(oam_plugins.join(f), b"")?;
     }
