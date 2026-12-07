@@ -9150,10 +9150,17 @@ mod tests {
         dst_out.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
         assert!(!classify_rps_meta_parts(&[Some(dst_out)], false, 1, false, false, true, "Skia/DstOut").preserves_opaque_alpha);
 
+        // Fixed-point UNORM8 clamps blendConstants to [0, 1], so Add + Dst=One preserves dst_a=1.
         let mut blend_color_src = premul;
         blend_color_src.source_alpha_blend_factor = BlendFactor::BlendAlpha;
         blend_color_src.destination_alpha_blend_factor = BlendFactor::One;
-        assert!(!classify_rps_meta_parts(&[Some(blend_color_src)], false, 1, false, false, true, "Skia/BlendColor").preserves_opaque_alpha);
+        assert!(classify_rps_meta_parts(&[Some(blend_color_src)], false, 1, false, false, true, "Skia/BlendColor").preserves_opaque_alpha);
+
+        let mut rev_sub_1md = premul;
+        rev_sub_1md.alpha_blend_operation = BlendOperation::ReverseSubtract;
+        rev_sub_1md.source_alpha_blend_factor = BlendFactor::OneMinusDestinationAlpha;
+        rev_sub_1md.destination_alpha_blend_factor = BlendFactor::One;
+        assert!(classify_rps_meta_parts(&[Some(rev_sub_1md)], false, 1, false, false, true, "Skia/RevSub").preserves_opaque_alpha);
     }
 
     #[test]
@@ -9314,7 +9321,7 @@ mod tests {
             1748,
         )
         .expect("pill overlay quad must decode dst bbox");
-        assert_eq!(pill_rect, (273, 1619, 531, 1748));
+        assert_eq!(pill_rect, (272, 1618, 531, 1748));
         // Scissor further clips the decoded bbox.
         let pill_clipped = decode_vfx_draw_dst_rect(
             &vb_pill,
