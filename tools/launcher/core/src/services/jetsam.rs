@@ -74,6 +74,12 @@ const EXTRACTION_HELPERS: &[&str] = &[
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
     "biomed",
 ];
+/// interactive foreground/compositor/typing daemons that must stay at SCHED_OTHER nice 0 alongside darlingserver & mtlvk
+#[rustfmt::skip]
+const INTERACTIVE_CRITICAL: &[&str] = &[
+    "backboardd", "SpringBoard", "InputUI", "kbd", "iosurfaced", "metalhostd",
+    "indigohid", "openurl", "assetsd", "diagnosticd", "MTLCompilerService", "PosterBoard", "runningboardd",
+];
 /// system apps and UI angels: never reclaimed, never "the app in front" (Platforms 1/2, RAM 14: visionOS shell apps,
 /// watch / TV home, the iPad widget renderer)
 #[rustfmt::skip]
@@ -130,6 +136,8 @@ pub trait World {
     fn kill(&mut self, lpid: i64) -> bool;
     /// lowers every Linux thread of a background extraction/housekeeping daemon to nice 19 / SCHED_IDLE
     fn deprioritize(&mut self, _lpid: i64) {}
+    /// lowers every Linux thread of a secondary non-interactive daemon to SCHED_OTHER at `nice` (never SCHED_IDLE)
+    fn deprioritize_nice(&mut self, _lpid: i64, _nice: i32) {}
     /// stops all threads of a private background extraction helper (SIGSTOP) while a foreground app runs
     fn pause(&mut self, _lpid: i64) -> bool {
         false
@@ -176,6 +184,8 @@ pub struct Config {
     webkit_with_app: bool,
     bg_cpu: bool,
     bg_pause: bool,
+    /// SCHED_OTHER nice level (1..=19; 0 disables) applied to secondary non-interactive daemons while a foreground app runs
+    soft_nice: i32,
     hot: HashSet<String>,
     demand: HashSet<String>,
     resident: HashSet<String>,
@@ -211,6 +221,11 @@ impl Config {
         let device = PathBuf::from(env("X86SIM_DEVICE").unwrap_or_default());
         let simenv = |k: &str| crate::simctl::Dev::new(&device).sim_env(k).filter(|v| !v.is_empty());
         let park = env("X86SIM_A64_SLIM_PARK").or_else(|| std::fs::read_to_string(Path::new(cfg.get("X86SIM_SCRATCH")?).join("a64-slim-park")).ok()).unwrap_or_default();
+        let soft_nice = env("X86SIM_JETSAM_SOFT_NICE")
+            .as_deref()
+            .map_or(Ok(4), |v| v.trim().parse::<i32>())
+            .map_err(|_| anyhow::anyhow!("X86SIM_JETSAM_SOFT_NICE: not an integer"))?
+            .clamp(0, 19);
         Ok(Config {
             knobs,
             dir: Path::new(&prefix).join("private/var/run/x86sim-suspended"),
@@ -223,6 +238,7 @@ impl Config {
             webkit_with_app: on("WEBKIT"),
             bg_cpu: on("BG_CPU"),
             bg_pause: on("BG_PAUSE"),
+            soft_nice,
             hot: set_of("HOT", HOT),
             demand: set_of("DEMAND", DEMAND),
             resident,
@@ -479,6 +495,30 @@ impl World for Live {
         }
     }
 
+    fn deprioritize_nice(&mut self, lpid: i64, nice: i32) {
+        let Ok(pid) = i32::try_from(lpid) else { return };
+        if pid <= 0 || nice <= 0 {
+            return;
+        }
+        let nice = nice.clamp(1, 19);
+        let mut tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|&t| t > 0)
+            .collect();
+        if tids.is_empty() {
+            tids.push(pid);
+        }
+        for tid in tids {
+            // SAFETY: raising nice (0 -> +nice) within SCHED_OTHER requires no privileges on Linux.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice);
+            }
+        }
+    }
+
     fn pause(&mut self, lpid: i64) -> bool {
         // SAFETY: kill(2) has no memory preconditions
         i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGSTOP) } == 0)
@@ -517,6 +557,7 @@ pub struct Jetsam {
     instant: HashMap<String, i32>,
     seen: HashMap<Key, Seen>,
     deprioritized: HashSet<Key>,
+    soft_deprioritized: HashSet<Key>,
     paused: HashSet<Key>,
 }
 
@@ -548,6 +589,15 @@ pub fn is_background_cpu(exe: &str) -> bool {
 /// True when `exe` is a private streaming-decompression XPC helper safe to SIGSTOP while a foreground app runs.
 pub fn is_extraction_helper(exe: &str) -> bool {
     EXTRACTION_HELPERS.contains(&name_of(exe))
+}
+
+/// True when `exe` is a secondary non-interactive daemon safe to run at SCHED_OTHER nice +N while a foreground app runs.
+pub fn is_soft_background_cpu(exe: &str) -> bool {
+    !exe.contains(".app/")
+        && !exe.contains(".appex/")
+        && !is_background_cpu(exe)
+        && !is_extraction_helper(exe)
+        && !INTERACTIVE_CRITICAL.contains(&name_of(exe))
 }
 
 fn host_path(p: &str) -> &str {
@@ -689,6 +739,7 @@ impl Jetsam {
         let live: HashSet<Key> = procs.iter().map(|(d, p)| (*d, p.start.to_bits())).collect();
         self.seen.retain(|k, _| live.contains(k));
         self.deprioritized.retain(|k| live.contains(k));
+        self.soft_deprioritized.retain(|k| live.contains(k));
         self.paused.retain(|k| live.contains(k));
         let mut rows = vec![];
         for (dpid, p) in procs {
@@ -807,6 +858,13 @@ impl Jetsam {
             }
             if self.cfg.bg_cpu && !status && is_background_cpu(&r.exe) && (self.deprioritized.insert(r.key) || !r.idle) {
                 w.deprioritize(r.lpid);
+            } else if self.cfg.soft_nice > 0
+                && fg_app
+                && !status
+                && is_soft_background_cpu(&r.exe)
+                && (self.soft_deprioritized.insert(r.key) || !r.idle)
+            {
+                w.deprioritize_nice(r.lpid, self.cfg.soft_nice);
             }
             if r.exe.contains(".appex/") {
                 if (self.cfg.webkit_with_app && r.exe.contains("com.apple.WebKit.") && host_apps) || has_any(&r.exe, NEVER_EXT) {
@@ -1090,6 +1148,7 @@ mod tests {
         now: f64,
         procs: Procs,
         deprioritized: Vec<i64>,
+        soft_deprioritized: Vec<(i64, i32)>,
         paused: Vec<i64>,
         resumed: Vec<i64>,
     }
@@ -1120,6 +1179,9 @@ mod tests {
         fn deprioritize(&mut self, lpid: i64) {
             self.deprioritized.push(lpid);
         }
+        fn deprioritize_nice(&mut self, lpid: i64, nice: i32) {
+            self.soft_deprioritized.push((lpid, nice));
+        }
         fn pause(&mut self, lpid: i64) -> bool {
             self.paused.push(lpid);
             true
@@ -1143,6 +1205,7 @@ mod tests {
                 (11, Proc { lpid: 12309, exe: app.clone(), start: 95.0, cpu: 5.0 }),
             ],
             deprioritized: vec![],
+            soft_deprioritized: vec![],
             paused: vec![],
             resumed: vec![],
         };
@@ -1189,6 +1252,7 @@ mod tests {
                 (12, Proc { lpid: 12309, exe: app.clone(), start: 95.0, cpu: 5.0 }),
             ],
             deprioritized: vec![],
+            soft_deprioritized: vec![],
             paused: vec![],
             resumed: vec![],
         };
@@ -1257,5 +1321,45 @@ mod tests {
         // Pure background housekeeping daemons still get SCHED_IDLE without SIGSTOP.
         assert!(is_background_cpu("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
         assert!(!is_extraction_helper("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
+    }
+
+    #[test]
+    fn sweep_soft_deprioritizes_secondary_daemons_only_during_foreground_app() {
+        assert!(!is_soft_background_cpu("/usr/libexec/backboardd"));
+        assert!(!is_soft_background_cpu("/System/Library/TextInput/kbd"));
+        assert!(!is_soft_background_cpu("/usr/libexec/diagnosticd"));
+        assert!(!is_soft_background_cpu("/usr/libexec/runningboardd"));
+        assert!(!is_soft_background_cpu("/var/containers/Bundle/Application/X/Qualification.app/Qualification"));
+        assert!(is_soft_background_cpu("/usr/libexec/logd"));
+        assert!(is_soft_background_cpu("/usr/libexec/cfprefsd"));
+        assert!(is_soft_background_cpu("/usr/libexec/accountsd"));
+
+        let cfg = Config { knobs: KNOBS.into_iter().collect(), bg_cpu: true, bg_pause: true, soft_nice: 4, ..Default::default() };
+        let mut j = Jetsam::new(cfg, 100.0);
+        let mut w = MockWorld {
+            now: 100.0,
+            procs: vec![
+                (10, Proc { lpid: 2001, exe: "/usr/libexec/logd".into(), start: 90.0, cpu: 1.0 }),
+                (11, Proc { lpid: 2002, exe: "/usr/libexec/backboardd".into(), start: 90.0, cpu: 2.0 }),
+            ],
+            deprioritized: vec![],
+            soft_deprioritized: vec![],
+            paused: vec![],
+            resumed: vec![],
+        };
+        // Cold boot / idle home (no foreground user app): zero soft deprioritization.
+        j.sweep(&mut w, false, false);
+        assert!(w.soft_deprioritized.is_empty());
+
+        // Foreground app launches: secondary daemon logd gets SCHED_OTHER nice +4; backboardd & app stay nice 0.
+        w.now = 102.0;
+        w.procs.push((12, Proc {
+            lpid: 2003,
+            exe: "/var/containers/Bundle/Application/X/Qualification.app/Qualification".into(),
+            start: 101.0,
+            cpu: 1.0,
+        }));
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.soft_deprioritized, vec![(2001, 4)]);
     }
 }
