@@ -74,8 +74,13 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
         }
         proc::kill(b.pid, libc::SIGTERM);
     }
-    // Fast path for a virgin/already-stopped prefix: skip spawning `darling shutdown` and polling.
-    if pids.is_empty()
+    // Fast path for an ALREADY-INITIALIZED, stopped prefix: skip spawning `darling shutdown` and polling.
+    // Never skip on a virgin/uninitialized prefix: `darling shutdown` initializes the prefix before
+    // `Boot::write_prefix` writes LaunchDaemons/Preferences into it; skipping it left a non-empty
+    // uninitialized prefix that Darling refused to overwrite (`refusing to overwrite it`).
+    let initialized = prefix.join("Volumes").is_dir() && prefix.join("private/etc").is_dir();
+    if initialized
+        && pids.is_empty()
         && !stopped_earlier_boot
         && !prefix.join(".init.pid").exists()
         && !prefix.join(".darlingserver.sock").exists()
