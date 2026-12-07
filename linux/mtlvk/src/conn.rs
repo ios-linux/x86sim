@@ -11,8 +11,8 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan::Budget;
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageInputAttributeDescriptor, StageInputDescriptor, StageInputLayoutDescriptor, VertexAttributeDescriptor,
-    VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, SlotClass, SlotInterface, SlotRef, Stage, StageInputAttributeDescriptor, StageInputDescriptor,
+    StageInputLayoutDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor, Window,
 };
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
@@ -1091,6 +1091,18 @@ struct SkiaPixelQuadLayout {
     pos_offset: u32,
 }
 
+/// Compiler-proven live byte window of QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B),
+/// derived once at `rps_new` from `PipelineInterface::slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadFragBufCheck {
+    /// Compiled SPIR-V performs zero loads from fragment `Buffer[1]`.
+    Unused,
+    /// Compiled SPIR-V loads stay strictly within byte window `[start, end)`.
+    Window(u32, u32),
+    /// Unbounded / dynamic access: require full `quad_frag_uniforms_identity` check.
+    Whole,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 struct RpsMeta {
@@ -1104,6 +1116,12 @@ struct RpsMeta {
     color0_format: Option<PixelFormat>,
     single_color_only: bool,
     skia_quad: Option<SkiaPixelQuadLayout>,
+    /// True unless `desc.slot_writes()` proves no vertex/fragment texture slot is writable.
+    may_write_texture: bool,
+    /// Compiler-proven live read window for fragment `Buffer[1]` (`uniforms`) on `QuadFastKind != None`.
+    frag_buf1: QuadFragBufCheck,
+    /// True iff fragment `Buffer[2]` (`lod_bias`) is live in compiled `PipelineInterface`.
+    frag_buf2_used: bool,
 }
 
 fn classify_rps_meta_parts(
@@ -1205,6 +1223,9 @@ fn classify_rps_meta_parts(
         color0_format,
         single_color_only,
         skia_quad: None,
+        may_write_texture: true,
+        frag_buf1: QuadFragBufCheck::Whole,
+        frag_buf2_used: true,
     }
 }
 
@@ -1318,6 +1339,20 @@ fn is_unit_or_zero_8(b: &[u8]) -> bool {
     h0 == 0x3c00 && h1 == 0x3c00 && h2 == 0x3c00 && h3 == 0x3c00
 }
 
+/// Returns `false` iff `desc.slot_writes()` proves no vertex/fragment texture slot is written.
+fn rps_may_write_texture(desc: &RenderPipelineDescriptor) -> bool {
+    let Ok(sw) = desc.slot_writes(&Budget::default()) else {
+        return true;
+    };
+    sw.vertex_slots()
+        .iter()
+        .chain(sw.fragment_slots().iter())
+        .any(|s| match s.binding_type {
+            Some(BindingType::Texture) | None => !s.writes.is_never(),
+            Some(_) => false,
+        })
+}
+
 /// Runtime guard verifying QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B) are in pure SDR
 /// identity mode so bypassing `Vfx/Xc` / `VfxU10/TimgXc_Isrc` is bit-for-bit identical.
 fn quad_frag_uniforms_identity(u: &[u8], alpha_is_one: bool) -> Result<(), &'static str> {
@@ -1344,6 +1379,55 @@ fn quad_frag_uniforms_identity(u: &[u8], alpha_is_one: bool) -> Result<(), &'sta
         return Err("clamp_range");
     }
     Ok(())
+}
+
+/// Windowed runtime guard validating ONLY the compiler-proven live byte window of `Buffer[1]`.
+fn quad_frag_uniforms_identity_window(
+    u: &[u8],
+    alpha_is_one: bool,
+    check: QuadFragBufCheck,
+) -> Result<(), &'static str> {
+    match check {
+        QuadFragBufCheck::Unused => Ok(()),
+        QuadFragBufCheck::Whole => quad_frag_uniforms_identity(u, alpha_is_one),
+        QuadFragBufCheck::Window(ws, we) => {
+            if ws >= we {
+                return Ok(());
+            }
+            if ws < 192 || we > 224 {
+                return Err("unexpected_window");
+            }
+            if u.len() < we as usize {
+                return Err("short_uniforms");
+            }
+            let overlaps = |a0: u32, a1: u32| ws < a1 && a0 < we;
+            if overlaps(209, 210) && (u.len() < 210 || u[209] != 0) {
+                return Err("linear_edr");
+            }
+            if overlaps(208, 209) && (u.len() < 209 || !(u[208] == 0 || (u[208] == 1 && alpha_is_one))) {
+                return Err("premultiply");
+            }
+            if overlaps(192, 200) && (u.len() < 200 || !is_unit_or_zero_8(&u[192..200])) {
+                return Err("edr_factors");
+            }
+            if overlaps(200, 208) && (u.len() < 208 || !is_unit_or_zero_8(&u[200..208])) {
+                return Err("hdr_scale");
+            }
+            if overlaps(216, 224) {
+                if u.len() < 224 {
+                    return Err("short_uniforms");
+                }
+                let cmin = read_f32_le(u, 216);
+                let cmax = read_f32_le(u, 220);
+                let clamp_ok = (cmin == 0.0 && cmax == 0.0)
+                    || (cmin.is_finite() && cmax.is_finite() && cmin <= 0.0 && cmax >= 1.0);
+                if !clamp_ok {
+                    return Err("clamp_range");
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 #[inline]
@@ -1374,64 +1458,116 @@ fn is_matrix_or_complex_data_type(dt: DataType) -> bool {
     )
 }
 
-/// Static reflection guard executed once at `rps_new` for non-alpha-preserving single-color
-/// pipelines (e.g. Skia's `0x327` `BlendMode.Clear` cutout). Returns `Some(layout)` iff the
-/// pipeline takes `Float2` positions from `PerVertex` buffer `vb_slot` and applies ONLY a
-/// `Float4` `sk_RTAdjust` at vertex `Buffer[0]+0` with zero view/model matrix.
-fn classify_skia_pixel_quad(desc: &RenderPipelineDescriptor) -> Option<SkiaPixelQuadLayout> {
-    let vd = desc.vertex_descriptor.as_ref()?;
-    let attr0 = vd.attributes.get(&0)?;
+fn classify_skia_pixel_quad_vd(vd: &VertexDescriptor) -> Result<SkiaPixelQuadLayout, String> {
+    let Some(attr0) = vd.attributes.get(&0) else {
+        return Err("missing attr[0]".into());
+    };
     if attr0.format != VertexFormat::Float2 || attr0.buffer_index > 3 {
-        return None;
+        return Err(format!("attr[0] format={:?} buf={}", attr0.format, attr0.buffer_index));
     }
-    if vd.layouts.values().any(|l| l.step_function != VertexStepFunction::PerVertex) {
-        return None;
+    // Check PerVertex only on layouts actually referenced by active attributes.
+    if vd.attributes.values().any(|a| {
+        a.format != VertexFormat::Invalid
+            && vd.layouts.get(&a.buffer_index).is_none_or(|l| l.step_function != VertexStepFunction::PerVertex)
+    }) {
+        return Err("non-PerVertex active attribute layout".into());
     }
-    let layout = vd.layouts.get(&attr0.buffer_index)?;
-    let stride = layout.stride?;
+    let Some(layout) = vd.layouts.get(&attr0.buffer_index) else {
+        return Err(format!("missing layout[{}]", attr0.buffer_index));
+    };
+    let Some(stride) = layout.stride else {
+        return Err("dynamic stride".into());
+    };
     if !(8..=128).contains(&stride) || attr0.offset.saturating_add(8) > stride {
-        return None;
+        return Err(format!("invalid stride={stride} pos_offset={}", attr0.offset));
     }
-    let refl = desc.reflection(&Budget::default()).ok()?;
-    let mut saw_buf0 = false;
-    for b in refl.vertex_bindings().iter().filter(|b| b.is_used()) {
-        if b.binding_type() != BindingType::Buffer {
-            return None;
-        }
-        if b.index() == 0 {
-            saw_buf0 = true;
-            let bb = b.buffer()?;
-            let sz = bb.buffer_data_size();
-            if !(16..=64).contains(&sz) {
-                return None;
-            }
-            match bb.buffer_data_type() {
-                DataType::Float4 if sz == 16 => {}
-                DataType::Struct => {
-                    let st = bb.buffer_struct_type()?;
-                    let members = st.members();
-                    let first = members.first()?;
-                    if first.offset() != 0 || first.data_type() != DataType::Float4 {
-                        return None;
-                    }
-                    if members.iter().any(|m| is_matrix_or_complex_data_type(m.data_type())) {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        } else if b.index() != attr0.buffer_index {
-            return None;
-        }
-    }
-    if !saw_buf0 {
-        return None;
-    }
-    Some(SkiaPixelQuadLayout {
+    Ok(SkiaPixelQuadLayout {
         vb_slot: attr0.buffer_index as u8,
         stride,
         pos_offset: attr0.offset,
     })
+}
+
+/// Static reflection guard executed once at `rps_new` for non-alpha-preserving single-color
+/// pipelines (e.g. Skia's `0x327` `BlendMode.Clear` cutout). Returns `Ok(layout)` iff the
+/// pipeline takes `Float2` positions from `PerVertex` buffer `vb_slot` and applies ONLY a
+/// `Float4` `sk_RTAdjust` at vertex `Buffer[0]+0` with zero view/model matrix.
+fn classify_skia_pixel_quad(desc: &RenderPipelineDescriptor) -> Result<SkiaPixelQuadLayout, String> {
+    let Some(vd) = desc.vertex_descriptor.as_ref() else {
+        return Err("no vertex_descriptor".into());
+    };
+    let sq = classify_skia_pixel_quad_vd(vd)?;
+    let refl = desc
+        .reflection(&Budget::default())
+        .map_err(|e| format!("reflection failed: {e}"))?;
+    let mut saw_buf0 = false;
+    for b in refl.vertex_bindings().iter().filter(|b| b.is_used()) {
+        if b.binding_type() != BindingType::Buffer {
+            return Err(format!(
+                "non-buffer vertex binding {:?}[{}] ({})",
+                b.binding_type(),
+                b.index(),
+                format_reflection_bindings(refl.vertex_bindings())
+            ));
+        }
+        if b.index() == 0 {
+            saw_buf0 = true;
+            let Some(bb) = b.buffer() else {
+                return Err("vertex Buffer[0] missing buffer reflection".into());
+            };
+            let sz = bb.buffer_data_size();
+            if !(16..=64).contains(&sz) {
+                return Err(format!(
+                    "vertex Buffer[0] size={sz} ({})",
+                    format_reflection_bindings(refl.vertex_bindings())
+                ));
+            }
+            match bb.buffer_data_type() {
+                DataType::Float4 if sz == 16 => {}
+                DataType::Struct => {
+                    let Some(st) = bb.buffer_struct_type() else {
+                        return Err("vertex Buffer[0] missing struct members".into());
+                    };
+                    let members = st.members();
+                    let Some(first) = members.first() else {
+                        return Err("vertex Buffer[0] empty struct".into());
+                    };
+                    if first.offset() != 0 || first.data_type() != DataType::Float4 {
+                        return Err(format!(
+                            "vertex Buffer[0] first member {}@{}:{:?} ({})",
+                            first.name(),
+                            first.offset(),
+                            first.data_type(),
+                            format_reflection_bindings(refl.vertex_bindings())
+                        ));
+                    }
+                    if members.iter().any(|m| is_matrix_or_complex_data_type(m.data_type())) {
+                        return Err(format!(
+                            "vertex Buffer[0] has matrix/complex member ({})",
+                            format_reflection_bindings(refl.vertex_bindings())
+                        ));
+                    }
+                }
+                dt => {
+                    return Err(format!(
+                        "vertex Buffer[0] type={dt:?} size={sz} ({})",
+                        format_reflection_bindings(refl.vertex_bindings())
+                    ));
+                }
+            }
+        } else if b.index() != sq.vb_slot as u32 {
+            return Err(format!(
+                "unexpected vertex Buffer[{}] != vb_slot {} ({})",
+                b.index(),
+                sq.vb_slot,
+                format_reflection_bindings(refl.vertex_bindings())
+            ));
+        }
+    }
+    if !saw_buf0 {
+        return Err("missing used vertex Buffer[0]".into());
+    }
+    Ok(sq)
 }
 
 /// Decodes a small `TriangleStrip`/`Triangle` Skia pixel-space cutout (`count in 3..=6`) using
@@ -1553,10 +1689,14 @@ fn compute_opaque_strips(
     (out, n)
 }
 
-/// Static shader reflection guard executed once at `rps_new` for QuartzCore `Vfx/Xc` and
-/// `VfxU10/TimgXc_Isrc` pipelines. Verifies exact QuartzCore fragment `uniforms` (`Buffer[1]`,
-/// 384B) and `lod_bias` (`Buffer[2]`, 4B) bindings and rejects all other unexpected bindings.
-fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescriptor) -> Result<(), String> {
+/// Static shader reflection + compiler-proven live `PipelineInterface` guard executed once at
+/// `rps_new` for QuartzCore `Vfx/Xc` and `VfxU10/TimgXc_Isrc` pipelines. Returns
+/// `(frag_buf1_check, frag_buf2_used)` from the post-lowering live slot table.
+fn verify_quad_rps_reflection(
+    kind: QuadFastKind,
+    desc: &RenderPipelineDescriptor,
+    translator: &metal2vulkan::device::Device,
+) -> Result<(QuadFragBufCheck, bool), String> {
     if let Some(vd) = &desc.vertex_descriptor {
         if let Some(l1) = vd.layouts.get(&1) {
             if l1.stride != Some(48) {
@@ -1593,7 +1733,6 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
                     }
                 }
             }
-            Ok(())
         }
         QuadFastKind::TimgXcIsrc => {
             let mut saw_tex3 = false;
@@ -1629,10 +1768,64 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
             if !saw_tex3 {
                 return Err("missing used fragment texture[3]".into());
             }
-            Ok(())
         }
-        QuadFastKind::None => Err("QuadFastKind::None".into()),
+        QuadFastKind::None => return Err("QuadFastKind::None".into()),
     }
+
+    // Compile once to obtain the post-lowering compiler-proven live slot table and byte windows.
+    let rp = translator
+        .compile_render_pipeline(desc, &Budget::default())
+        .map_err(|e| format!("compile_render_pipeline failed: {e}"))?;
+    let iface = &rp.interface;
+    if iface.reads_unbound_resources
+        || iface.writes_unbound_resources
+        || !iface.texture_writing_stages.is_empty()
+        || iface.writes_memory
+    {
+        return Err(format!(
+            "unsafe live interface: reads_unbound={} writes_unbound={} tex_writes={:?} writes_mem={}",
+            iface.reads_unbound_resources,
+            iface.writes_unbound_resources,
+            iface.texture_writing_stages,
+            iface.writes_memory
+        ));
+    }
+    for slot in iface.slots.keys() {
+        let allowed = match (kind, slot.stage, slot.class, slot.index) {
+            (QuadFastKind::VfxXc, Stage::Vertex, SlotClass::Buffer, 1 | 2) => true,
+            (QuadFastKind::VfxXc, Stage::Fragment, SlotClass::Buffer, 1) => true,
+            (QuadFastKind::TimgXcIsrc, Stage::Vertex, SlotClass::Buffer, 1 | 2 | 3) => true,
+            (QuadFastKind::TimgXcIsrc, Stage::Fragment, SlotClass::Buffer, 1 | 2) => true,
+            (QuadFastKind::TimgXcIsrc, Stage::Fragment, SlotClass::Texture, 3) => true,
+            (QuadFastKind::TimgXcIsrc, Stage::Fragment, SlotClass::Sampler, 0) => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!("unexpected live slot {slot:?}"));
+        }
+    }
+    let frag_buf1 = match iface.slots.get(&SlotRef {
+        stage: Stage::Fragment,
+        class: SlotClass::Buffer,
+        index: 1,
+    }) {
+        None => QuadFragBufCheck::Unused,
+        Some(SlotInterface::Buffer(bs)) => match bs.window {
+            Window::Bounded { len: 0, .. } => QuadFragBufCheck::Unused,
+            Window::Bounded { start, len } if start >= 0 => match (start as u64).checked_add(len) {
+                Some(end) if end <= u32::MAX as u64 => QuadFragBufCheck::Window(start as u32, end as u32),
+                _ => QuadFragBufCheck::Whole,
+            },
+            _ => QuadFragBufCheck::Whole,
+        },
+        Some(other) => return Err(format!("unexpected frag Buffer[1] slot interface {other:?}")),
+    };
+    let frag_buf2_used = iface.slots.contains_key(&SlotRef {
+        stage: Stage::Fragment,
+        class: SlotClass::Buffer,
+        index: 2,
+    });
+    Ok((frag_buf1, frag_buf2_used))
 }
 
 /// Converts an IEEE-754 binary16 (`half`) bit pattern to `f32`.
@@ -2161,6 +2354,9 @@ struct ActivePass {
     color0_resolve_writes: bool,
     color0_resolve_unorm8: bool,
     secondary_written_colors: Vec<u64>,
+    /// Writable textures bound via `C_RE_TEXTURE` in this pass; `alpha_state` is invalidated
+    /// lazily on `C_RE_DRAW*` only when the active RPS has `may_write_texture == true`.
+    writable_bound_tex: Vec<u64>,
     pass_alpha: TexAlphaState,
     diag: Option<Box<QuadDiagState>>,
 }
@@ -2184,6 +2380,7 @@ impl Default for ActivePass {
             color0_resolve_writes: false,
             color0_resolve_unorm8: false,
             secondary_written_colors: Vec::new(),
+            writable_bound_tex: Vec::new(),
             pass_alpha: TexAlphaState::NonOpaque,
             diag: None,
         }
@@ -2855,23 +3052,41 @@ impl State {
         }
     }
 
-    /// Verifies runtime QuartzCore fragment `uniforms` (`s1[1]`) and `lod_bias` (`s1[2]`) are in
-    /// identity SDR state. Increments `quad_uniforms_rejected` and logs up to 4 rejection dumps
-    /// (always active even with `MTLVK_QUAD_DIAG=0`) if any draw fails the guard.
+    /// Invalidates `alpha_state` on any writable texture bound in `active_pass` when the active
+    /// render pipeline may perform shader texture writes (`may_write_texture == true` or unknown).
+    fn invalidate_pass_writable_textures(&self, active_pass: &ActivePass) {
+        if active_pass.writable_bound_tex.is_empty() {
+            return;
+        }
+        let may_write = self
+            .rps_meta
+            .get(&active_pass.cur_rps)
+            .is_none_or(|m| m.may_write_texture);
+        if may_write {
+            for &tid in &active_pass.writable_bound_tex {
+                self.set_tex_opaque_alpha(tid, false);
+            }
+        }
+    }
+
+    /// Verifies runtime QuartzCore fragment `uniforms` (`s1[1]`) and `lod_bias` (`s1[2]`) over
+    /// ONLY the compiler-proven live byte window (`meta.frag_buf1`, `meta.frag_buf2_used`).
+    /// Increments `quad_uniforms_rejected` and logs up to 4 rejection dumps (always active even
+    /// with `MTLVK_QUAD_DIAG=0`) if any draw fails the guard.
     fn check_quad_frag_uniforms<'a>(
         &self,
-        kind: QuadFastKind,
+        meta: &RpsMeta,
         qstate: &PassQuadState<'a>,
         alpha_is_one: bool,
         dirty_bufs: &IdSet,
     ) -> bool {
         static REJECT_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if !matches!(qstate.s1_buf1, BufSlot::None) {
+        if meta.frag_buf1 != QuadFragBufCheck::Unused && !matches!(qstate.s1_buf1, BufSlot::None) {
             let Some(u) = self.slot_bytes(qstate.s1_buf1, dirty_bufs) else {
                 self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
                 return false;
             };
-            if let Err(why) = quad_frag_uniforms_identity(u, alpha_is_one) {
+            if let Err(why) = quad_frag_uniforms_identity_window(u, alpha_is_one, meta.frag_buf1) {
                 self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
                 if REJECT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
                     let slice = &u[192.min(u.len())..224.min(u.len())];
@@ -2881,7 +3096,9 @@ impl State {
                         .map(|c| format!("{:.3}", f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
                         .collect();
                     eprintln!(
-                        "mtlvk: quad_fast uniforms rejected ({kind:?}, {why}, alpha1={alpha_is_one}): u[192..224]={} f32=[{}]",
+                        "mtlvk: quad_fast uniforms rejected ({:?}, {why}, window={:?}, alpha1={alpha_is_one}): u[192..224]={} f32=[{}]",
+                        meta.quad_kind,
+                        meta.frag_buf1,
                         hex.join(""),
                         f32s.join(", ")
                     );
@@ -2889,7 +3106,10 @@ impl State {
                 return false;
             }
         }
-        if kind == QuadFastKind::TimgXcIsrc && !matches!(qstate.s1_buf2, BufSlot::None) {
+        if meta.quad_kind == QuadFastKind::TimgXcIsrc
+            && meta.frag_buf2_used
+            && !matches!(qstate.s1_buf2, BufSlot::None)
+        {
             let Some(lb) = self.slot_bytes(qstate.s1_buf2, dirty_bufs) else {
                 self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
                 return false;
@@ -2926,6 +3146,7 @@ impl State {
         active_pass.color0_resolve_writes = false;
         active_pass.color0_resolve_unorm8 = false;
         active_pass.secondary_written_colors.clear();
+        active_pass.writable_bound_tex.clear();
         active_pass.pass_alpha = TexAlphaState::NonOpaque;
         active_pass.viewport = None;
         active_pass.multi_viewport = false;
@@ -4322,16 +4543,48 @@ impl State {
             return Err("truncated RPS_NEW".into());
         }
         let mut meta = classify_rps_meta(&desc, &names);
+        meta.may_write_texture = rps_may_write_texture(&desc);
         if meta.quad_kind != QuadFastKind::None {
-            if let Err(reason) = verify_quad_rps_reflection(meta.quad_kind, &desc) {
-                eprintln!(
-                    "mtlvk: quad_fast reflection rejected conn{} pso={:#x} ({names}): {reason}",
-                    self.conn, id
-                );
-                meta.quad_kind = QuadFastKind::None;
+            match verify_quad_rps_reflection(meta.quad_kind, &desc, self.device.translator()) {
+                Ok((frag_buf1, frag_buf2_used)) => {
+                    meta.frag_buf1 = frag_buf1;
+                    meta.frag_buf2_used = frag_buf2_used;
+                    eprintln!(
+                        "mtlvk: quad_fast verified conn{} pso={:#x} ({names}): frag_buf1={frag_buf1:?} frag_buf2_used={frag_buf2_used} may_write_tex={}",
+                        self.conn, id, meta.may_write_texture
+                    );
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "mtlvk: quad_fast reflection rejected conn{} pso={:#x} ({names}): {reason}",
+                        self.conn, id
+                    );
+                    meta.quad_kind = QuadFastKind::None;
+                }
             }
         } else if meta.single_color_only && !meta.preserves_opaque_alpha {
-            meta.skia_quad = classify_skia_pixel_quad(&desc);
+            static SKIA_QUAD_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            match classify_skia_pixel_quad(&desc) {
+                Ok(sq) => {
+                    meta.skia_quad = Some(sq);
+                    if SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        eprintln!(
+                            "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
+                            self.conn, id
+                        );
+                    }
+                }
+                Err(reason) => {
+                    if desc.vertex_descriptor.is_some()
+                        && SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                    {
+                        eprintln!(
+                            "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
+                            self.conn, id
+                        );
+                    }
+                }
+            }
         }
         if KNOBS.quad_diag && meta.quad_kind != QuadFastKind::None {
             if let Some(a) = &desc.color_attachments[0] {
@@ -4912,7 +5165,7 @@ impl State {
             dst_desc.height,
         )?;
         let alpha_is_one = cc.alpha.is_finite() && cc.alpha >= 1.0;
-        if !self.check_quad_frag_uniforms(QuadFastKind::VfxXc, qstate, alpha_is_one, dirty_bufs) {
+        if !self.check_quad_frag_uniforms(meta, qstate, alpha_is_one, dirty_bufs) {
             return None;
         }
         Some(cc)
@@ -4966,6 +5219,16 @@ impl State {
             RpsBlendKind::Other => false,
         };
         if !blend_ok {
+            static BLEND_SKIP_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Ok(st) = self.tex(src_id) {
+                let sd = st.descriptor();
+                if sd.width >= 400 && BLEND_SKIP_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    eprintln!(
+                        "mtlvk: quad_fast blit skipped (blend_ok=false, conn{} src={src_id:#x} {}x{} alpha={src_alpha:?} blend={:?})",
+                        self.conn, sd.width, sd.height, meta.blend
+                    );
+                }
+            }
             return None;
         }
         let src_desc = self.tex(src_id).ok()?.descriptor();
@@ -5045,7 +5308,7 @@ impl State {
         // `NonOpaque`, pass `alpha_is_one = false` so `premultiply == 1` is safely rejected.
         let copy_alpha_is_one = matches!(src_alpha, TexAlphaState::Opaque)
             || (meta.blend == RpsBlendKind::PremulSrcOver && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..)));
-        if !self.check_quad_frag_uniforms(QuadFastKind::TimgXcIsrc, qstate, copy_alpha_is_one, dirty_bufs) {
+        if !self.check_quad_frag_uniforms(meta, qstate, copy_alpha_is_one, dirty_bufs) {
             return None;
         }
         let is_full_target =
@@ -5127,7 +5390,7 @@ impl State {
             // (and Stage C 4-strip copy + 1 tiny scissored hole draw for `OpaqueWithHole`).
             if kind == C_RE_DRAW_INDEXED {
                 let will_split = pass_opened && has_remaining_draws(cmds, k + 1, end_idx);
-                let min_pixels = if will_split { 200_000 } else { 65_536 };
+                let min_pixels = if will_split { 131_072 } else { 65_536 };
                 if let Some(plan) =
                     self.try_decode_1to1_blit(&qstate, active_pass, body, dirty_bufs, min_pixels)
                 {
@@ -5147,6 +5410,7 @@ impl State {
                             active_pass.s0_bufs = [(0, 0); 4];
                             active_pass.s0_inline0 = None;
                             active_pass.cur_rps = 0;
+                            active_pass.writable_bound_tex.clear();
                             self.skip_draws.set(false);
                             for &(rk, rb) in &cmds[pass_idx + 1..k] {
                                 if !is_draw_cmd(rk) {
@@ -5288,6 +5552,7 @@ impl State {
                 active_pass.s0_bufs = [(0, 0); 4];
                 active_pass.s0_inline0 = None;
                 active_pass.cur_rps = 0;
+                active_pass.writable_bound_tex.clear();
                 self.skip_draws.set(false);
                 for &(rk, rb) in &cmds[pass_idx + 1..k] {
                     if !is_draw_cmd(rk) {
@@ -5963,8 +6228,11 @@ impl State {
                 enc.memory_barrier();
             }
             C_CS_USE => {
-                let (res, usage, is_tex) = (c.u64(), c.u32(), c.u32());
-                let usage = resource_usage(usage);
+                let (res, raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
+                if is_tex != 0 && (raw_usage & 2) != 0 {
+                    self.set_tex_opaque_alpha(res, false);
+                }
+                let usage = resource_usage(raw_usage);
                 let r = if is_tex != 0 { Resource::Texture(self.tex(res)?) } else { Resource::Buffer(self.buf(res)?) };
                 enc.use_resource(r, usage).map_err(e)?;
             }
@@ -6136,7 +6404,9 @@ impl State {
                 if let Some(t) = t {
                     if compute_texture_is_writable(t.descriptor().usage) {
                         self.mark(tid);
-                        self.set_tex_opaque_alpha(tid, false);
+                        if !active_pass.writable_bound_tex.contains(&tid) {
+                            active_pass.writable_bound_tex.push(tid);
+                        }
                     }
                     if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                         SAMPLED.with(|v| v.borrow_mut().push((t.clone(), 0)));
@@ -6336,6 +6606,7 @@ impl State {
                             self.mark_rect(root, x0, y0, x1, y1);
                         }
                     }
+                    self.invalidate_pass_writable_textures(active_pass);
                     self.drawn(enc.draw_primitives(p, start, count, inst, base));
                 }
             }
@@ -6385,6 +6656,7 @@ impl State {
                             self.mark_rect(root, x0, y0, x1, y1);
                         }
                     }
+                    self.invalidate_pass_writable_textures(active_pass);
                     let indices = IndexBuffer { buffer: self.buf(ib)?, offset: off, index_type: it };
                     self.drawn(enc.draw_indexed_primitives(p, count, indices, inst, base_vertex, base_inst));
                 }
@@ -6416,6 +6688,7 @@ impl State {
                             self.mark_rect(root, x0, y0, x1, y1);
                         }
                     }
+                    self.invalidate_pass_writable_textures(active_pass);
                     self.drawn(enc.draw_primitives_indirect(p, self.buf(ib)?, off));
                 }
             }
@@ -6447,13 +6720,17 @@ impl State {
                             self.mark_rect(root, x0, y0, x1, y1);
                         }
                     }
+                    self.invalidate_pass_writable_textures(active_pass);
                     let indices = IndexBuffer { buffer: self.buf(xb)?, offset: xoff, index_type: it };
                     self.drawn(enc.draw_indexed_primitives_indirect(p, indices, self.buf(ib)?, off));
                 }
             }
             C_RE_USE => {
-                let (res, usage, is_tex) = (c.u64(), c.u32(), c.u32());
-                let usage = resource_usage(usage);
+                let (res, raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
+                if is_tex != 0 && (raw_usage & 2) != 0 {
+                    self.set_tex_opaque_alpha(res, false);
+                }
+                let usage = resource_usage(raw_usage);
                 let r = if is_tex != 0 { Resource::Texture(self.tex(res)?) } else { Resource::Buffer(self.buf(res)?) };
                 enc.use_resource(r, usage).map_err(e)?;
             }
@@ -6665,6 +6942,7 @@ impl State {
             color0_resolve_writes,
             color0_resolve_unorm8,
             secondary_written_colors,
+            writable_bound_tex: Vec::new(),
             pass_alpha,
             diag,
         };
@@ -8708,7 +8986,106 @@ mod tests {
         assert_eq!(quad_frag_uniforms_identity(&u, true), Err("clamp_range"));
         u[216..220].copy_from_slice(&0.0f32.to_le_bytes());
         u[192..196].copy_from_slice(&2.0f32.to_le_bytes());
-        assert_eq!(quad_frag_uniforms_identity(&u, true), Err("edr_factors"));
+        assert_eq!(
+            quad_frag_uniforms_identity(&u, true),
+            Err("edr_factors")
+        );
+    }
+
+    #[test]
+    fn stage_b_windowed_uniforms_skia_unused_layout_and_1x_keyboard_threshold() {
+        // Exact stale 32-byte u[192..224] observed in Probes P & Q (SpringBoard vibrancy bytes in
+        // unused edr_factors/hdr_scale/premultiply/linear_edr, zeroed clamp_range@216..224).
+        let mut stale = [0u8; 384];
+        stale[192..224].copy_from_slice(&[
+            0xe8, 0xa8, 0x1e, 0xb0, 0x45, 0x3c, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xcd, 0xcc, 0xcc, 0x3d,
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert_eq!(quad_frag_uniforms_identity_window(&stale, true, QuadFragBufCheck::Whole), Err("edr_factors"));
+        assert!(quad_frag_uniforms_identity_window(&stale, false, QuadFragBufCheck::Unused).is_ok());
+        assert!(quad_frag_uniforms_identity_window(&stale, false, QuadFragBufCheck::Window(216, 224)).is_ok());
+        assert_eq!(
+            quad_frag_uniforms_identity_window(&stale, true, QuadFragBufCheck::Window(0, 16)),
+            Err("unexpected_window")
+        );
+        // Tightened clamp_range still rejected when [216..224) is live.
+        let mut clamped = stale;
+        clamped[216..220].copy_from_slice(&0.1f32.to_le_bytes());
+        clamped[220..224].copy_from_slice(&0.9f32.to_le_bytes());
+        assert_eq!(
+            quad_frag_uniforms_identity_window(&clamped, true, QuadFragBufCheck::Window(216, 224)),
+            Err("clamp_range")
+        );
+        // Premultiply/linear_edr window [208..210) validates only those 2 bytes.
+        let mut flags = stale;
+        flags[208] = 0;
+        flags[209] = 0;
+        assert!(quad_frag_uniforms_identity_window(&flags, false, QuadFragBufCheck::Window(208, 210)).is_ok());
+        flags[208] = 1;
+        assert!(quad_frag_uniforms_identity_window(&flags, true, QuadFragBufCheck::Window(208, 210)).is_ok());
+        assert_eq!(
+            quad_frag_uniforms_identity_window(&flags, false, QuadFragBufCheck::Window(208, 210)),
+            Err("premultiply")
+        );
+        flags[209] = 1;
+        assert_eq!(
+            quad_frag_uniforms_identity_window(&flags, true, QuadFragBufCheck::Window(208, 210)),
+            Err("linear_edr")
+        );
+
+        // Unreferenced PerInstance layout must not disqualify a valid Skia PerVertex quad VD.
+        let mut vd = VertexDescriptor::new();
+        let mut l1 = VertexBufferLayoutDescriptor::new(Some(28));
+        l1.step_function = VertexStepFunction::PerVertex;
+        vd.layouts.insert(1, l1);
+        let mut l2 = VertexBufferLayoutDescriptor::new(Some(16));
+        l2.step_function = VertexStepFunction::PerInstance;
+        vd.layouts.insert(2, l2);
+        vd.attributes.insert(0, VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 1));
+        assert_eq!(
+            classify_skia_pixel_quad_vd(&vd).unwrap(),
+            SkiaPixelQuadLayout { vb_slot: 1, stride: 28, pos_offset: 0 }
+        );
+        // Referencing the PerInstance layout via an active attribute must reject.
+        vd.attributes.insert(1, VertexAttributeDescriptor::new(VertexFormat::Float4, 0, 2));
+        assert!(classify_skia_pixel_quad_vd(&vd).is_err());
+
+        // 1x keyboard Compose surface (402x484 = 194,568 px) clears the 131,072 will_split threshold.
+        let vp402 = Viewport { origin_x: 0.0, origin_y: 0.0, width: 402.0, height: 874.0, znear: 0.0, zfar: 1.0 };
+        let mut mat402 = [0u8; 64];
+        let m402: [f32; 16] = [
+            2.0 / 402.0, 0.0, 0.0, 0.0,
+            0.0, -2.0 / 874.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        for (i, f) in m402.iter().enumerate() {
+            mat402[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let mut vb_kb = [0u8; 4 * 48];
+        let kb_corners = [
+            ([0.0f32, 0.0, 0.0, 1.0], [0.0f32, 0.0]),
+            ([402.0, 0.0, 0.0, 1.0], [1.0, 0.0]),
+            ([402.0, 484.0, 0.0, 1.0], [1.0, 1.0]),
+            ([0.0, 484.0, 0.0, 1.0], [0.0, 1.0]),
+        ];
+        for (i, (pos, uv)) in kb_corners.iter().enumerate() {
+            let base = i * 48;
+            for (j, f) in pos.iter().enumerate() {
+                vb_kb[base + j * 4..base + (j + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+            for (j, f) in uv.iter().enumerate() {
+                vb_kb[base + 16 + j * 4..base + 16 + (j + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+            vb_kb[base + 32..base + 36].copy_from_slice(&IDENTITY_HALF4[0].to_le_bytes());
+            vb_kb[base + 36..base + 40].copy_from_slice(&IDENTITY_HALF4[1].to_le_bytes());
+        }
+        let ib16: Vec<u8> = [0u16, 1, 2, 2, 3, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uv_norm: Vec<u8> = [1.0f32, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, vp402, None, 402, 484, 402, 874, 131_072).is_some());
+        assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, vp402, None, 402, 484, 402, 874, 200_000).is_none());
     }
 
     #[test]
