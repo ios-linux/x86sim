@@ -120,7 +120,12 @@ if symbolFlags.contains(where: { options[$0] != nil }) {
     if let path = option("--generate-swift-asset-symbols") {
         let extOpt = option("--generate-swift-asset-symbol-extensions")?.lowercased()
         let generateExtensions = (extOpt == "yes" || extOpt == "true" || extOpt == "1")
-        try Data(AssetSymbols.swift(assets, generateExtensions: generateExtensions).utf8)
+        try Data(AssetSymbols.swift(
+            assets,
+            generateExtensions: generateExtensions,
+            deploymentTarget: option("--minimum-deployment-target"),
+            platform: option("--platform")
+        ).utf8)
             .write(to: URL(fileURLWithPath: path))
         written.append(URL(fileURLWithPath: path))
     }

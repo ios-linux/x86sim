@@ -85,15 +85,34 @@ enum AssetSymbols {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    static func swift(_ assets: [Asset], generateExtensions: Bool = false) -> String {
-        var out = """
-        import Foundation
-        #if canImport(DeveloperToolsSupport)
-        import DeveloperToolsSupport
-        #endif
+    static func needsBackwardsDeployment(deploymentTarget: String?, platform: String?) -> Bool {
+        guard let raw = deploymentTarget else { return false }
+        let major = Int(raw.split(separator: ".").first ?? "") ?? 17
+        switch (platform ?? "iphoneos").lowercased() {
+        case "macosx": return major < 14
+        case "watchos", "watchsimulator": return major < 10
+        case "xros", "xrsimulator": return false
+        default: return major < 17
+        }
+    }
 
-        """
-        if generateExtensions {
+    static func swift(
+        _ assets: [Asset],
+        generateExtensions: Bool = false,
+        deploymentTarget: String? = nil,
+        platform: String? = nil
+    ) -> String {
+        let backDeploy = needsBackwardsDeployment(deploymentTarget: deploymentTarget, platform: platform)
+        var out = "import Foundation\n"
+        if !backDeploy {
+            out += """
+            #if canImport(DeveloperToolsSupport)
+            import DeveloperToolsSupport
+            #endif
+
+            """
+        }
+        if generateExtensions || backDeploy {
             out += """
             #if canImport(AppKit)
             import AppKit
@@ -124,16 +143,108 @@ enum AssetSymbols {
         for (group, isColor, kind, mark) in [(colors, true, "ColorResource", "Color"), (images, false, "ImageResource", "Image")] {
             guard !group.isEmpty else { continue }
             out += "// MARK: - \(mark) Symbols -\n\n"
-            out += "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)\n"
-            out += "extension DeveloperToolsSupport.\(kind) {\n\n"
+            let qualified = backDeploy ? kind : "DeveloperToolsSupport.\(kind)"
+            if !backDeploy {
+                out += "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)\n"
+            }
+            out += "extension \(qualified) {\n\n"
             for asset in group {
                 let what = isColor ? "color" : "image"
                 let lit = escapeLiteral(asset.name)
                 out += "    /// The \"\(lit)\" asset catalog \(what) resource.\n"
-                out += "    static let \(escapedSwiftName(asset.name)) = DeveloperToolsSupport.\(kind)"
+                out += "    static let \(escapedSwiftName(asset.name)) = \(qualified)"
                 out += "(name: \"\(lit)\", bundle: resourceBundle)\n\n"
             }
             out += "}\n\n"
+        }
+
+        if backDeploy {
+            out += """
+            // MARK: - Backwards Deployment Support -
+
+            /// A color resource.
+            struct ColorResource: Swift.Hashable, Swift.Sendable {
+
+                /// An asset catalog color resource name.
+                fileprivate let name: Swift.String
+
+                /// An asset catalog color resource bundle.
+                fileprivate let bundle: Foundation.Bundle
+
+                /// Initialize a `ColorResource` with `name` and `bundle`.
+                init(name: Swift.String, bundle: Foundation.Bundle) {
+                    self.name = name
+                    self.bundle = bundle
+                }
+
+            }
+
+            /// An image resource.
+            struct ImageResource: Swift.Hashable, Swift.Sendable {
+
+                /// An asset catalog image resource name.
+                fileprivate let name: Swift.String
+
+                /// An asset catalog image resource bundle.
+                fileprivate let bundle: Foundation.Bundle
+
+                /// Initialize an `ImageResource` with `name` and `bundle`.
+                init(name: Swift.String, bundle: Foundation.Bundle) {
+                    self.name = name
+                    self.bundle = bundle
+                }
+
+            }
+
+            #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+            @available(macOS 10.13, *)
+            extension AppKit.NSColor {
+                convenience init(resource: ColorResource) {
+                    self.init(named: resource.name, bundle: resource.bundle)!
+                }
+            }
+            @available(macOS 10.7, *)
+            extension AppKit.NSImage {
+                convenience init(resource: ImageResource) {
+                    let bundle = resource.bundle
+                    let image = bundle.image(forResource: resource.name)!
+                    self.init(data: image.tiffRepresentation!)!
+                }
+            }
+            #endif
+
+            #if canImport(UIKit) && !os(watchOS)
+            @available(iOS 11.0, tvOS 11.0, *)
+            extension UIKit.UIColor {
+                convenience init(resource: ColorResource) {
+                    self.init(named: resource.name, in: resource.bundle, compatibleWith: nil)!
+                }
+            }
+            @available(iOS 11.0, tvOS 11.0, *)
+            extension UIKit.UIImage {
+                convenience init(resource: ImageResource) {
+                    self.init(named: resource.name, in: resource.bundle, compatibleWith: nil)!
+                }
+            }
+            #endif
+
+            #if canImport(SwiftUI)
+            @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+            extension SwiftUI.Color {
+                init(_ resource: ColorResource) {
+                    self.init(resource.name, bundle: resource.bundle)
+                }
+            }
+            @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+            extension SwiftUI.Image {
+                init(_ resource: ImageResource) {
+                    self.init(resource.name, bundle: resource.bundle)
+                }
+            }
+            #endif
+
+
+            """
         }
 
         if generateExtensions {
