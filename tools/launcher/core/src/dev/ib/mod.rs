@@ -969,7 +969,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let mut retry_argv = argv.to_vec();
     retry_argv[in_idx] = tmp.to_string_lossy().into_owned();
     let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
-    let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool encodes yet").ok()?;
+    let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool \w+ yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
