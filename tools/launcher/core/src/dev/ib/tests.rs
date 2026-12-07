@@ -242,3 +242,57 @@ fn top_level_bar_button_item_strip_and_inject() {
     assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIRuntimeOutletConnection"));
     assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIRuntimeEventConnection"));
 }
+
+#[test]
+fn nested_navigation_and_bar_button_item_outlets_strip_and_inject() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1">
+            <connections>
+                <outlet property="cancelButton" destination="sqJ-Z7-zxj" id="J6u-hz-ePK"/>
+                <outlet property="customNavItem" destination="5CU-MZ-p1K" id="ih7-d3-nco"/>
+                <outlet property="doneButton" destination="daA-Ag-vVv" id="P53-fy-Sbh"/>
+                <outlet property="photosButton" destination="spQ-SO-lth" id="Vy3-rM-vY9"/>
+            </connections>
+        </placeholder>
+        <barButtonItem title="photo" id="spQ-SO-lth">
+            <connections><action selector="limitButtonTap" destination="-1" id="a1"/></connections>
+        </barButtonItem>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="375" height="667"/>
+            <subviews>
+                <navigationBar contentMode="scaleToFill" id="nav-bar">
+                    <items>
+                        <navigationItem id="5CU-MZ-p1K">
+                            <barButtonItem key="leftBarButtonItem" title="Cancel" id="sqJ-Z7-zxj">
+                                <connections><action selector="cancelButtonTap" destination="-1" id="a2"/></connections>
+                            </barButtonItem>
+                            <barButtonItem key="rightBarButtonItem" title="Done" id="daA-Ag-vVv">
+                                <connections><action selector="doneButtonTap" destination="-1" id="a3"/></connections>
+                            </barButtonItem>
+                        </navigationItem>
+                    </items>
+                </navigationBar>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let (stripped, items, navs, outlets) = strip_unsupported_xib_bar_and_nav_items(xib).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(navs.len(), 1);
+    assert_eq!(outlets.len(), 4);
+    assert!(!stripped.contains(r#"destination="sqJ-Z7-zxj""#));
+    assert!(!stripped.contains(r#"destination="5CU-MZ-p1K""#));
+    assert!(!stripped.contains(r#"destination="daA-Ag-vVv""#));
+    assert!(!stripped.contains(r#"destination="spQ-SO-lth""#));
+
+    let base_nib = std::fs::read(fixtures().join("golden/TinyView.nib")).unwrap();
+    let patched = inject_bar_and_nav_items(&base_nib, &items, &navs, &outlets).unwrap();
+    let arch = Archive::parse(&patched).unwrap();
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIBarButtonItem").count(), 3);
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UINavigationItem").count(), 1);
+    assert!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeOutletConnection").count() >= 4);
+    assert!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeEventConnection").count() >= 3);
+}

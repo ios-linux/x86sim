@@ -438,6 +438,14 @@ pub(crate) struct TopBarButtonItem {
     pub actions: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct NavItemSpec {
+    pub id: String,
+    pub title: Option<String>,
+    pub left_id: Option<String>,
+    pub right_id: Option<String>,
+}
+
 const BAR_SYSTEM_ITEMS: [(&str, i64); 23] = [
     ("done", 0), ("cancel", 1), ("edit", 2), ("save", 3), ("add", 4), ("flexibleSpace", 5), ("fixedSpace", 6),
     ("compose", 7), ("reply", 8), ("action", 9), ("organize", 10), ("bookmarks", 11), ("search", 12), ("refresh", 13),
@@ -445,74 +453,148 @@ const BAR_SYSTEM_ITEMS: [(&str, i64); 23] = [
     ("undo", 21), ("redo", 22),
 ];
 
-/// Extracts top-level `<barButtonItem>` children of `<objects>` in an iOS xib along with any
-/// `IBFilesOwner` `<outlet>` references pointing at them, returning a stripped XML copy suitable
-/// for sweetpad's ibtool when it refuses standalone top-level `<barButtonItem>` objects.
+fn parse_bar_button_item(el: &El) -> Option<TopBarButtonItem> {
+    let id = el.get("id")?.to_string();
+    let image = if let Some(name) = el.get("image") {
+        Some((name.to_string(), el.get("catalog") == Some("system")))
+    } else if let Some(ir) = el.find("imageReference[@key='image']") {
+        ir.get("image").map(|name| (name.to_string(), ir.get("catalog") == Some("system")))
+    } else {
+        None
+    };
+    let actions = el
+        .findall("connections/action")
+        .into_iter()
+        .filter_map(|a| Some((a.get("selector")?.to_string(), a.get("destination")?.to_string())))
+        .collect();
+    Some(TopBarButtonItem {
+        id,
+        title: el.get("title").map(String::from),
+        style: el.get("style").map(String::from),
+        system_item: el.get("systemItem").map(String::from),
+        enabled: el.get("enabled") != Some("NO"),
+        image,
+        actions,
+    })
+}
+
+fn strip_connection_id(xml: &str, id: &str) -> String {
+    let eid = regex_lite::escape(id);
+    let mut out = xml.to_string();
+    if let Ok(re) = regex_lite::Regex::new(&format!(r#"<outlet\b[^>]*\bdestination="{eid}"[^>]*/\s*>"#)) {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    if let Ok(re) = regex_lite::Regex::new(&format!(r#"<action\b[^>]*\bdestination="{eid}"[^>]*/\s*>"#)) {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out
+}
+
+/// Extracts top-level `<barButtonItem>` children of `<objects>` plus any nested `<barButtonItem>` /
+/// `<navigationItem>` elements referenced by `IBFilesOwner` outlets, returning a stripped XML copy
+/// suitable for sweetpad's ibtool along with the objects and outlets to re-inject into the nib.
 pub(crate) fn strip_top_level_bar_button_items(xml: &str) -> Option<(String, Vec<TopBarButtonItem>, Vec<(String, String)>)> {
+    let (stripped, items, _navs, outlets) = strip_unsupported_xib_bar_and_nav_items(xml)?;
+    Some((stripped, items, outlets))
+}
+
+pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
+    xml: &str,
+) -> Option<(String, Vec<TopBarButtonItem>, Vec<NavItemSpec>, Vec<(String, String)>)> {
     let doc = super::xmltree::parse(xml.as_bytes()).ok()?;
     let objects = doc.find("objects")?;
-    let mut items = vec![];
+    let mut top_bar_ids: Vec<String> = vec![];
+    let mut items: Vec<TopBarButtonItem> = vec![];
+    let mut navs: Vec<NavItemSpec> = vec![];
     let mut has_other_top_level = false;
+
     for child in &objects.kids {
         if child.tag == "barButtonItem" {
-            let id = child.get("id")?.to_string();
-            let image = if let Some(name) = child.get("image") {
-                Some((name.to_string(), child.get("catalog") == Some("system")))
-            } else if let Some(ir) = child.find("imageReference[@key='image']") {
-                ir.get("image").map(|name| (name.to_string(), ir.get("catalog") == Some("system")))
-            } else {
-                None
-            };
-            let actions = child
-                .findall("connections/action")
-                .into_iter()
-                .filter_map(|a| Some((a.get("selector")?.to_string(), a.get("destination")?.to_string())))
-                .collect();
-            items.push(TopBarButtonItem {
-                id,
-                title: child.get("title").map(String::from),
-                style: child.get("style").map(String::from),
-                system_item: child.get("systemItem").map(String::from),
-                enabled: child.get("enabled") != Some("NO"),
-                image,
-                actions,
-            });
+            let item = parse_bar_button_item(child)?;
+            top_bar_ids.push(item.id.clone());
+            items.push(item);
         } else if child.tag != "placeholder" {
             has_other_top_level = true;
         }
     }
-    if items.is_empty() || !has_other_top_level {
+    if !has_other_top_level {
         return None;
     }
-    let item_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
-    let mut outlets = vec![];
+
+    // Collect IBFilesOwner outlets so we also catch nested <barButtonItem> / <navigationItem>
+    // (e.g. inside <navigationBar><items>) that sweetpad's ibtool does not emit into its id table.
+    let mut all_owner_outlets: Vec<(String, String)> = vec![];
     for ph in objects.findall("placeholder") {
         if ph.get("placeholderIdentifier") == Some("IBFilesOwner") {
             for oc in ph.findall("connections/outlet") {
                 if let (Some(prop), Some(dst)) = (oc.get("property"), oc.get("destination")) {
-                    if item_ids.contains(&dst) {
-                        outlets.push((prop.to_string(), dst.to_string()));
-                    }
+                    all_owner_outlets.push((prop.to_string(), dst.to_string()));
                 }
             }
         }
     }
+    for el in objects.iter_tag("barButtonItem") {
+        if let Some(item) = parse_bar_button_item(el) {
+            let referenced = all_owner_outlets.iter().any(|(_, d)| d == &item.id);
+            if referenced && !items.iter().any(|x| x.id == item.id) {
+                items.push(item);
+            }
+        }
+    }
+    for el in objects.iter_tag("navigationItem") {
+        let Some(id) = el.get("id").map(String::from) else { continue };
+        if all_owner_outlets.iter().any(|(_, d)| d == &id) {
+            let left_id = el.find("barButtonItem[@key='leftBarButtonItem']").and_then(|b| b.get("id")).map(String::from);
+            let right_id = el.find("barButtonItem[@key='rightBarButtonItem']").and_then(|b| b.get("id")).map(String::from);
+            navs.push(NavItemSpec {
+                id,
+                title: el.get("title").map(String::from),
+                left_id,
+                right_id,
+            });
+        }
+    }
+
+    if items.is_empty() && navs.is_empty() {
+        return None;
+    }
+
+    let mut outlets = vec![];
+    for (prop, dst) in all_owner_outlets {
+        if items.iter().any(|i| i.id == dst) || navs.iter().any(|n| n.id == dst) {
+            outlets.push((prop, dst));
+        }
+    }
+
     let mut stripped = xml.to_string();
-    for item in &items {
-        let eid = regex_lite::escape(&item.id);
+    for id in &top_bar_ids {
+        let eid = regex_lite::escape(id);
         let pair = regex_lite::Regex::new(&format!(r#"(?s)<barButtonItem\b[^>]*\bid="{eid}"[^>]*>.*?</barButtonItem>"#)).ok()?;
         let self_closing = regex_lite::Regex::new(&format!(r#"<barButtonItem\b[^>]*\bid="{eid}"[^>]*/\s*>"#)).ok()?;
         let next = self_closing.replace_all(&stripped, "").into_owned();
         stripped = pair.replace_all(&next, "").into_owned();
-        let outlet_re = regex_lite::Regex::new(&format!(r#"<outlet\b[^>]*\bdestination="{eid}"[^>]*/\s*>"#)).ok()?;
-        stripped = outlet_re.replace_all(&stripped, "").into_owned();
     }
-    Some((stripped, items, outlets))
+    for item in &items {
+        stripped = strip_connection_id(&stripped, &item.id);
+    }
+    for nav in &navs {
+        stripped = strip_connection_id(&stripped, &nav.id);
+    }
+    Some((stripped, items, navs, outlets))
 }
 
-/// Injects stripped top-level `UIBarButtonItem` objects, their `IBFilesOwner` outlet connections,
-/// and their action connections into an existing compiled iOS `NIBArchive`.
+/// Injects stripped `UIBarButtonItem` / `UINavigationItem` objects, their `IBFilesOwner` outlet
+/// connections, and their action connections into an existing compiled iOS `NIBArchive`.
 pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButtonItem], outlets: &[(String, String)]) -> Result<Vec<u8>, String> {
+    inject_bar_and_nav_items(raw, items, &[], outlets)
+}
+
+pub(crate) fn inject_bar_and_nav_items(
+    raw: &[u8],
+    items: &[TopBarButtonItem],
+    navs: &[NavItemSpec],
+    outlets: &[(String, String)],
+) -> Result<Vec<u8>, String> {
     let mut a = nib::Archive::parse(raw)?;
     let mut objs: Vec<(usize, Vec<(String, nib::Val)>)> = a
         .objects
@@ -569,6 +651,7 @@ pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButto
     };
     let ns_string_cls = ensure_class("NSString");
     let bar_cls = ensure_class("UIBarButtonItem");
+    let nav_cls = ensure_class("UINavigationItem");
     let img_cls = ensure_class("UIImageNibPlaceholder");
     let outlet_cls = ensure_class("UIRuntimeOutletConnection");
     let event_cls = ensure_class("UIRuntimeEventConnection");
@@ -614,6 +697,27 @@ pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButto
         objs[top_arr].1.push(("UINibEncoderEmptyKey".into(), nib::Val::Ref(bar_obj)));
         objs[obj_arr].1.push(("UINibEncoderEmptyKey".into(), nib::Val::Ref(bar_obj)));
         id_to_obj.insert(item.id.clone(), bar_obj);
+    }
+    for nav in navs {
+        let mut vals: Vec<(String, nib::Val)> = vec![];
+        if let Some(title) = &nav.title {
+            let s = add_obj(&mut objs, ns_string_cls, vec![("NS.bytes".into(), nib::Val::Data(title.as_bytes().to_vec()))]);
+            vals.push(("UITitle".into(), nib::Val::Ref(s)));
+        }
+        if let Some(lid) = &nav.left_id {
+            if let Some(&lobj) = id_to_obj.get(lid) {
+                vals.push(("UILeftBarButtonItem".into(), nib::Val::Ref(lobj)));
+            }
+        }
+        if let Some(rid) = &nav.right_id {
+            if let Some(&robj) = id_to_obj.get(rid) {
+                vals.push(("UIRightBarButtonItem".into(), nib::Val::Ref(robj)));
+            }
+        }
+        let nav_obj = add_obj(&mut objs, nav_cls, vals);
+        objs[top_arr].1.push(("UINibEncoderEmptyKey".into(), nib::Val::Ref(nav_obj)));
+        objs[obj_arr].1.push(("UINibEncoderEmptyKey".into(), nib::Val::Ref(nav_obj)));
+        id_to_obj.insert(nav.id.clone(), nav_obj);
     }
 
     let mut new_conns: Vec<usize> = vec![];
@@ -691,7 +795,8 @@ pub(crate) fn inject_top_level_bar_button_items(raw: &[u8], items: &[TopBarButto
 }
 
 /// Retries a failed sweetpad xib compile after stripping top-level `<barButtonItem>` objects and
-/// re-injecting them as real `UIBarButtonItem` objects (with outlets/actions) into the output nib.
+/// unresolved bar/nav/sub-element connection destinations, then re-injects real `UIBarButtonItem` /
+/// `UINavigationItem` objects (with outlets/actions) into the output nib.
 fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String]) -> Option<i32> {
     use std::os::unix::process::CommandExt;
     let pos = argv.iter().position(|a| a == "--compile")?;
@@ -701,21 +806,72 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         return None;
     }
     let xml = std::fs::read_to_string(in_path).ok()?;
-    let (stripped, items, outlets) = strip_top_level_bar_button_items(&xml)?;
-    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-strip-{}-{}.xib", std::process::id(), items.len()));
-    std::fs::write(&tmp, stripped).ok()?;
+    let (mut stripped, items, navs, outlets) = strip_unsupported_xib_bar_and_nav_items(&xml)
+        .unwrap_or_else(|| (xml.clone(), vec![], vec![], vec![]));
+    let mut changed = stripped != xml;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-strip-{}.xib", std::process::id()));
     let mut retry_argv = argv.to_vec();
     retry_argv[pos + 2] = tmp.to_string_lossy().into_owned();
-    let st = std::process::Command::new(real).arg0("ibtool").args(&retry_argv).status().ok();
+    let missing_re = regex_lite::Regex::new(r"the connection destination ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
+
+    let mut succeeded = false;
+    for _attempt in 0..8 {
+        if !changed {
+            // Probe once on original XML only if needed to discover missing destination IDs.
+            let out = std::process::Command::new(real).arg0("ibtool").args(argv).output().ok()?;
+            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let mut found_any = false;
+            for cap in missing_re.captures_iter(&combined) {
+                let id = &cap[1];
+                let next = strip_connection_id(&stripped, id);
+                if next != stripped {
+                    stripped = next;
+                    found_any = true;
+                }
+            }
+            if !found_any {
+                return None;
+            }
+            changed = true;
+        }
+        std::fs::write(&tmp, &stripped).ok()?;
+        let out = std::process::Command::new(real).arg0("ibtool").args(&retry_argv).output().ok()?;
+        if out.status.success() {
+            succeeded = true;
+            break;
+        }
+        let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let mut found_any = false;
+        for cap in missing_re.captures_iter(&combined) {
+            let id = &cap[1];
+            let next = strip_connection_id(&stripped, id);
+            if next != stripped {
+                stripped = next;
+                found_any = true;
+            }
+        }
+        if !found_any {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
     let _ = std::fs::remove_file(&tmp);
-    let st = st?;
-    if !st.success() {
+    if !succeeded {
         return None;
     }
-    let raw = std::fs::read(out_path).ok()?;
-    let patched = inject_top_level_bar_button_items(&raw, &items, &outlets).ok()?;
-    std::fs::write(out_path, patched).ok()?;
-    eprintln!("warning: ibtool: injected {} top-level <barButtonItem> object(s) into {}", items.len(), out_path);
+    if !items.is_empty() || !navs.is_empty() {
+        let raw = std::fs::read(out_path).ok()?;
+        let patched = inject_bar_and_nav_items(&raw, &items, &navs, &outlets).ok()?;
+        std::fs::write(out_path, patched).ok()?;
+        eprintln!(
+            "warning: ibtool: injected {} <barButtonItem> and {} <navigationItem> object(s) into {}",
+            items.len(),
+            navs.len(),
+            out_path
+        );
+    } else {
+        eprintln!("warning: ibtool: stripped unresolved xib connection destination(s) for {}", out_path);
+    }
     Some(0)
 }
 
