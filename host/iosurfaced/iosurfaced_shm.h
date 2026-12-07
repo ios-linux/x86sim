@@ -23,7 +23,7 @@
 
 #define IOSURF_SHM_PATH "/private/tmp/x86sim-iosurface-shm"
 #define IOSURF_SHM_MAGIC 0x58384953u /* 'X8IS' */
-#define IOSURF_SHM_VERSION 2u
+#define IOSURF_SHM_VERSION 3u
 #define IOSURF_SHM_SLOTS 4096u
 #define IOSURF_SHM_MASK (IOSURF_SHM_SLOTS - 1u)
 #define IOSURF_MAXPLANES 20u
@@ -38,6 +38,15 @@
 #define IOSURF_VAL_INT64 2u
 #define IOSURF_VAL_BOOL 3u
 #define IOSURF_VAL_DOUBLE 4u
+#define IOSURF_VAL_DATA 5u
+
+#define IOSURF_BULK_BLOB_MAX 256u
+#define IOSURF_PROPS_MAX 4096u
+#define IOSURF_CS_MAX 4096u
+
+#define IOSURF_CACHE_ABSENT 0u
+#define IOSURF_CACHE_INLINE 1u
+#define IOSURF_CACHE_FALLBACK 2u
 
 __attribute__((unused))
 static const char* const kIosurfBulkKeys[IOSURF_BULK_COUNT + 1] = {
@@ -73,6 +82,10 @@ typedef struct {
 	uint32_t mask;
 	uint8_t kind[IOSURF_BULK_COUNT];
 	uint64_t val[IOSURF_BULK_COUNT];
+	uint16_t dataOff[IOSURF_BULK_COUNT];
+	uint16_t dataLen[IOSURF_BULK_COUNT];
+	uint16_t blobUsed;
+	uint8_t blob[IOSURF_BULK_BLOB_MAX];
 } IosurfBulkSnapshot;
 
 typedef struct {
@@ -83,10 +96,20 @@ typedef struct {
 	_Atomic uint32_t useCount;
 	_Atomic uint32_t catUse[16];
 	_Atomic uint32_t yuvMatrix;
-	_Atomic uint32_t bulkState; // 0 = empty, 1 = scalar cached, 2 = non-scalar (XPC fallback)
+	_Atomic uint32_t bulkState; // 0 = empty, 1 = inline cached, 2 = XPC fallback
 	uint32_t bulkMask;
 	uint8_t bulkKind[IOSURF_BULK_COUNT];
 	uint64_t bulkVal[IOSURF_BULK_COUNT];
+	uint16_t bulkDataOff[IOSURF_BULK_COUNT];
+	uint16_t bulkDataLen[IOSURF_BULK_COUNT];
+	uint16_t bulkBlobUsed;
+	uint8_t bulkBlob[IOSURF_BULK_BLOB_MAX];
+	_Atomic uint32_t propsState; // 0 = absent, 1 = inline IOCFSerialize bytes, 2 = XPC fallback
+	uint32_t propsLen;
+	uint8_t propsBytes[IOSURF_PROPS_MAX];
+	_Atomic uint32_t csState;    // 0 = absent (kIOReturnNotFound), 1 = inline CFData, 2 = XPC fallback
+	uint32_t csLen;
+	uint8_t csBytes[IOSURF_CS_MAX];
 	SurfaceState st;
 	PlaneState planes[IOSURF_MAXPLANES];
 } IosurfShmSlot;
@@ -150,6 +173,13 @@ static inline IosurfShmSlot* iosurf_shm_publish(
 	slot->bulkMask = 0;
 	memset(slot->bulkKind, 0, sizeof slot->bulkKind);
 	memset(slot->bulkVal, 0, sizeof slot->bulkVal);
+	memset(slot->bulkDataOff, 0, sizeof slot->bulkDataOff);
+	memset(slot->bulkDataLen, 0, sizeof slot->bulkDataLen);
+	slot->bulkBlobUsed = 0;
+	atomic_store_explicit(&slot->propsState, IOSURF_CACHE_FALLBACK, memory_order_relaxed);
+	slot->propsLen = 0;
+	atomic_store_explicit(&slot->csState, IOSURF_CACHE_ABSENT, memory_order_relaxed);
+	slot->csLen = 0;
 	atomic_store_explicit(&slot->alive, 1u, memory_order_release);
 	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
 	return slot;
@@ -167,8 +197,80 @@ static inline void iosurf_shm_set_bulk_scalar(
 	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
 	slot->bulkKind[idx] = kind;
 	slot->bulkVal[idx] = val;
+	slot->bulkDataOff[idx] = 0;
+	slot->bulkDataLen[idx] = 0;
 	slot->bulkMask |= (1u << idx);
 	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_SCALAR, memory_order_release);
+	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+}
+
+static inline void iosurf_shm_set_bulk_data(
+	IosurfShmSlot* slot,
+	uint32_t idx,
+	const void* data,
+	size_t len
+) {
+	if (!slot || idx >= IOSURF_BULK_COUNT) return;
+	if (atomic_load_explicit(&slot->bulkState, memory_order_relaxed) == IOSURF_BULK_FALLBACK) return;
+	if (len > IOSURF_BULK_BLOB_MAX || (len > 0 && !data)) {
+		uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+		atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+		atomic_store_explicit(&slot->bulkState, IOSURF_BULK_FALLBACK, memory_order_release);
+		atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+		return;
+	}
+	uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+	uint16_t off = 0;
+	if ((slot->bulkMask & (1u << idx)) && slot->bulkKind[idx] == IOSURF_VAL_DATA && len <= slot->bulkDataLen[idx]) {
+		off = slot->bulkDataOff[idx];
+	} else if ((size_t)slot->bulkBlobUsed + len <= IOSURF_BULK_BLOB_MAX) {
+		off = slot->bulkBlobUsed;
+		slot->bulkBlobUsed = (uint16_t)(slot->bulkBlobUsed + len);
+	} else {
+		atomic_store_explicit(&slot->bulkState, IOSURF_BULK_FALLBACK, memory_order_release);
+		atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+		return;
+	}
+	if (len > 0) memcpy(slot->bulkBlob + off, data, len);
+	slot->bulkKind[idx] = IOSURF_VAL_DATA;
+	slot->bulkDataOff[idx] = off;
+	slot->bulkDataLen[idx] = (uint16_t)len;
+	slot->bulkMask |= (1u << idx);
+	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_SCALAR, memory_order_release);
+	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+}
+
+static inline void iosurf_shm_set_props(IosurfShmSlot* slot, const void* data, size_t len) {
+	if (!slot) return;
+	uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+	if (data && len > 0 && len <= IOSURF_PROPS_MAX) {
+		memcpy(slot->propsBytes, data, len);
+		slot->propsLen = (uint32_t)len;
+		atomic_store_explicit(&slot->propsState, IOSURF_CACHE_INLINE, memory_order_release);
+	} else {
+		slot->propsLen = 0;
+		atomic_store_explicit(&slot->propsState, IOSURF_CACHE_FALLBACK, memory_order_release);
+	}
+	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
+}
+
+static inline void iosurf_shm_set_colorspace(IosurfShmSlot* slot, bool present, const void* data, size_t len) {
+	if (!slot) return;
+	uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+	atomic_store_explicit(&slot->seq, s0 + 1u, memory_order_release);
+	if (!present) {
+		slot->csLen = 0;
+		atomic_store_explicit(&slot->csState, IOSURF_CACHE_ABSENT, memory_order_release);
+	} else if (len <= IOSURF_CS_MAX && (len == 0 || data != NULL)) {
+		if (len > 0) memcpy(slot->csBytes, data, len);
+		slot->csLen = (uint32_t)len;
+		atomic_store_explicit(&slot->csState, IOSURF_CACHE_INLINE, memory_order_release);
+	} else {
+		slot->csLen = 0;
+		atomic_store_explicit(&slot->csState, IOSURF_CACHE_FALLBACK, memory_order_release);
+	}
 	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
 }
 
@@ -188,6 +290,11 @@ static inline void iosurf_shm_unpublish(IosurfShmSlot* slot) {
 	slot->sid = 0;
 	atomic_store_explicit(&slot->bulkState, IOSURF_BULK_EMPTY, memory_order_relaxed);
 	slot->bulkMask = 0;
+	slot->bulkBlobUsed = 0;
+	atomic_store_explicit(&slot->propsState, IOSURF_CACHE_FALLBACK, memory_order_relaxed);
+	slot->propsLen = 0;
+	atomic_store_explicit(&slot->csState, IOSURF_CACHE_ABSENT, memory_order_relaxed);
+	slot->csLen = 0;
 	atomic_store_explicit(&slot->seq, s0 + 2u, memory_order_release);
 }
 
@@ -226,14 +333,92 @@ static inline IosurfShmSlot* iosurf_shm_read_bulk(
 		IosurfBulkSnapshot b;
 		b.state = bstate;
 		b.mask = slot->bulkMask;
+		b.blobUsed = 0;
 		if (bstate == IOSURF_BULK_SCALAR && b.mask) {
 			memcpy(b.kind, slot->bulkKind, sizeof b.kind);
 			memcpy(b.val, slot->bulkVal, sizeof b.val);
+			memcpy(b.dataOff, slot->bulkDataOff, sizeof b.dataOff);
+			memcpy(b.dataLen, slot->bulkDataLen, sizeof b.dataLen);
+			uint16_t used = slot->bulkBlobUsed;
+			if (used > IOSURF_BULK_BLOB_MAX) continue;
+			b.blobUsed = used;
+			if (used > 0) memcpy(b.blob, slot->bulkBlob, used);
 		}
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&slot->seq, memory_order_acquire) == s1) {
 			if (outSt) *outSt = st;
 			*outBulk = b;
+			if (outSeq) *outSeq = s1;
+			return slot;
+		}
+	}
+	return NULL;
+}
+
+static inline IosurfShmSlot* iosurf_shm_read_props(
+	IosurfShmTable* tbl,
+	uint32_t sid,
+	SurfaceState* outSt,
+	uint8_t* outBuf,
+	size_t outCap,
+	uint32_t* outLen,
+	uint32_t* outSeq
+) {
+	if (!tbl || sid == 0 || !outBuf || !outLen) return NULL;
+	IosurfShmSlot* slot = &tbl->slots[sid & IOSURF_SHM_MASK];
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+		if (s1 & 1u) continue;
+		if (atomic_load_explicit(&slot->alive, memory_order_acquire) == 0) return NULL;
+		if (slot->sid != sid) return NULL;
+		if (atomic_load_explicit(&slot->propsState, memory_order_acquire) != IOSURF_CACHE_INLINE) return NULL;
+		uint32_t len = slot->propsLen;
+		if (len == 0 || len > IOSURF_PROPS_MAX || len > outCap) return NULL;
+		SurfaceState st = slot->st;
+		st.seed = atomic_load_explicit(&slot->seed, memory_order_acquire);
+		memcpy(outBuf, slot->propsBytes, len);
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&slot->seq, memory_order_acquire) == s1) {
+			if (outSt) *outSt = st;
+			*outLen = len;
+			if (outSeq) *outSeq = s1;
+			return slot;
+		}
+	}
+	return NULL;
+}
+
+static inline IosurfShmSlot* iosurf_shm_read_colorspace(
+	IosurfShmTable* tbl,
+	uint32_t sid,
+	SurfaceState* outSt,
+	uint32_t* outState,
+	uint8_t* outBuf,
+	size_t outCap,
+	uint32_t* outLen,
+	uint32_t* outSeq
+) {
+	if (!tbl || sid == 0 || !outState || !outLen) return NULL;
+	IosurfShmSlot* slot = &tbl->slots[sid & IOSURF_SHM_MASK];
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+		if (s1 & 1u) continue;
+		if (atomic_load_explicit(&slot->alive, memory_order_acquire) == 0) return NULL;
+		if (slot->sid != sid) return NULL;
+		uint32_t cst = atomic_load_explicit(&slot->csState, memory_order_acquire);
+		if (cst == IOSURF_CACHE_FALLBACK) return NULL;
+		uint32_t len = (cst == IOSURF_CACHE_INLINE) ? slot->csLen : 0u;
+		if (len > IOSURF_CS_MAX) continue;
+		SurfaceState st = slot->st;
+		st.seed = atomic_load_explicit(&slot->seed, memory_order_acquire);
+		if (cst == IOSURF_CACHE_INLINE && len > 0 && outBuf && len <= outCap) {
+			memcpy(outBuf, slot->csBytes, len);
+		}
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&slot->seq, memory_order_acquire) == s1) {
+			if (outSt) *outSt = st;
+			*outState = cst;
+			*outLen = len;
 			if (outSeq) *outSeq = s1;
 			return slot;
 		}

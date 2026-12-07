@@ -247,6 +247,21 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	if (gNextID == 0) gNextID = 1;
 	s->st.id = s->id;
 	s->shmSlot = iosurf_shm_publish(gShm, s->id, &s->st, s->planes, s->yuvMatrix);
+	if (s->shmSlot) {
+		CFDataRef ser = IOCFSerialize(s->values, 1);
+		if (ser) {
+			iosurf_shm_set_props(s->shmSlot, CFDataGetBytePtr(ser), (size_t)CFDataGetLength(ser));
+			CFRelease(ser);
+		} else {
+			iosurf_shm_set_props(s->shmSlot, NULL, 0);
+		}
+		CFTypeRef cs = CFDictionaryGetValue(s->values, CFSTR("IOSurfaceColorSpace"));
+		if (cs && CFGetTypeID(cs) == CFDataGetTypeID()) {
+			iosurf_shm_set_colorspace(s->shmSlot, true, CFDataGetBytePtr(cs), (size_t)CFDataGetLength(cs));
+		} else {
+			iosurf_shm_set_colorspace(s->shmSlot, false, NULL, 0);
+		}
+	}
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
 	*out = s;
 	LOG("create %u: %ux%u '%.4s' bpe %u bpr %u alloc %u planes %u%s\n", s->id, W, H, (char*)&s->st.pixelFormat,
@@ -270,6 +285,22 @@ static xpc_object_t serialize(CFTypeRef obj) {
 	xpc_object_t x = xpc_data_create(CFDataGetBytePtr(d), (size_t)CFDataGetLength(d));
 	CFRelease(d);
 	return x;
+}
+static void syncShmValues(Surf* s) {
+	if (!s || !s->shmSlot) return;
+	CFDataRef ser = IOCFSerialize(s->values, 1);
+	if (ser) {
+		iosurf_shm_set_props(s->shmSlot, CFDataGetBytePtr(ser), (size_t)CFDataGetLength(ser));
+		CFRelease(ser);
+	} else {
+		iosurf_shm_set_props(s->shmSlot, NULL, 0);
+	}
+	CFTypeRef cs = CFDictionaryGetValue(s->values, CFSTR("IOSurfaceColorSpace"));
+	if (cs && CFGetTypeID(cs) == CFDataGetTypeID()) {
+		iosurf_shm_set_colorspace(s->shmSlot, true, CFDataGetBytePtr(cs), (size_t)CFDataGetLength(cs));
+	} else {
+		iosurf_shm_set_colorspace(s->shmSlot, false, NULL, 0);
+	}
 }
 static CFTypeRef deserialize(xpc_object_t msg, const char* key) {
 	size_t len = 0;
@@ -509,6 +540,7 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			free(ks);
 		} else kr = kIOReturnBadArgument;
 		CFRelease(d);
+		if (!kr) syncShmValues(s);
 		break;
 	}
 	case 10: {  // CopyAllValues
@@ -522,10 +554,11 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			CFStringRef ks = CFStringCreateWithCString(NULL, k, kCFStringEncodingUTF8);
 			CFDictionaryRemoveValue(s->values, ks);
 			CFRelease(ks);
+			syncShmValues(s);
 		}
 		break;
 	}
-	case 12: CFDictionaryRemoveAllValues(s->values); break;
+	case 12: CFDictionaryRemoveAllValues(s->values); syncShmValues(s); break;
 	case 13:  // SetPurgeable: always non-volatile
 		LOG("purgeable %u pid %d new %llu size %u refs %d %ux%u\n", s->id, x86_xpc_connection_get_pid(peer),
 		    xpc_dictionary_get_uint64(msg, "NewState"), s->st.allocSize, s->refs, s->st.width, s->st.height);
@@ -591,6 +624,8 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 					uint64_t bits = 0;
 					memcpy(&bits, &dv, sizeof bits);
 					iosurf_shm_set_bulk_scalar(s->shmSlot, i, IOSURF_VAL_DOUBLE, bits);
+				} else if (t == XPC_TYPE_DATA) {
+					iosurf_shm_set_bulk_data(s->shmSlot, i, xpc_data_get_bytes_ptr(v), xpc_data_get_length(v));
 				} else {
 					iosurf_shm_mark_bulk_fallback(s->shmSlot);
 				}

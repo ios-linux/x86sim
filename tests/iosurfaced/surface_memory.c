@@ -78,7 +78,7 @@ static void test_iosurf_shm_control_plane(void) {
 	assert(iosurf_shm_is_alive(tbl, 42));
 	assert(!iosurf_shm_is_alive(tbl, 9999));
 
-	// Bulk attachments SHM cache: empty -> scalar -> fallback.
+	// Bulk attachments SHM cache: empty -> scalar + inline data blob -> fallback.
 	IosurfBulkSnapshot bulk = {0};
 	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == slot);
 	assert(bulk.state == IOSURF_BULK_EMPTY && bulk.mask == 0);
@@ -87,12 +87,43 @@ static void test_iosurf_shm_control_plane(void) {
 	uint64_t gbits = 0;
 	memcpy(&gbits, &gamma, sizeof gbits);
 	iosurf_shm_set_bulk_scalar(slot, 3, IOSURF_VAL_DOUBLE, gbits);
+	const uint8_t cleanAp[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+	iosurf_shm_set_bulk_data(slot, 0, cleanAp, sizeof cleanAp);
 	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == slot);
 	assert(bulk.state == IOSURF_BULK_SCALAR);
 	assert((bulk.mask & (1u << 8)) && bulk.kind[8] == IOSURF_VAL_UINT64 && bulk.val[8] == 3);
 	assert((bulk.mask & (1u << 3)) && bulk.kind[3] == IOSURF_VAL_DOUBLE && bulk.val[3] == gbits);
+	assert((bulk.mask & (1u << 0)) && bulk.kind[0] == IOSURF_VAL_DATA && bulk.dataLen[0] == sizeof cleanAp);
+	assert(memcmp(bulk.blob + bulk.dataOff[0], cleanAp, sizeof cleanAp) == 0);
+	// Overwrite same key in place without growing blobUsed.
+	uint16_t prevUsed = bulk.blobUsed;
+	const uint8_t cleanAp2[4] = {9, 10, 11, 12};
+	iosurf_shm_set_bulk_data(slot, 0, cleanAp2, sizeof cleanAp2);
+	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == slot);
+	assert(bulk.blobUsed == prevUsed && bulk.dataLen[0] == sizeof cleanAp2);
+	assert(memcmp(bulk.blob + bulk.dataOff[0], cleanAp2, sizeof cleanAp2) == 0);
 	iosurf_shm_mark_bulk_fallback(slot);
 	assert(iosurf_shm_read_bulk(tbl, 42, &snap, &bulk, &seq) == NULL);
+
+	// PropertiesDictionary (method 10) and IOSurfaceColorSpace (method 18) SHM cache.
+	uint8_t pbuf[64] = {0};
+	uint32_t plen = 0, csState = 99, csLen = 99;
+	assert(iosurf_shm_read_props(tbl, 42, &snap, pbuf, sizeof pbuf, &plen, &seq) == NULL);
+	const uint8_t sampleProps[10] = {0xd3, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+	iosurf_shm_set_props(slot, sampleProps, sizeof sampleProps);
+	assert(iosurf_shm_read_props(tbl, 42, &snap, pbuf, sizeof pbuf, &plen, &seq) == slot);
+	assert(plen == sizeof sampleProps && memcmp(pbuf, sampleProps, sizeof sampleProps) == 0);
+	iosurf_shm_set_props(slot, NULL, 0);
+	assert(iosurf_shm_read_props(tbl, 42, &snap, pbuf, sizeof pbuf, &plen, &seq) == NULL);
+
+	assert(iosurf_shm_read_colorspace(tbl, 42, &snap, &csState, pbuf, sizeof pbuf, &csLen, &seq) == slot);
+	assert(csState == IOSURF_CACHE_ABSENT && csLen == 0);
+	const uint8_t sampleIcc[12] = {'s', 'R', 'G', 'B', 0, 1, 2, 3, 4, 5, 6, 7};
+	iosurf_shm_set_colorspace(slot, true, sampleIcc, sizeof sampleIcc);
+	assert(iosurf_shm_read_colorspace(tbl, 42, &snap, &csState, pbuf, sizeof pbuf, &csLen, &seq) == slot);
+	assert(csState == IOSURF_CACHE_INLINE && csLen == sizeof sampleIcc && memcmp(pbuf, sampleIcc, sizeof sampleIcc) == 0);
+	iosurf_shm_set_colorspace(slot, true, sampleIcc, IOSURF_CS_MAX + 1u);
+	assert(iosurf_shm_read_colorspace(tbl, 42, &snap, &csState, pbuf, sizeof pbuf, &csLen, &seq) == NULL);
 
 	SurfaceState st2 = st;
 	st2.id = 42 + IOSURF_SHM_SLOTS;

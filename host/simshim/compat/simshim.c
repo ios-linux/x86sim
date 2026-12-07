@@ -1214,8 +1214,8 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 		return NULL;
 	uint64_t method = xpc_dictionary_get_uint64(msg, "Method");
 	switch (method) {
-	case 4: case 5: case 6: case 7: case 8: case 13:
-	case 15: case 16: case 17: case 19: case 21:
+	case 4: case 5: case 6: case 7: case 8: case 10: case 13:
+	case 15: case 16: case 17: case 18: case 19: case 21:
 	case 22: case 23: case 24: case 25: case 26:
 		break;
 	default:
@@ -1245,10 +1245,11 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 						break;
 					}
 				}
-				for (int poll = 0; !ready && poll < 100; poll++) {
+				for (int poll = 0; !ready && poll < 120; poll++) {
 					if (!iosurf_shm_is_alive(tbl, sid))
 						return NULL;
-					usleep(500);
+					useconds_t delay_us = poll < 8 ? 50u : (poll < 24 ? 150u : 500u);
+					usleep(delay_us);
 					if (atomic_load_explicit(&pend[idx], memory_order_acquire) == 0) {
 						ready = true;
 						break;
@@ -1258,6 +1259,50 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 					return NULL;
 			}
 		}
+	}
+	if (method == 10) {
+		SurfaceState st;
+		uint8_t propsBuf[IOSURF_PROPS_MAX];
+		uint32_t propsLen = 0, seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_props(tbl, sid, &st, propsBuf, sizeof propsBuf, &propsLen, &seq);
+		if (!slot)
+			return NULL;
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply)
+			return NULL;
+		xpc_dictionary_set_data(reply, "PropertiesDictionary", propsBuf, propsLen);
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+		return reply;
+	}
+	if (method == 18) {
+		const char* propKey = xpc_dictionary_get_string(msg, "PropertyKey");
+		if (!propKey || strcmp(propKey, "IOSurfaceColorSpace") != 0)
+			return NULL;
+		uint64_t cap = xpc_dictionary_get_uint64(msg, "BufferSize");
+		SurfaceState st;
+		uint8_t csBuf[IOSURF_CS_MAX];
+		uint32_t csState = 0, csLen = 0, seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_colorspace(tbl, sid, &st, &csState, csBuf, sizeof csBuf, &csLen, &seq);
+		if (!slot)
+			return NULL;
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply)
+			return NULL;
+		uint64_t kr = 0;
+		if (csState == IOSURF_CACHE_ABSENT) {
+			kr = 0xE00002F0u; // kIOReturnNotFound
+		} else {
+			xpc_dictionary_set_uint64(reply, "BufferSize", csLen);
+			if (csLen > cap) {
+				kr = 0xE00002C3u; // kIOReturnNoSpace
+			} else {
+				xpc_dictionary_set_data(reply, "Buffer", csBuf, csLen);
+			}
+		}
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", kr);
+		return reply;
 	}
 	if (method == 21) {
 		SurfaceState st;
@@ -1290,6 +1335,11 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 					xpc_dictionary_set_double(reply, key, dv);
 					break;
 				}
+				case IOSURF_VAL_DATA:
+					if ((uint32_t)bulk.dataOff[i] + (uint32_t)bulk.dataLen[i] <= bulk.blobUsed) {
+						xpc_dictionary_set_data(reply, key, bulk.blob + bulk.dataOff[i], bulk.dataLen[i]);
+					}
+					break;
 				default:
 					break;
 				}
