@@ -1057,7 +1057,13 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
             sim.put("X86SIM_DIRECT_VKMTL", direct.to_string());
             sim.put("X86SIM_VKMTL_DYLIB", dylib);
             sim.put("X86SIM_MTLVK_SOCKET", socket);
-            for k in ["X86SIM_VKMTL_LOG", "X86SIM_METAL_PROFILE", "X86SIM_VKMTL_PRESENT_ON_COMPLETE"] {
+            for k in [
+                "X86SIM_VKMTL_LOG",
+                "X86SIM_METAL_PROFILE",
+                "X86SIM_VKMTL_PRESENT_ON_COMPLETE",
+                "X86SIM_VKMTL_PROBE_CAPS",
+                "X86SIM_VKMTL_SIM_CAPS",
+            ] {
                 if let Some(v) = env.val(k) {
                     sim.put(k, v.to_string());
                 }
