@@ -667,3 +667,40 @@ fn nested_stackview_compiles_without_list_idx_crash() {
     let arch = Archive::parse(&raw).unwrap();
     assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIStackView").count(), 2);
 }
+
+#[test]
+fn scroll_view_subview_with_layout_guides_compiles_natively() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="60"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <scrollView clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="scaleToFill" showsHorizontalScrollIndicator="NO" showsVerticalScrollIndicator="NO" translatesAutoresizingMaskIntoConstraints="NO" id="scr-1">
+                    <rect key="frame" x="0.0" y="0.0" width="320" height="60"/>
+                    <subviews>
+                        <stackView opaque="NO" contentMode="scaleToFill" axis="horizontal" translatesAutoresizingMaskIntoConstraints="NO" id="stk-1">
+                            <rect key="frame" x="0.0" y="0.0" width="320" height="60"/>
+                        </stackView>
+                    </subviews>
+                    <constraints>
+                        <constraint firstItem="stk-1" firstAttribute="leading" secondItem="clg-1" secondAttribute="leading" id="c-1"/>
+                        <constraint firstItem="stk-1" firstAttribute="height" secondItem="flg-1" secondAttribute="height" id="c-2"/>
+                    </constraints>
+                    <viewLayoutGuide key="contentLayoutGuide" id="clg-1"/>
+                    <viewLayoutGuide key="frameLayoutGuide" id="flg-1"/>
+                </scrollView>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-scrollview-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let raw = compile_xib(&ctx(None), tmp.to_str().unwrap()).expect("scrollView subview should compile natively");
+    let _ = std::fs::remove_file(&tmp);
+    let arch = Archive::parse(&raw).unwrap();
+    assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIScrollView").count(), 1);
+}

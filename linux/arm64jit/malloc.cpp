@@ -384,28 +384,35 @@ void native_malloc_install() {
         return 0;
     };
     int fast = 0;
-    auto patch = [&](u64 addr, const std::string &name, Handler h) {
-        const uint32_t *fc = nullptr; size_t fn = 0;
-        if (g_fast_malloc) {
-            if (h == h_malloc || h == ht_malloc) { fc = kFastMalloc; fn = sizeof kFastMalloc / 4; }
-            else if (h == h_calloc || h == ht_calloc) { fc = kFastCalloc; fn = sizeof kFastCalloc / 4; }
-            else if (h == h_free) { fc = kFastFree; fn = sizeof kFastFree / 4; }
-            else if (h == hz_free) { fc = kFastZoneFree; fn = sizeof kFastZoneFree / 4; }
-            else if (h == hz_malloc || h == hz_type_malloc) { fc = kFastZoneMalloc; fn = sizeof kFastZoneMalloc / 4; }
-            else if (h == hz_calloc || h == hz_type_calloc) { fc = kFastZoneCalloc; fn = sizeof kFastZoneCalloc / 4; }
-            else if (h == h_default_zone) { fc = kFastDefaultZone; fn = sizeof kFastDefaultZone / 4; }
-            else if (h == h_good_size) { fc = kFastGoodSize; fn = sizeof kFastGoodSize / 4; }
-            else if (h == h_size) { fc = kFastMallocSize; fn = sizeof kFastMallocSize / 4; }
-            if (fc && std::find(starts.begin(), starts.end(), addr) == starts.end()) fc = nullptr;
-        }
+    auto fast_code = [&](Handler h) -> std::pair<const uint32_t *, size_t> {
+        if (!g_fast_malloc) return {nullptr, 0};
+        if (h == h_malloc || h == ht_malloc) return {kFastMalloc, sizeof kFastMalloc / 4};
+        if (h == h_calloc || h == ht_calloc) return {kFastCalloc, sizeof kFastCalloc / 4};
+        if (h == h_free) return {kFastFree, sizeof kFastFree / 4};
+        if (h == hz_free || h == ht_zone_free) return {kFastZoneFree, sizeof kFastZoneFree / 4};
+        if (h == hz_malloc || h == hz_type_malloc) return {kFastZoneMalloc, sizeof kFastZoneMalloc / 4};
+        if (h == hz_calloc || h == hz_type_calloc) return {kFastZoneCalloc, sizeof kFastZoneCalloc / 4};
+        if (h == h_default_zone) return {kFastDefaultZone, sizeof kFastDefaultZone / 4};
+        if (h == h_good_size) return {kFastGoodSize, sizeof kFastGoodSize / 4};
+        if (h == h_size) return {kFastMallocSize, sizeof kFastMallocSize / 4};
+        return {nullptr, 0};
+    };
+    auto patch = [&](u64 addr, const std::string &name, Handler h, bool branch_only) -> bool {
+        auto [fc, fn] = fast_code(h);
+        if (fc && !branch_only && std::find(starts.begin(), starts.end(), addr) == starts.end()) fc = nullptr;
         u64 at = addr;  // where the fast path goes
         if (fc) {
-            auto nx = std::upper_bound(starts.begin(), starts.end(), addr);
-            if (nx == starts.end() || *nx - addr < fn * 4) {
+            bool need_pool = branch_only;
+            if (!need_pool) {
+                auto nx = std::upper_bound(starts.begin(), starts.end(), addr);
+                need_pool = nx == starts.end() || *nx - addr < fn * 4;
+            }
+            if (need_pool) {
                 at = pool_take(fn * 4);
                 if (!at || (int64_t)(at - addr) >= (128 << 20) || (int64_t)(addr - at) > (128 << 20)) { at = addr; fc = nullptr; }
             }
         }
+        if (branch_only && (!fc || at == addr)) return false;
         if (fc && at != addr) {  // the fast path in dead space, a branch to it here
             u64 page = at & ~0xfffull, len = ((at + fn * 4 + 0xfff) & ~0xfffull) - page;
             std::lock_guard g(g_text_patch_mu);
@@ -419,7 +426,7 @@ void native_malloc_install() {
             mprotect((void *)page2, len2, PROT_READ | PROT_EXEC);
             fast++;
             patched++;
-            return;
+            return true;
         }
         const size_t bytes = fc ? fn * 4 : 8;
         u64 page = addr & ~0xfffull, len = ((addr + bytes + 0xfff) & ~0xfffull) - page;
@@ -434,6 +441,7 @@ void native_malloc_install() {
         }
         mprotect((void *)page, len, PROT_READ | PROT_EXEC);
         patched++;
+        return true;
     };
     for (auto it = text.begin(); it != text.end(); ++it) {
         auto [addr, name] = *it;
@@ -441,11 +449,13 @@ void native_malloc_install() {
         Handler fn = h == handlers().end() ? h_unknown : h->second;
         if (h == handlers().end()) unknown++;
         // A function whose first instruction is "b target" is a tail call and may be only 4 bytes long (vfree, free,
-        // realloc, malloc_type_free, ...): an 8-byte stub would overwrite the next function. Exported targets are
-        // patched anyway; an internal target gets this export's handler.
+        // realloc, malloc_type_free, ...): an 8-byte stub would overwrite the next function. When the handler has a
+        // guest fast path we can safely overwrite just that 4-byte `b` with `b pool_entry`; otherwise patch an internal
+        // tail-call target.
         uint32_t ins = *(uint32_t *)addr;
         if (ins == 0xD65F03C0u) continue;  // "ret": nothing to replace
-        if ((ins & 0xFC000000u) != 0x14000000u) { patch(addr, name, fn); continue; }
+        if ((ins & 0xFC000000u) != 0x14000000u) { patch(addr, name, fn, false); continue; }
+        if (patch(addr, name, fn, true)) continue;
         u64 target = addr + (u64)((int64_t)((int32_t)(ins << 6) >> 6) * 4);
         if (text.count(target)) continue;
         if (auto t = targets.find(target); t != targets.end()) {
@@ -453,7 +463,7 @@ void native_malloc_install() {
             continue;
         }
         targets[target] = fn;
-        patch(target, name + " (target)", fn);
+        patch(target, name + " (target)", fn, false);
     }
     if (getenv("X86SIM_A64_STATS")) logf("native malloc: %d libsystem_malloc exports patched (%d without a handler, %d with a guest fast path)", patched, unknown, fast);
 }

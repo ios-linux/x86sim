@@ -383,6 +383,7 @@ fn font_new(b: &mut B, fd: &El, where_: &str) -> R<usize> {
 fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
     let a = match shape {
         "view" => "key contentMode id opaque clipsSubviews multipleTouchEnabled autoresizesSubviews translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider preservesSuperviewLayoutMargins insetsLayoutMarginsFromSafeArea tag userLabel hidden userInteractionEnabled placeholderIntrinsicWidth placeholderIntrinsicHeight horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority ambiguous misplaced semanticContentAttribute",
+        "scrollView" => "key contentMode id opaque clipsSubviews multipleTouchEnabled autoresizesSubviews translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider preservesSuperviewLayoutMargins insetsLayoutMarginsFromSafeArea tag userLabel hidden userInteractionEnabled placeholderIntrinsicWidth placeholderIntrinsicHeight horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority ambiguous misplaced semanticContentAttribute scrollEnabled showsHorizontalScrollIndicator showsVerticalScrollIndicator bounces alwaysBounceVertical alwaysBounceHorizontal pagingEnabled directionalLockEnabled delaysContentTouches canCancelContentTouches bouncesZoom keyboardDismissMode contentInsetAdjustmentBehavior indicatorStyle minimumZoomScale maximumZoomScale decelerationRate",
         "label" => "contentMode id opaque userInteractionEnabled text textAlignment horizontalHuggingPriority verticalHuggingPriority translatesAutoresizingMaskIntoConstraints lineBreakMode baselineAdjustment adjustsFontSizeToFit adjustsFontForContentSizeCategory numberOfLines minimumScaleFactor adjustsLetterSpacingToFitWidth preferredMaxLayoutWidth horizontalCompressionResistancePriority verticalCompressionResistancePriority ambiguous customClass customModule customModuleProvider userLabel clipsSubviews minimumFontSize",
         "placeholder" => "placeholderIdentifier id userLabel customClass customModule customModuleProvider",
         "tableViewCell" => "clipsSubviews contentMode preservesSuperviewLayoutMargins selectionStyle accessoryType indentationWidth reuseIdentifier textLabel detailTextLabel style id customClass customModule customModuleProvider",
@@ -407,6 +408,7 @@ fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
 fn allowed_subs(shape: &str) -> &'static [&'static str] {
     match shape {
         "view" => &["frame", "autoresizingMask", "backgroundColor", "tintColor", "canvasLocation", "viewLayoutGuide", "subviews", "constraints", "userDefinedRuntimeAttributes", "connections"],
+        "scrollView" => &["frame", "autoresizingMask", "backgroundColor", "tintColor", "canvasLocation", "viewLayoutGuide", "subviews", "constraints", "userDefinedRuntimeAttributes", "connections", "inset"],
         "switch" => &["frame", "autoresizingMask", "onTintColor", "connections"],
         "slider" => &["frame", "autoresizingMask", "thumbTintColor", "connections", "constraints"],
         "label" => &["frame", "fontDescription", "highlightedColor", "textColor", "canvasLocation", "userDefinedRuntimeAttributes", "constraints", "connections"],
@@ -507,8 +509,10 @@ pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a R
     if mode != "scaleToFill" {
         refuse!("<view> contentMode={} not supported ({where_})", repr_str(mode));
     }
+    let is_scroll = el.tag == "scrollView";
+    let base_cls = if is_scroll { "UIScrollView" } else { "UIView" };
     let cls = swift_class(&b.ctx, el);
-    let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { "UIView" });
+    let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { base_cls });
     add_frame(b, o, el)?;
     let cons_el = el.find("constraints");
     let subs_el = el.find("subviews");
@@ -546,6 +550,13 @@ pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a R
         b.add_ref(o, "UITintColor", c);
     }
     set_id(id_map, el, o);
+    if is_scroll {
+        for g in el.findall("viewLayoutGuide") {
+            if let Some(gid) = g.get("id").filter(|id| !id.is_empty()) {
+                id_map.insert(gid.to_string(), o);
+            }
+        }
+    }
     // a subview stores UIViewDoesNotTranslateAutoresizingMaskIntoConstraints only when it is in the constraint system
     let referenced = constraint_items(el);
     let (mut kids, mut groups, mut outlets, mut events, mut pairs, mut deferred) = (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -608,9 +619,35 @@ pub fn build_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a R
     decode.extend(own);
     groups.into_iter().chain(deferred).for_each(|g| decode.extend(g));
     view_tail(b, o);
+    if is_scroll {
+        b.add_i8(o, "UIScrollViewIndicatorInsetAdjustmentBehavior", 1);
+        b.add_bool(o, "UIBouncesZoom", el.get("bouncesZoom") == Some("NO"));
+        if el.get("scrollEnabled") == Some("NO") {
+            b.add_bool(o, "UIScrollDisabled", false);
+        }
+        if el.get("showsHorizontalScrollIndicator") == Some("NO") {
+            b.add_bool(o, "UIShowsHorizontalScrollIndicator", true);
+        }
+        if el.get("showsVerticalScrollIndicator") == Some("NO") {
+            b.add_bool(o, "UIShowsVerticalScrollIndicator", true);
+        }
+        if el.get("bounces") == Some("NO") {
+            b.add_bool(o, "UIBounces", true);
+        }
+        if el.get("alwaysBounceVertical") == Some("YES") {
+            b.add_bool(o, "UIAlwaysBounceVertical", false);
+        }
+        if el.get("alwaysBounceHorizontal") == Some("YES") {
+            b.add_bool(o, "UIAlwaysBounceHorizontal", false);
+        }
+        if el.get("pagingEnabled") == Some("YES") {
+            b.add_bool(o, "UIPagingEnabled", false);
+        }
+        b.add_i8(o, "UIScrollViewContentInsetAdjustmentBehavior", 0);
+    }
     if let Some(cls) = cls {
         b.add_str(o, "UIClassName", &cls);
-        b.add_str(o, "UIOriginalClassName", "UIView");
+        b.add_str(o, "UIOriginalClassName", base_cls);
     }
     if let Some(conns) = el.find("connections") {
         for oc in conns.findall("outlet") {
@@ -639,7 +676,7 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
         "stackView" => k = build_stack_view(b, el, where_, res, id_map)?,
         "textField" => (k.obj, k.groups, k.outlets, k.events) = build_text_field(b, el, where_, id_map, in_cons)?,
         "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, id_map, in_cons)?,
-        "view" => {
+        "view" | "scrollView" => {
             let (o, decode, outlets, events, pairs) = build_view(b, el, where_, res, false, id_map)?;
             // its decode list (grandkids, its constraints...) lands after this view's own group
             set_id(id_map, el, o);
@@ -833,7 +870,7 @@ fn content_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res
                 events.extend(ev);
             }
             "slider" => kids.push(build_slider(b, child, where_, id_map, res)?),
-            "imageView" | "stackView" | "textField" | "button" | "view" => {
+            "imageView" | "stackView" | "textField" | "button" | "view" | "scrollView" => {
                 let k = build_subview(b, child, where_, res, id_map, &referenced)?;
                 kids.push(k.obj);
                 tail.extend(k.groups);
@@ -1959,7 +1996,7 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
             refuse!("{path}: multiple top-level objects are not supported");
         }
         match el.tag.as_str() {
-            "view" => {
+            "view" | "scrollView" => {
                 let (o, decode, ol, ev, pr) = build_view(&mut b, el, &w, Some(&res), true, &mut root_ids)?;
                 main = Some((o, decode));
                 outlets = ol;

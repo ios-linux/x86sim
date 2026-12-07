@@ -2767,9 +2767,9 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (uint64_t)registryID { return _registryID; }
 - (NSUInteger)featureProfile { return _profile; }
 - (BOOL)isLowPower { return NO; }
-- (BOOL)isHeadless { return YES; }
+- (BOOL)isHeadless { return _simCaps ? NO : YES; }
 - (BOOL)isRemovable { return NO; }
-- (BOOL)hasUnifiedMemory { return _unified; }
+- (BOOL)hasUnifiedMemory { return _simCaps ? NO : _unified; }
 - (uint64_t)recommendedMaxWorkingSetSize { return _workingSet; }
 - (NSUInteger)maxBufferLength { return _maxBufferLength; }
 - (NSUInteger)currentAllocatedSize { return 0; }
@@ -2779,7 +2779,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerIndex { return 0; }
 - (uint32_t)peerCount { return 0; }
-- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+- (MTLSize)maxThreadsPerThreadgroup { return _simCaps ? MTLSizeMake(512, 512, 64) : MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 // per-stage binding-table sizes (MetalSerializer checks encoder ranges against them)
 - (NSUInteger)maxComputeBuffers { return 31; }
@@ -2804,7 +2804,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	return a;
 }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 1024; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return _simCaps ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2; }
 // Platforms 2: heaps and argument encoders from reflection (see VKMTLHeap / VKMTLArgumentEncoder)
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)d {
 	VKMTLHeap* h = [[VKMTLHeap alloc] init];
@@ -2824,14 +2824,14 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 	if (![layout isKindOfClass:[VKMTLArgumentLayout class]]) { VKLOG("newArgumentEncoderWithLayout: not our layout (%s)", object_getClassName(layout)); return nil; }
 	return (id<MTLArgumentEncoder>)[[VKMTLArgumentEncoder alloc] initWithLayout:layout];
 }
-- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return _simCaps ? MTLReadWriteTextureTierNone : MTLReadWriteTextureTier2; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)supports32BitFloatFiltering { return YES; }
-- (BOOL)supports32BitMSAA { return YES; }
-- (BOOL)supportsBCTextureCompression { return YES; }
+- (BOOL)supports32BitFloatFiltering { return !_simCaps; }
+- (BOOL)supports32BitMSAA { return !_simCaps; }
+- (BOOL)supportsBCTextureCompression { return !_simCaps; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsQueryTextureLOD { return !_simCaps; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
@@ -2841,7 +2841,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 // set*GlobalConstantsBase/Size: were removed; getters for *GlobalConstants* still exist on the client and
 // fall through forwardInvocation (nil/0). These stubs avoid unimplemented spam and match Common3/Mac2.
 - (BOOL)supportsPVRTC { return NO; }
-- (BOOL)supportsRGBTextureBuffers { return YES; }
+- (BOOL)supportsRGBTextureBuffers { return !_simCaps; }
 - (BOOL)supportsTextureMultifetch { return NO; }
 - (BOOL)supportsMXUNarrowTileSizes { return NO; }
 - (BOOL)supportsMXU { return NO; }
@@ -2853,6 +2853,7 @@ static NSUInteger vk_arg_offset(MTLStructType* st, NSUInteger idx, NSUInteger ba
 - (BOOL)supportsSIMDGroup { return NO; }
 - (BOOL)supportsSIMDShuffleAndFill { return NO; }
 - (BOOL)supportsSIMDReduction { return NO; }
+- (BOOL)supportsLossyCompression { return NO; }
 - (void)useInternalResidencySet:(id)set { (void)set; }
 - (void)useInternalResidencySets:(const id*)sets count:(NSUInteger)count { (void)sets; (void)count; }
 - (id)genericAddressSpaceDispatchInfo { return nil; }
@@ -3213,6 +3214,11 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	if (refl) *refl = nil;
 	return [self vkComputeWithFunction:f maxTotal:0 multiple:NO icb:NO label:nil error:error];
 }
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d error:(NSError**)error {
+	return [self vkComputeWithFunction:d.computeFunction maxTotal:d.maxTotalThreadsPerThreadgroup
+		multiple:d.threadGroupSizeIsMultipleOfThreadExecutionWidth icb:d.supportIndirectCommandBuffers stageInput:d.stageInputDescriptor
+		label:d.label error:error];
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d options:(MTLPipelineOption)o
 	reflection:(MTLAutoreleasedComputePipelineReflection*)refl error:(NSError**)error {
 	(void)o;
@@ -3220,6 +3226,30 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	return [self vkComputeWithFunction:d.computeFunction maxTotal:d.maxTotalThreadsPerThreadgroup
 		multiple:d.threadGroupSizeIsMultipleOfThreadExecutionWidth icb:d.supportIndirectCommandBuffers stageInput:d.stageInputDescriptor
 		label:d.label error:error];
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f completionHandler:(MTLNewComputePipelineStateCompletionHandler)h {
+	NSError* e = nil;
+	id<MTLComputePipelineState> p = [self vkComputeWithFunction:f maxTotal:0 multiple:NO icb:NO label:nil error:&e];
+	h(p, e);
+	[p release];
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
+	completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)h {
+	(void)o;
+	NSError* e = nil;
+	id<MTLComputePipelineState> p = [self vkComputeWithFunction:f maxTotal:0 multiple:NO icb:NO label:nil error:&e];
+	h(p, nil, e);
+	[p release];
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d options:(MTLPipelineOption)o
+	completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)h {
+	(void)o;
+	NSError* e = nil;
+	id<MTLComputePipelineState> p = [self vkComputeWithFunction:d.computeFunction maxTotal:d.maxTotalThreadsPerThreadgroup
+		multiple:d.threadGroupSizeIsMultipleOfThreadExecutionWidth icb:d.supportIndirectCommandBuffers stageInput:d.stageInputDescriptor
+		label:d.label error:&e];
+	h(p, nil, e);
+	[p release];
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor*)d {
 	vkmtl_samplerdesc sd = { (uint32_t)d.minFilter, (uint32_t)d.magFilter, (uint32_t)d.mipFilter, (uint32_t)d.sAddressMode,

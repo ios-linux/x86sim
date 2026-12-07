@@ -798,19 +798,91 @@ pub(crate) fn synthesize_missing_package_product_dependencies(text: &str) -> Opt
     applied.then_some(out)
 }
 
+/// Neutralizes macOS-only Firebase Crashlytics dSYM upload script phases (`Crashlytics/run` or
+/// `Crashlytics/upload-symbols`, which invoke a Darwin Mach-O binary on Linux) with a warning-only
+/// script during the build; `PbxprojPkgDepGuard` restores the exact original bytes on drop.
+pub(crate) fn skip_macos_crashlytics_script_phases(text: &str) -> Option<String> {
+    let doc = match crate::dev::pbxproj::parse(text).ok()? {
+        plist::Value::Dictionary(d) => d,
+        _ => return None,
+    };
+    let pbx = crate::dev::pbxproj::Pbxproj { doc };
+    let mut phase_ids: Vec<String> = Vec::new();
+    for (pid, phase) in pbx.of_isa("PBXShellScriptBuildPhase") {
+        let Some(script) = crate::dev::pbxproj::str(phase, "shellScript") else {
+            continue;
+        };
+        if script.contains("Crashlytics/run") || script.contains("Crashlytics/upload-symbols") {
+            phase_ids.push(pid.to_string());
+        }
+    }
+    if phase_ids.is_empty() {
+        return None;
+    }
+    let mut out = text.to_string();
+    let mut applied = false;
+    let field_re = Regex::new(r"shellScript\s*=\s*").ok()?;
+    for pid in phase_ids {
+        let Some((start, end)) = find_pbx_object_span(&out, &pid) else {
+            continue;
+        };
+        let block = &out[start..end];
+        let Some(m) = field_re.find(block) else {
+            continue;
+        };
+        let val_start = start + m.end();
+        let bytes = out.as_bytes();
+        let mut i = val_start;
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+        }
+        let replacement = "\"echo \\\"warning: x86sim xcodebuild: skipping macOS-only Crashlytics dSYM upload script phase on Linux\\\"\\n\"";
+        out.replace_range(val_start..i, replacement);
+        applied = true;
+    }
+    applied.then_some(out)
+}
+
 fn stage_missing_package_product_dependencies(project_files: &[PathBuf]) -> PbxprojPkgDepGuard {
     let mut saved = Vec::new();
     for path in project_files {
         let Ok(orig) = std::fs::read(path) else { continue };
         let Ok(text) = std::str::from_utf8(&orig) else { continue };
-        if let Some(patched) = synthesize_missing_package_product_dependencies(text) {
-            if std::fs::write(path, patched.as_bytes()).is_ok() {
-                say(&format!(
-                    "synthesizing missing packageProductDependencies from Frameworks productRef entries in {} (restored after build)",
-                    path.display()
-                ));
-                saved.push((path.clone(), orig));
-            }
+        let mut current = text.to_string();
+        let mut changed = false;
+        if let Some(patched) = synthesize_missing_package_product_dependencies(&current) {
+            say(&format!(
+                "synthesizing missing packageProductDependencies from Frameworks productRef entries in {} (restored after build)",
+                path.display()
+            ));
+            current = patched;
+            changed = true;
+        }
+        if let Some(patched) = skip_macos_crashlytics_script_phases(&current) {
+            say(&format!(
+                "skipping macOS-only Crashlytics dSYM upload script phase(s) in {} (restored after build)",
+                path.display()
+            ));
+            current = patched;
+            changed = true;
+        }
+        if changed && std::fs::write(path, current.as_bytes()).is_ok() {
+            saved.push((path.clone(), orig));
         }
     }
     PbxprojPkgDepGuard(saved)
@@ -894,5 +966,40 @@ mod tests {
         assert_eq!(deps, vec!["PD0001", "PD0002"]);
         // Idempotent on second pass.
         assert!(synthesize_missing_package_product_dependencies(&patched).is_none());
+    }
+
+    #[test]
+    fn skips_macos_crashlytics_script_phases_preserving_valid_pbxproj() {
+        let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objects = {
+		SH0001 /* Crashlytics dSYM Upload */ = {
+			isa = PBXShellScriptBuildPhase;
+			name = "Crashlytics dSYM Upload";
+			shellPath = /bin/sh;
+			shellScript = "\"${BUILD_DIR%/Build/*}/SourcePackages/checkouts/firebase-ios-sdk/Crashlytics/run\"\n";
+		};
+		SH0002 /* Other Script */ = {
+			isa = PBXShellScriptBuildPhase;
+			name = "Other Script";
+			shellPath = /bin/sh;
+			shellScript = "echo ok\n";
+		};
+	};
+}
+"#;
+        let patched = skip_macos_crashlytics_script_phases(pbx).expect("should neutralize Crashlytics phase");
+        assert!(!patched.contains("Crashlytics/run"));
+        assert!(patched.contains("echo ok"));
+        let doc = match crate::dev::pbxproj::parse(&patched).expect("valid pbxproj") {
+            plist::Value::Dictionary(d) => d,
+            _ => panic!("expected dictionary"),
+        };
+        let parsed = crate::dev::pbxproj::Pbxproj { doc };
+        let sh1 = parsed.object("SH0001").expect("SH0001 exists");
+        assert!(crate::dev::pbxproj::str(sh1, "shellScript").unwrap().contains("skipping macOS-only Crashlytics"));
+        // Idempotent on second pass.
+        assert!(skip_macos_crashlytics_script_phases(&patched).is_none());
     }
 }
