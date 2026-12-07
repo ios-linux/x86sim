@@ -32,10 +32,12 @@ use std::time::{Duration, Instant};
 
 pub mod build;
 pub mod convert;
+pub mod darwin_exec;
 pub mod device;
 pub mod flutter;
 pub mod ib;
 pub mod intentbuilder;
+pub mod metal;
 pub mod momc;
 pub mod nosdk;
 pub mod pbxproj;

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// The steps `x86sim dev setup` (and --bg, MCP dev_setup, the hub) runs
-pub const STEPS: &[&str] = &["all", "swift", "toolchain", "sdk", "repair", "verify", "lldb", "cocoapods", "swiftbuild", "carthage", "xcodegen", "tuist", "rust", "dotnet", "flutter", "xcode"];
+pub const STEPS: &[&str] = &["all", "swift", "toolchain", "sdk", "repair", "verify", "lldb", "cocoapods", "swiftbuild", "metal", "carthage", "xcodegen", "tuist", "rust", "dotnet", "flutter", "xcode"];
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Job {
@@ -41,6 +41,7 @@ fn job_steps(kind: &str) -> &'static [&'static str] {
         "lldb" => &["== swift lldb: /", "== swift lldb: download", "== swift lldb: unpack", "== swift lldb: toolchain view"],
         "cocoapods" => &["== cocoapods", "== Ruby", "== CocoaPods"],
         "swiftbuild" => &["== swiftbuild", "== download sweetpad"],
+        "metal" => &["== metal: query gdmf", "== metal: download", "== metal: decrypt AEA", "== metal: extract compiler binaries", "== metal: build libmetalshim.dylib"],
         "rust" => &["rust: rustup target add"],
         "flutter" => &["== 1. Flutter's iOS engine", "== 2. Dart SDK source", "== 3. gen_snapshot", "== 4. Put it"],
         "dotnet" => &["[dotnet] .NET SDK", "[dotnet] mono toolchain", "[dotnet] dotnet workload install", "[dotnet] startup hook", "[dotnet] Xcode.app"],

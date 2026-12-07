@@ -95,6 +95,9 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "ibtool", places: &[Place::SdkPlatforms], run: super::ib::run },
     Tool { name: "momc", places: &[Place::SdkPlatforms], run: super::momc::run },
     Tool { name: "xcstringstool", places: &[Place::SdkPlatforms], run: super::xcstrings::run },
+    Tool { name: "metal", places: &[Place::Bin, Place::SdkDeveloper, Place::SdkPlatforms], run: super::metal::run_metal },
+    Tool { name: "metallib", places: &[Place::Bin, Place::SdkDeveloper, Place::SdkPlatforms], run: super::metal::run_metallib },
+    Tool { name: "darwin-exec", places: &[Place::Bin], run: super::darwin_exec::run },
 ];
 
 /// A tool's arguments as text

@@ -232,10 +232,28 @@ pub fn explicit_targets(app: Option<&str>, bundles: &[String], runner: Option<&s
 
 /// Xcode's <name>.platform (holding Developer/Library/Frameworks/XCTest.framework)
 pub fn find_platform(name: &str, given: Option<&str>) -> Result<PathBuf> {
-    let xtool = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms");
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let xdg_bundle = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms"));
+    let xtool_root = std::env::var_os("XTOOL_SDK_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("Developer/Platforms"));
     let env = std::env::var("X86SIM_XCTEST_PLATFORMS").ok();
-    let cands: Vec<PathBuf> =
-        [given.map(PathBuf::from), env.map(PathBuf::from), Some(crate::aot::repo_root().join("sdks")), Some(xtool)].into_iter().flatten().filter(|c| !c.as_os_str().is_empty()).collect();
+    let cands: Vec<PathBuf> = [
+        given.map(PathBuf::from),
+        env.map(PathBuf::from),
+        xtool_root,
+        xdg_bundle,
+        Some(crate::dev::sdk_bundle().join("Developer/Platforms")),
+        Some(crate::aot::repo_root().join("sdks")),
+        Some(home.join(".config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms")),
+        Some(home.join(".swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|c| !c.as_os_str().is_empty())
+    .collect();
     for c in cands {
         for p in [c.join(format!("{name}.platform")), c.clone()] {
             if p.join("Developer/Library/Frameworks/XCTest.framework").is_dir() {
