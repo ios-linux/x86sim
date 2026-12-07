@@ -203,6 +203,16 @@ constexpr u32 kAstcSvc = 0xfff0;
 constexpr u32 kLzfseSvcA = 0xffef, kLzfseSvcB = 0xffee;
 // "svc #0xffed".."#0xffea": compression_stream_init / _reinit / _process / _destroy (lzfse.cpp)
 constexpr u32 kLzfseSvcInit = 0xffed, kLzfseSvcReinit = 0xffec, kLzfseSvcProc = 0xffeb, kLzfseSvcDestroy = 0xffea;
+// "svc #0xffe9".."#0xffe5": native libdyld.dylib Mach-O segment/unwind/section cache (dyldapi.cpp)
+constexpr u32 kDyldApiHdrAtSvc = 0xffe9, kDyldApiPathAtSvc = 0xffe8, kDyldApiUnwindSvc = 0xffe7,
+              kDyldApiGetSectSvc = 0xffe6, kDyldApiGetSegSvc = 0xffe5;
+void dyldapi_prepare(const std::string &cache_path);
+void dyldapi_install(GuestThread &t);
+std::optional<u32> dyldapi_read_code(u64 a);
+void dyldapi_step(GuestThread &t, u32 swi);
+void dyldapi_stats();
+extern std::atomic<u64> g_dyld_image_gen;
+void a64_raw_image_entries(u64 &gen, u32 &count, u64 &arr_ptr, u64 &main_mh, u64 &dyld_mh);
 void lzfse_prepare(const std::string &cache_path);
 std::optional<u32> lzfse_read_code(u64 a);
 void astc_prepare(const std::string &cache_path);
@@ -312,7 +322,7 @@ std::vector<std::string> cache_exports(const std::string &cache_path, const std:
                                        u64 *text_lo = nullptr, u64 *text_hi = nullptr);
 // Native malloc (malloc.cpp): replaces libsystem_malloc's exports in the mapped cache with thunks to Darling's malloc.
 void native_malloc_prepare(const std::string &cache_path);  // before dyld_sim maps the cache: reads the exports
-void native_malloc_install();  // from ___libkernel_init: patches the mapped cache text
+void native_malloc_install(GuestThread &t);  // from ___libkernel_init: patches the mapped cache text & invalidates JIT/AOT
 // Native / inline objc_msgSend (objc.cpp).
 void native_objc_prepare(const std::string &cache_path);
 void native_objc_install();

@@ -489,9 +489,18 @@ void a64_image_list(std::vector<std::pair<u64, std::string>> &out) {
         if (p[0]) out.push_back({e[0], p});
     }
 }
+std::atomic<u64> g_dyld_image_gen{0};
+void a64_raw_image_entries(u64 &gen, u32 &count, u64 &arr_ptr, u64 &main_mh, u64 &dyld_mh) {
+    gen = g_dyld_image_gen.load(std::memory_order_acquire);
+    count = (u32)(g_all_image_infos[0] >> 32);
+    arr_ptr = g_all_image_infos[1];
+    main_mh = g_main_mh;
+    dyld_mh = g_dyld_mh;
+}
 // notifyMonitorOfImageListChanges(unloading, count, loadAddresses[], imagePaths[]): with a debugger attached, the
 // notifier (lldb's breakpoint) runs as dyld's notification(mode, count, dyld_image_info[]) would
 static void h_helper_image_list_changes(GuestThread &t, u32) {
+    g_dyld_image_gen.fetch_add(1, std::memory_order_release);
     if (!g_dbg_on.load(std::memory_order_relaxed) || !g_dbg_notifier || !dbg_bp_active(g_dbg_notifier)) return;
     const u64 n = (uint32_t)t.x(1);
     const u64 *mh = (const u64 *)t.x(2), *paths = (const u64 *)t.x(3);
@@ -1725,6 +1734,7 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
     native_objc_prepare(cache);
     astc_prepare(cache);  // Speed 31: libate's ASTC decode entry (astc.cpp)
     lzfse_prepare(cache);  // Speed 32: libcompression's LZFSE buffer decode entries (lzfse.cpp)
+    dyldapi_prepare(cache);  // native cached Mach-O segment/unwind/section lookup for libdyld.dylib (dyldapi.cpp)
     ax_euid_prepare(cache, exe);  // libAccessibility & fileproviderd root check (handlers.cpp h_geteuid)
     jitcache_prepare(cache, exe);
     read_const_mappings(cache);
@@ -1798,7 +1808,7 @@ static const char *const kRuntimeOnly[] = {
     "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
     "UNMAPLOG", "CHECKLOG", "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME",
     "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",
-    "COUNT",
+    "COUNT", "DYLD_API_NATIVE", "DYLD_API_STATS", "DUMP_ARC_PROLOGUE",
 };
 u32 a64::device_conf_key_bits() { return g_conf_key_bits; }
 static void penv_file(const char *path, const char *b, bool device) {
