@@ -1380,6 +1380,46 @@ template <Handler H> static void h_cachelock(GuestThread &t, u32 i) {
     std::shared_lock g(g_cache_prot_mu);
     H(t, i);
 }
+// Inv 151 (#60): mirror guest fd 2 (stderr) writes during exception unwind into a64-<app>.<pid>.log
+// so Kotlin/Native TerminateWithUnhandledException / C++ terminate handlers are captured verbatim.
+static void mirror_exc_stderr_buf(GuestThread &t, u64 buf, u64 len) {
+    if (!buf || !len || t.exc_stderr_logged >= 8192) return;
+    const size_t rem = 8192 - t.exc_stderr_logged;
+    const size_t n = (size_t)std::min<u64>(len, std::min<u64>(rem, 1024));
+    char tmp[1025];
+    memcpy(tmp, (const void *)(buf & GuestThread::kTbi), n);
+    for (size_t k = 0; k < n; k++) {
+        unsigned char c = (unsigned char)tmp[k];
+        if (c == '\n' || c == '\r' || c == '\t') continue;
+        if (c < 0x20 || c >= 0x7f) tmp[k] = '?';
+    }
+    tmp[n] = '\0';
+    t.exc_stderr_logged += n;
+    logf("guest_stderr_exc: %s", tmp);
+}
+
+static void h_write_exc_mirror(GuestThread &t, u32 i) {
+    if (__builtin_expect(t.last_objc_exception[0] != '\0' && t.x(0) == 2 && t.exc_stderr_logged < 8192, 0)) {
+        mirror_exc_stderr_buf(t, t.x(1), t.x(2));
+    }
+    h_generic(t, i);
+}
+
+static void h_writev_exc_mirror(GuestThread &t, u32 i) {
+    if (__builtin_expect(t.last_objc_exception[0] != '\0' && t.x(0) == 2 && t.exc_stderr_logged < 8192, 0)) {
+        struct GuestIov { u64 base; u64 len; };
+        const u64 iov_ptr = t.x(1) & GuestThread::kTbi;
+        const int iovcnt = (int)t.x(2);
+        if (iov_ptr && iovcnt > 0 && iovcnt <= 64) {
+            const auto *iov = (const GuestIov *)iov_ptr;
+            for (int k = 0; k < iovcnt && t.exc_stderr_logged < 8192; k++) {
+                mirror_exc_stderr_buf(t, iov[k].base, iov[k].len);
+            }
+        }
+    }
+    h_generic(t, i);
+}
+
 Handler special_handler(const std::string &n, int *nfixed, const char **native_name) {
     static const std::map<std::string, int> variadic = {
         {"_open", 2}, {"_open$NOCANCEL", 2}, {"_openat", 3}, {"_openat$NOCANCEL", 3}, {"_fcntl", 2}, {"_fcntl$NOCANCEL", 2},
@@ -1439,6 +1479,8 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_mach_vm_protect", h_cachelock<h_generic>}, {"_vm_protect", h_cachelock<h_generic>},
         {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite}, {"_mach_msg", h_mach_msg}, {"_mach_msg2_trap", h_mach_msg2_trap},
         {"__exit", h_exit}, {"___exit", h_exit}, {"_abort_with_payload", h_abort_with}, {"_abort_with_reason", h_abort_with}, {"_pthread_exit", h_pthread_exit}, {"___pthread_kill", h_kill_like}, {"_pthread_kill", h_kill_like},
+        {"_write", h_write_exc_mirror}, {"___write_nocancel", h_write_exc_mirror}, {"_write$NOCANCEL", h_write_exc_mirror},
+        {"_writev", h_writev_exc_mirror}, {"___writev_nocancel", h_writev_exc_mirror}, {"_writev$NOCANCEL", h_writev_exc_mirror},
         {"___kill", h_kill_like}, {"_kill", h_kill_like},
         {"_thread_get_state", h_thread_get_state}, {"_thread_set_state", h_thread_set_state}, {"_thread_get_register_pointer_values", h_thread_get_register_pointer_values},
         {"___abort_with_payload", h_abort_with},

@@ -57,6 +57,8 @@ u64 g_objc_exc_throw = 0;
 u32 g_objc_exc_w0 = 0;
 u64 g_objc_exc_rethrow = 0;
 u32 g_objc_exc_rethrow_w0 = 0;
+u64 g_cxa_throw = 0;
+u32 g_cxa_throw_w0 = 0;
 
 static bool exc_w0_supported(u32 w0) {
     return w0 == 0xd503237fu || w0 == 0xd503245fu ||          // pacibsp / bti c
@@ -211,14 +213,15 @@ void native_objc_prepare(const std::string &cache_path) {
                 if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
         }
     }
-    // PR #77 / Inv 149 (#60): hook _objc_exception_{throw,rethrow} via MemoryReadCode SVC to capture thrown NSException name/reason.
+    // PR #77 / Inv 149 / Inv 151 (#60): hook _objc_exception_{throw,rethrow} and ___cxa_throw via MemoryReadCode SVC.
     const char *exc_env = getenv("X86SIM_A64_EXC_DIAG");
     if (!exc_env || *exc_env != '0') {
-        auto arm_exc = [&](const char *sym, u64 &dst_addr, u32 &dst_w0) {
+        auto arm_exc_from = [&](const std::vector<std::string> &names, const std::vector<u64> &addrs,
+                                const char *sym, u64 &dst_addr, u32 &dst_w0) {
             u64 addr = 0;
-            for (size_t i = 0; i < objc_names.size(); i++) {
-                if (objc_addrs[i] != ~0ull && objc_names[i] == sym) {
-                    addr = objc_addrs[i];
+            for (size_t i = 0; i < names.size(); i++) {
+                if (addrs[i] != ~0ull && names[i] == sym) {
+                    addr = addrs[i];
                     break;
                 }
             }
@@ -234,8 +237,11 @@ void native_objc_prepare(const std::string &cache_path) {
                 logf("objc_exc: skip %s at %#lx (unsupported w0=%#010x)", sym, (unsigned long)addr, w0);
             }
         };
-        arm_exc("_objc_exception_throw", g_objc_exc_throw, g_objc_exc_w0);
-        arm_exc("_objc_exception_rethrow", g_objc_exc_rethrow, g_objc_exc_rethrow_w0);
+        arm_exc_from(objc_names, objc_addrs, "_objc_exception_throw", g_objc_exc_throw, g_objc_exc_w0);
+        arm_exc_from(objc_names, objc_addrs, "_objc_exception_rethrow", g_objc_exc_rethrow, g_objc_exc_rethrow_w0);
+        std::vector<u64> cxxabi_addrs;
+        auto cxxabi_names = cache_exports(cache_path, "/usr/lib/libc++abi.dylib", &cxxabi_addrs);
+        arm_exc_from(cxxabi_names, cxxabi_addrs, "___cxa_throw", g_cxa_throw, g_cxa_throw_w0);
     }
     if (dump_arc) {
         for (size_t i = 0; i < dyld_names.size(); i++)
@@ -524,6 +530,7 @@ void native_objc_install(GuestThread &t) {
     if (t.jit) {
         if (g_objc_exc_throw) t.jit->InvalidateCacheRange(g_objc_exc_throw, 4);
         if (g_objc_exc_rethrow) t.jit->InvalidateCacheRange(g_objc_exc_rethrow, 4);
+        if (g_cxa_throw) t.jit->InvalidateCacheRange(g_cxa_throw, 4);
     }
     if (!g_arc_dump_syms.empty()) {
         static bool dumped;
@@ -972,33 +979,12 @@ std::optional<u32> objc_exc_read_code(u64 a) {
         return 0xd4000001u | (kObjcExcThrowSvc << 5);
     if (__builtin_expect(g_objc_exc_rethrow && ca == g_objc_exc_rethrow, 0))
         return 0xd4000001u | (kObjcExcRethrowSvc << 5);
+    if (__builtin_expect(g_cxa_throw && ca == g_cxa_throw, 0))
+        return 0xd4000001u | (kCxaThrowSvc << 5);
     return std::nullopt;
 }
 
-void objc_exc_step(GuestThread &t, bool is_rethrow) {
-    if (!is_rethrow) {
-        const u64 obj = t.x(0);
-        char cls[64]{}, name[128]{}, reason[512]{};
-        exc_read_classname(obj, cls, sizeof cls);
-        u64 name_obj = 0, reason_obj = 0;
-        if (obj && (int64_t)obj > 0) {
-            if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
-            if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
-        }
-        snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "%s: name='%s' reason='%s' obj=%#lx lr=%#lx",
-                 cls[0] ? cls : "?", name, reason, (unsigned long)obj, (unsigned long)t.x(30));
-        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
-            logf("objc_exception_throw: %s", t.last_objc_exception);
-        }
-    } else if (!t.last_objc_exception[0]) {
-        snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "<rethrow> lr=%#lx", (unsigned long)t.x(30));
-        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
-            logf("objc_exception_rethrow: %s", t.last_objc_exception);
-        }
-    }
-    // Replay verified w[0] of _objc_exception_{throw,rethrow}; PC is already at entry + 4.
-    const u64 entry = is_rethrow ? g_objc_exc_rethrow : g_objc_exc_throw;
-    const u32 w0 = is_rethrow ? g_objc_exc_rethrow_w0 : g_objc_exc_w0;
+static void exc_replay_w0(GuestThread &t, u64 entry, u32 w0) {
     if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
         // pacibsp / bti c
     } else if ((w0 & 0xff8003ffu) == 0xd10003ffu) {
@@ -1046,6 +1032,73 @@ void objc_exc_step(GuestThread &t, bool is_rethrow) {
         const int64_t off = (int64_t)((int32_t)((w0 & 0x3ffffffu) << 6) >> 6) * 4;
         t.jit->SetPC(entry + (u64)off);
     }
+}
+
+void objc_exc_step(GuestThread &t, bool is_rethrow) {
+    if (!is_rethrow) {
+        const u64 obj = t.x(0);
+        char cls[64]{}, name[128]{}, reason[512]{};
+        exc_read_classname(obj, cls, sizeof cls);
+        u64 name_obj = 0, reason_obj = 0;
+        if (obj && (int64_t)obj > 0) {
+            if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
+            if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+        }
+        snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "%s: name='%s' reason='%s' obj=%#lx lr=%#lx",
+                 cls[0] ? cls : "?", name, reason, (unsigned long)obj, (unsigned long)t.x(30));
+        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+            logf("objc_exception_throw: %s", t.last_objc_exception);
+        }
+    } else if (!t.last_objc_exception[0]) {
+        const u64 obj = t.x(0);
+        char cls[64]{}, name[128]{}, reason[512]{};
+        exc_read_classname(obj, cls, sizeof cls);
+        if (cls[0]) {
+            u64 name_obj = 0, reason_obj = 0;
+            if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
+            if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+            snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "<rethrow %s>: name='%s' reason='%s' obj=%#lx lr=%#lx",
+                     cls, name, reason, (unsigned long)obj, (unsigned long)t.x(30));
+        } else {
+            snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "<rethrow> lr=%#lx", (unsigned long)t.x(30));
+        }
+        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+            logf("objc_exception_rethrow: %s", t.last_objc_exception);
+        }
+    }
+    exc_replay_w0(t, is_rethrow ? g_objc_exc_rethrow : g_objc_exc_throw, is_rethrow ? g_objc_exc_rethrow_w0 : g_objc_exc_w0);
+}
+
+void cxa_throw_step(GuestThread &t) {
+    const u64 obj = t.x(0);
+    const u64 tinfo = t.x(1);
+    char tname[160]{};
+    u64 tname_ptr = 0;
+    if (tinfo && exc_safe_read(tinfo + 8, &tname_ptr, 8) && tname_ptr) {
+        exc_read_crash_str(tname_ptr, tname, sizeof tname);
+    }
+    char cls[64]{};
+    u64 inner_obj = 0;
+    if (obj && exc_safe_read(obj, &inner_obj, 8) && inner_obj) {
+        exc_read_classname(inner_obj, cls, sizeof cls);
+    }
+    if (cls[0]) {
+        char name[128]{}, reason[512]{};
+        u64 name_obj = 0, reason_obj = 0;
+        if (exc_safe_read(inner_obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
+        if (exc_safe_read(inner_obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+        snprintf(t.last_objc_exception, sizeof t.last_objc_exception,
+                 "cxa_throw(%s -> %s): name='%s' reason='%s' obj=%#lx lr=%#lx",
+                 tname[0] ? tname : "?", cls, name, reason, (unsigned long)obj, (unsigned long)t.x(30));
+    } else {
+        snprintf(t.last_objc_exception, sizeof t.last_objc_exception,
+                 "cxa_throw(%s): obj=%#lx lr=%#lx",
+                 tname[0] ? tname : "?", (unsigned long)obj, (unsigned long)t.x(30));
+    }
+    if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+        logf("cxa_throw: %s", t.last_objc_exception);
+    }
+    exc_replay_w0(t, g_cxa_throw, g_cxa_throw_w0);
 }
 
 }  // namespace a64
