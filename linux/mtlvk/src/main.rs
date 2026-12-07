@@ -89,6 +89,29 @@ fn llvmpipe_nice_for(gpu_kind: &str, env_val: Option<&str>) -> Option<i32> {
     }
 }
 
+/// Default `LP_NUM_THREADS` cap for llvmpipe on small (3–4 vCPU) runners so software-rasterizer
+/// worker threads leave 1 vCPU unpreempted for foreground app, compositor, and darlingserver IPC.
+/// Honors an explicit `LP_NUM_THREADS`; `MTLVK_LP_NUM_THREADS=0` disables auto-capping.
+fn llvmpipe_threads_for(ncpus: usize, lp_env: Option<&str>, mtlvk_env: Option<&str>) -> Option<usize> {
+    if lp_env.is_some() {
+        return None;
+    }
+    match mtlvk_env {
+        Some("0") => None,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n >= 1),
+        None => (3..=4).contains(&ncpus).then_some(ncpus - 1),
+    }
+}
+
+fn tune_llvmpipe_threads() {
+    let ncpus = std::thread::available_parallelism().map(usize::from).unwrap_or(0);
+    let lp_env = std::env::var("LP_NUM_THREADS").ok();
+    let mtlvk_env = std::env::var("MTLVK_LP_NUM_THREADS").ok();
+    if let Some(n) = llvmpipe_threads_for(ncpus, lp_env.as_deref(), mtlvk_env.as_deref()) {
+        std::env::set_var("LP_NUM_THREADS", n.to_string());
+    }
+}
+
 fn renice_llvmpipe_workers(nice: i32) -> usize {
     let mut updated = 0usize;
     let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return 0 };
@@ -339,6 +362,7 @@ fn exit_with(what: &str, r: Result<(), String>) -> ! {
 
 fn main() {
     tune_malloc();
+    tune_llvmpipe_threads();
     // x86Sim Speed 7: SIGUSR1 -> per-connection object counts on stderr (next request)
     // SAFETY: the handler only bumps an atomic.
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as extern "C" fn(libc::c_int) as libc::sighandler_t) };
@@ -433,8 +457,8 @@ fn main() {
 #[cfg(test)]
 mod main_tests {
     use super::{
-        disable_timestamps_for, group_run_nanos_for, llvmpipe_nice_for, prefer_general_layout_for,
-        texture_pool_bytes_for,
+        disable_timestamps_for, group_run_nanos_for, llvmpipe_nice_for, llvmpipe_threads_for,
+        prefer_general_layout_for, texture_pool_bytes_for,
     };
 
     #[test]
@@ -482,5 +506,17 @@ mod main_tests {
         assert_eq!(llvmpipe_nice_for("cpu", Some("10")), Some(10));
         assert_eq!(llvmpipe_nice_for("cpu", Some("-5")), None);
         assert_eq!(llvmpipe_nice_for("cpu", Some("bad")), None);
+    }
+
+    #[test]
+    fn llvmpipe_threads_caps_4vcpu_runners_and_honors_env_overrides() {
+        assert_eq!(llvmpipe_threads_for(4, None, None), Some(3));
+        assert_eq!(llvmpipe_threads_for(3, None, None), Some(2));
+        assert_eq!(llvmpipe_threads_for(2, None, None), None);
+        assert_eq!(llvmpipe_threads_for(8, None, None), None);
+        assert_eq!(llvmpipe_threads_for(4, Some("4"), None), None);
+        assert_eq!(llvmpipe_threads_for(4, None, Some("0")), None);
+        assert_eq!(llvmpipe_threads_for(4, None, Some("2")), Some(2));
+        assert_eq!(llvmpipe_threads_for(8, None, Some("3")), Some(3));
     }
 }
