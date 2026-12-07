@@ -383,12 +383,135 @@ pub fn build_with_retries(x: &mut Ctx, cmd: &[&str], before: Option<&dyn Fn()>) 
             extra.retain(|e| *e != have);
             more.push(format!("{} {}", if have.is_empty() { "OTHER_SWIFT_FLAGS=$(inherited)" } else { &have }, maps.join(" ")));
         }
+        // Linux ext4 is case-sensitive whereas macOS APFS resolves `#import <openssl/provider.h>`
+        // against `OpenSSL.framework/Headers/provider.h` (#47). Create case-alias symlinks outside
+        // BUILT_PRODUCTS_DIR and pass `-F<alias_dir>` on retry.
+        if let Some((alias_dir, created)) = case_framework_retry(x, &r.diags) {
+            let fflag = format!("-F{}", alias_dir.display());
+            let mut added = false;
+            for key in ["OTHER_CFLAGS", "OTHER_CPLUSPLUSFLAGS"] {
+                let prefix = format!("{key}=");
+                let have = extra.iter().chain(more.iter()).find(|e| e.starts_with(&prefix)).cloned().unwrap_or_default();
+                if !have.contains(fflag.as_str()) {
+                    extra.retain(|e| !e.starts_with(&prefix));
+                    more.retain(|e| !e.starts_with(&prefix));
+                    let base = if have.is_empty() { format!("{key}=$(inherited)") } else { have };
+                    more.push(format!("{base} {fflag}"));
+                    added = true;
+                }
+            }
+            let swift_fflag = format!("-Xcc {fflag}");
+            let have_swift = extra.iter().chain(more.iter()).find(|e| e.starts_with("OTHER_SWIFT_FLAGS=")).cloned().unwrap_or_default();
+            if !have_swift.contains(swift_fflag.as_str()) {
+                extra.retain(|e| !e.starts_with("OTHER_SWIFT_FLAGS="));
+                more.retain(|e| !e.starts_with("OTHER_SWIFT_FLAGS="));
+                let base = if have_swift.is_empty() { "OTHER_SWIFT_FLAGS=$(inherited)".to_string() } else { have_swift };
+                more.push(format!("{base} {swift_fflag}"));
+                added = true;
+            }
+            if added {
+                say(&format!(
+                    "aliasing case-mismatched framework headers on Linux ({}) via -F{}",
+                    created.join(", "),
+                    alias_dir.display()
+                ));
+            }
+        }
         if more.is_empty() {
             return Ok((false, r.data));
         }
         extra.extend(more);
     }
     Ok((false, json!({})))
+}
+
+fn extract_missing_framework_headers(diags: &str) -> Vec<(String, String)> {
+    static MISSING_HDR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"error: '([A-Za-z0-9_.-]+)/([^']+)' file not found").unwrap());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for cap in MISSING_HDR.captures_iter(diags) {
+        let pair = (cap[1].to_string(), cap[2].to_string());
+        if seen.insert(pair.clone()) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+fn create_case_framework_aliases(derived_data: &Path, missing: &[(String, String)]) -> Option<(PathBuf, Vec<String>)> {
+    if missing.is_empty() {
+        return None;
+    }
+    let products_root = derived_data.join("Build/Products");
+    if !products_root.is_dir() {
+        return None;
+    }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&products_root).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let pkg_fw = p.join("PackageFrameworks");
+            if pkg_fw.is_dir() {
+                search_dirs.push(pkg_fw);
+            }
+            search_dirs.push(p);
+        }
+    }
+    let alias_dir = derived_data.join("Build/Intermediates.noindex/x86sim-case-frameworks");
+    let mut created = Vec::new();
+    let mut seen_fw = std::collections::BTreeSet::new();
+    for (req_fw, _req_hdr) in missing {
+        if !seen_fw.insert(req_fw.clone()) {
+            continue;
+        }
+        let target_name = format!("{req_fw}.framework");
+        let mut matched: Option<PathBuf> = None;
+        'dirs: for dir in &search_dirs {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                let Some(actual_fw) = fname_str.strip_suffix(".framework") else { continue };
+                if actual_fw.eq_ignore_ascii_case(req_fw) && actual_fw != req_fw {
+                    let candidate = entry.path();
+                    if candidate.join("Headers").is_dir() {
+                        matched = Some(candidate);
+                        break 'dirs;
+                    }
+                }
+            }
+        }
+        if let Some(actual_path) = matched {
+            if std::fs::create_dir_all(&alias_dir).is_err() {
+                continue;
+            }
+            let link_path = alias_dir.join(&target_name);
+            let _ = std::fs::remove_file(&link_path);
+            if std::os::unix::fs::symlink(&actual_path, &link_path).is_ok() {
+                let actual_name = actual_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                created.push(format!("{target_name}->{actual_name}"));
+            }
+        }
+    }
+    if created.is_empty() {
+        None
+    } else {
+        Some((alias_dir, created))
+    }
+}
+
+fn case_framework_retry(x: &Ctx, diags: &str) -> Option<(PathBuf, Vec<String>)> {
+    let missing = extract_missing_framework_headers(diags);
+    if missing.is_empty() {
+        return None;
+    }
+    let derived_data = x.a.opt("-derivedDataPath").map(PathBuf::from).or_else(|| {
+        settings(x, None).values().find_map(|st| {
+            let bd = st.get("BUILD_DIR").and_then(J::as_str)?;
+            Path::new(bd).parent()?.parent().map(PathBuf::from)
+        })
+    })?;
+    create_case_framework_aliases(&derived_data, &missing)
 }
 
 /// `sweetpad settings show` (JSON): the targets' resolved settings, or sweetpad's output when it gave none
@@ -526,4 +649,29 @@ pub fn list_project(x: &Ctx) -> Result<i32> {
     }
     schemes.iter().for_each(|s| super::out(&format!("        {s}")));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_framework_aliases_symlinks_mismatched_case_outside_products() {
+        let diag = "NCEndToEndEncryption.m:12:9: error: 'openssl/provider.h' file not found";
+        let missing = extract_missing_framework_headers(diag);
+        assert_eq!(missing, vec![("openssl".to_string(), "provider.h".to_string())]);
+
+        let tmp = std::env::temp_dir().join(format!("x86sim-case-fw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let fw_headers = tmp.join("Build/Products/Debug-iphonesimulator/OpenSSL.framework/Headers");
+        std::fs::create_dir_all(&fw_headers).unwrap();
+        std::fs::write(fw_headers.join("provider.h"), "// test").unwrap();
+
+        let (alias_dir, created) = create_case_framework_aliases(&tmp, &missing).expect("alias created");
+        assert!(alias_dir.ends_with("Build/Intermediates.noindex/x86sim-case-frameworks"));
+        assert_eq!(created, vec!["openssl.framework->OpenSSL.framework".to_string()]);
+        assert!(alias_dir.join("openssl.framework/Headers/provider.h").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
