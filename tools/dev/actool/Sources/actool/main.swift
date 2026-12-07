@@ -119,7 +119,7 @@ if symbolFlags.contains(where: { options[$0] != nil }) {
     }
     if let path = option("--generate-swift-asset-symbols") {
         let extOpt = option("--generate-swift-asset-symbol-extensions")?.lowercased()
-        let generateExtensions = (extOpt == "yes" || extOpt == "true" || extOpt == "1")
+        let generateExtensions = (extOpt != "no" && extOpt != "false" && extOpt != "0")
         try Data(AssetSymbols.swift(
             assets,
             generateExtensions: generateExtensions,
