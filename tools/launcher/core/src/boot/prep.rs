@@ -386,16 +386,27 @@ pub fn heal(root: &Path, lower: &Path, prefix: &Path, force: bool) {
     }
 }
 
-/// Directories scanned for cache-only frameworks whose on-disk bundle contains `XPCServices/*.xpc` (iOS 27 ships
-/// their executables only in `dyld_sim_shared_cache_arm64`). Without the on-disk executable `CFBundle` / `xpc_bundle`
-/// cannot resolve the host framework for the embedded XPC service, so lookups such as `MTLCompilerService.xpc`,
+/// Curated cache-only frameworks whose on-disk bundle contains `XPCServices/*.xpc` (iOS 27 ships their executables
+/// only in `dyld_sim_shared_cache_arm64`). Without the on-disk executable `CFBundle` / `xpc_bundle` cannot resolve
+/// the host framework for the embedded XPC service, so lookups such as `MTLCompilerService.xpc`,
 /// `com.apple.photos.ImageConversionService.xpc`, `com.apple.photos.PCCService.xpc`, `ImageIOXPCService.xpc`,
 /// `ResolverService.xpc`, and `com.apple.DocumentManagerCore.{Downloads,Rename}.xpc` fail with "No such process".
 /// `libarm64jit` (`linux/arm64jit/host.cpp` `load_cached_paths` / `dyld_hides`) hides every extracted shared-cache
 /// image from `dyld_sim` while keeping it visible to `CFBundle` / `xpc_bundle`.
-const XPC_FRAMEWORK_DIRS: &[&str] = &[
-    "System/Library/Frameworks",
-    "System/Library/PrivateFrameworks",
+///
+/// Kept as a targeted allowlist (instead of scanning all 130+ system frameworks) so cold simulator boot does not
+/// spend ~6.5 minutes running sequential `ipsw dyld extract` calls on unused frameworks.
+const XPC_FRAMEWORKS: &[&str] = &[
+    "System/Library/Frameworks/Metal.framework",
+    "System/Library/Frameworks/ImageIO.framework",
+    "System/Library/Frameworks/Photos.framework",
+    "System/Library/Frameworks/PhotosUI.framework",
+    "System/Library/Frameworks/ContactsUI.framework",
+    "System/Library/PrivateFrameworks/MediaConversionService.framework",
+    "System/Library/PrivateFrameworks/PhotoLibraryServicesCore.framework",
+    "System/Library/PrivateFrameworks/FileProviderResolver.framework",
+    "System/Library/PrivateFrameworks/DocumentManagerCore.framework",
+    "System/Library/PrivateFrameworks/FileBrowsingServices.framework",
 ];
 
 fn framework_executable_name(fw_dir: &Path, stem: &str) -> String {
@@ -412,35 +423,27 @@ fn framework_executable_name(fw_dir: &Path, stem: &str) -> String {
 
 fn discover_xpc_frameworks(runtime: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
-    for dir_rel in XPC_FRAMEWORK_DIRS {
-        let Ok(entries) = std::fs::read_dir(runtime.join(dir_rel)) else {
+    for fw_rel in XPC_FRAMEWORKS {
+        let fw_dir = runtime.join(fw_rel);
+        if !fw_dir.is_dir() {
+            continue;
+        }
+        let Some(stem) = fw_dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".framework")) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let fw_dir = entry.path();
-            if !fw_dir.is_dir() {
-                continue;
-            }
-            let Some(file_name) = fw_dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(stem) = file_name.strip_suffix(".framework") else {
-                continue;
-            };
-            let xpc_dir = fw_dir.join("XPCServices");
-            let has_xpc = std::fs::read_dir(&xpc_dir)
-                .ok()
-                .is_some_and(|it| it.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".xpc"))));
-            if !has_xpc {
-                continue;
-            }
-            let name = framework_executable_name(&fw_dir, stem);
-            let bin = fw_dir.join(&name);
-            if std::fs::metadata(&bin).is_ok_and(|m| m.len() > 0) {
-                continue;
-            }
-            found.push((fw_dir, name));
+        let xpc_dir = fw_dir.join("XPCServices");
+        let has_xpc = std::fs::read_dir(&xpc_dir)
+            .ok()
+            .is_some_and(|it| it.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".xpc"))));
+        if !has_xpc {
+            continue;
         }
+        let name = framework_executable_name(&fw_dir, stem);
+        let bin = fw_dir.join(&name);
+        if std::fs::metadata(&bin).is_ok_and(|m| m.len() > 0) {
+            continue;
+        }
+        found.push((fw_dir, name));
     }
     found.sort();
     found
@@ -537,22 +540,22 @@ mod tests {
         let fw = root.join("System/Library/Frameworks");
         let pfw = root.join("System/Library/PrivateFrameworks");
 
-        // Cache-only framework with XPCServices/*.xpc -> discovered.
+        // Allowlisted cache-only framework with XPCServices/*.xpc -> discovered.
         std::fs::create_dir_all(fw.join("Metal.framework/XPCServices/MTLCompilerService.xpc")).unwrap();
-        // Framework whose binary is already present on disk -> skipped.
+        // Allowlisted framework whose binary is already present on disk -> skipped.
         std::fs::create_dir_all(fw.join("ImageIO.framework/XPCServices/ImageIOXPCService.xpc")).unwrap();
         std::fs::write(fw.join("ImageIO.framework/ImageIO"), b"macho").unwrap();
-        // Framework without XPCServices -> skipped.
-        std::fs::create_dir_all(pfw.join("NoXpc.framework")).unwrap();
-        // Private framework with custom CFBundleExecutable -> discovered with Info.plist executable name.
-        let custom = pfw.join("CustomHost.framework");
+        // Non-allowlisted framework with XPCServices -> skipped to keep cold boot fast.
+        std::fs::create_dir_all(pfw.join("UnusedHost.framework/XPCServices/Unused.xpc")).unwrap();
+        // Allowlisted private framework with custom CFBundleExecutable -> discovered with Info.plist executable name.
+        let custom = pfw.join("DocumentManagerCore.framework");
         std::fs::create_dir_all(custom.join("XPCServices/Helper.xpc")).unwrap();
         let mut info = Dictionary::new();
-        info.insert("CFBundleExecutable".into(), Value::String("CustomBin".into()));
+        info.insert("CFBundleExecutable".into(), Value::String("CustomDocMgr".into()));
         write_xml(&custom.join("Info.plist"), Value::Dictionary(info)).unwrap();
 
         let got: Vec<String> = discover_xpc_frameworks(&root).into_iter().map(|(_, n)| n).collect();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(got, vec!["Metal".to_string(), "CustomBin".to_string()]);
+        assert_eq!(got, vec!["Metal".to_string(), "CustomDocMgr".to_string()]);
     }
 }
