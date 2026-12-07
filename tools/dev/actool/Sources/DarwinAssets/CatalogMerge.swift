@@ -87,10 +87,12 @@ public enum CatalogMerge {
                     // alternate icons. Others drop silently.
                     let name = child.deletingPathExtension().lastPathComponent
                     if name == appIcon {
-                        iconComposer = recordIconComposerIcon(child, appIcon: appIcon)
+                        let staged = try normalizeIconComposerIcon(child, in: merged.deletingLastPathComponent())
+                        iconComposer = recordIconComposerIcon(staged, appIcon: appIcon)
                     } else if includeAllAppIcons || alternateAppIcons.contains(name) {
+                        let staged = try normalizeIconComposerIcon(child, in: merged.deletingLastPathComponent())
                         alternateIconComposers.append(
-                            IconComposerCompiler.Input(name: name, directory: child, idioms: []))
+                            IconComposerCompiler.Input(name: name, directory: staged, idioms: []))
                     }
                 case "brandassets":
                     // tvOS app icon image stacks + Top Shelf images: the set
@@ -187,10 +189,12 @@ public enum CatalogMerge {
                 // (SwiftBuild passes folder.iconcomposer.icon paths through).
                 let name = catalog.deletingPathExtension().lastPathComponent
                 if name == appIcon {
-                    iconComposer = recordIconComposerIcon(catalog, appIcon: appIcon)
+                    let staged = try normalizeIconComposerIcon(catalog, in: merged.deletingLastPathComponent())
+                    iconComposer = recordIconComposerIcon(staged, appIcon: appIcon)
                 } else if includeAllAppIcons || alternateAppIcons.contains(name) {
+                    let staged = try normalizeIconComposerIcon(catalog, in: merged.deletingLastPathComponent())
                     alternateIconComposers.append(
-                        IconComposerCompiler.Input(name: name, directory: catalog, idioms: []))
+                        IconComposerCompiler.Input(name: name, directory: staged, idioms: []))
                 }
                 continue
             }
@@ -198,6 +202,62 @@ public enum CatalogMerge {
         }
         return Prepared(catalog: merged, skipped: skipped, iconComposer: iconComposer,
                         alternateIconComposers: alternateIconComposers)
+    }
+
+    /// Normalizes Icon Composer `"automatic"` fill strings (emitted by Xcode 26 `.icon` bundles, e.g. VLC)
+    /// into AssetKit's supported `{"automatic-gradient": ...}` object in a temporary staged copy.
+    static func normalizeIconComposerIcon(_ icon: URL, in tempRoot: URL) throws -> URL {
+        let jsonURL = icon.appendingPathComponent("icon.json")
+        guard let raw = try? Data(contentsOf: jsonURL),
+              let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return icon
+        }
+        var changed = false
+        func rewrite(_ value: Any, appearance: String?) -> Any {
+            if let dict = value as? [String: Any] {
+                var out = dict
+                let app = (dict["appearance"] as? String) ?? appearance
+                if let fill = dict["fill"] as? String, fill == "automatic" {
+                    let color = app == "dark" ? "srgb:0.11,0.11,0.12,1.0" : "srgb:1.0,1.0,1.0,1.0"
+                    out["fill"] = ["automatic-gradient": color]
+                    changed = true
+                }
+                if let specs = dict["fill-specializations"] as? [Any] {
+                    out["fill-specializations"] = specs.map { item -> Any in
+                        guard var spec = item as? [String: Any] else { return item }
+                        let specApp = (spec["appearance"] as? String) ?? app
+                        if let val = spec["value"] as? String, val == "automatic" {
+                            let color = specApp == "dark" ? "srgb:0.11,0.11,0.12,1.0" : "srgb:1.0,1.0,1.0,1.0"
+                            spec["value"] = ["automatic-gradient": color]
+                            changed = true
+                        }
+                        return spec
+                    }
+                }
+                for (k, v) in out where k != "fill" && k != "fill-specializations" {
+                    out[k] = rewrite(v, appearance: app)
+                }
+                return out
+            }
+            if let arr = value as? [Any] {
+                return arr.map { rewrite($0, appearance: appearance) }
+            }
+            return value
+        }
+        let rewritten = rewrite(parsed, appearance: nil)
+        guard changed else { return icon }
+        let fm = FileManager.default
+        let staged = tempRoot
+            .appendingPathComponent("icons-\(UUID().uuidString)")
+            .appendingPathComponent(icon.lastPathComponent)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        for child in try fm.contentsOfDirectory(at: icon, includingPropertiesForKeys: nil)
+        where child.lastPathComponent != "icon.json" {
+            try fm.createSymbolicLink(at: staged.appendingPathComponent(child.lastPathComponent), withDestinationURL: child)
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: rewritten, options: [.sortedKeys])
+        try encoded.write(to: staged.appendingPathComponent("icon.json"))
+        return staged
     }
 
     /// Records an Icon Composer `.icon` as the layered app-icon input when
