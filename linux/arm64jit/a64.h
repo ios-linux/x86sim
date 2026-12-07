@@ -92,7 +92,8 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     int dbg_reason = 0, dbg_sig = 0;
     u64 dbg_info[3]{};  // Mach exception type, code, subcode
     bool dbg_reported = false, dbg_step_pending = false;
-    char last_objc_exception[512]{};  // PR #77 (#60): last thrown NSException summary on this thread
+    char last_objc_exception[512]{};  // PR #77 (#60): last thrown NSException / C++ exception summary on this thread
+    size_t exc_stderr_logged = 0;     // Inv 151 (#60): bytes of guest fd 2 mirrored during exception unwind (cap 8 KiB)
     std::unique_ptr<Dynarmic::A64::Jit> dbg_aux;  // single steps inside a nested call (this Jit is in Run())
 
     GuestThread();
@@ -208,10 +209,11 @@ constexpr u32 kLzfseSvcInit = 0xffed, kLzfseSvcReinit = 0xffec, kLzfseSvcProc = 
 constexpr u32 kDyldApiHdrAtSvc = 0xffe9, kDyldApiPathAtSvc = 0xffe8, kDyldApiUnwindSvc = 0xffe7,
               kDyldApiGetSectSvc = 0xffe6, kDyldApiGetSegSvc = 0xffe5,
               kDyldApiProgSdkAtLeastSvc = 0xffe3, kDyldApiGetProgSdkVerSvc = 0xffe2;
-// "svc #0xffe4" / "#0xffe1": PR #77 / Inv 149 (#60) _objc_exception_{throw,rethrow} NSException capture (objc.cpp)
-constexpr u32 kObjcExcThrowSvc = 0xffe4, kObjcExcRethrowSvc = 0xffe1;
+// "svc #0xffe4" / "#0xffe1" / "#0xffe0": PR #77 / Inv 149 / Inv 151 (#60) _objc_exception_{throw,rethrow} & ___cxa_throw capture (objc.cpp)
+constexpr u32 kObjcExcThrowSvc = 0xffe4, kObjcExcRethrowSvc = 0xffe1, kCxaThrowSvc = 0xffe0;
 std::optional<u32> objc_exc_read_code(u64 a);
 void objc_exc_step(GuestThread &t, bool is_rethrow);
+void cxa_throw_step(GuestThread &t);
 void dump_crash_info();
 void a64_image_list(std::vector<std::pair<u64, std::string>> &out);
 void dyldapi_prepare(const std::string &cache_path);
