@@ -320,6 +320,9 @@ StubLib build_stub_dylib(const std::string &install_name, const std::vector<std:
 // addrs (optional): each export's unslid address (the cache is mapped at its fixed address), ~0 for re-exports.
 std::vector<std::string> cache_exports(const std::string &cache_path, const std::string &image, std::vector<u64> *addrs = nullptr,
                                        u64 *text_lo = nullptr, u64 *text_hi = nullptr);
+// Reads `count` 32-bit words at each virtual address in `addrs` from the dyld shared cache files on disk.
+void cache_read_words(const std::string &cache_path, const std::vector<u64> &addrs, size_t count,
+                      std::vector<u32> &out, std::vector<uint8_t> &ok);
 // Native malloc (malloc.cpp): replaces libsystem_malloc's exports in the mapped cache with thunks to Darling's malloc.
 void native_malloc_prepare(const std::string &cache_path);  // before dyld_sim maps the cache: reads the exports
 void native_malloc_install(GuestThread &t);  // from ___libkernel_init: patches the mapped cache text & invalidates JIT/AOT

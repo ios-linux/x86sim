@@ -82,6 +82,8 @@ bool can_emulate(u32 w) {
     if ((w & 0xff8003ffu) == 0xd10003ffu) return true;           // sub sp, sp, #imm{, lsl #12}
     if ((w & 0xfc000000u) == 0x14000000u) return true;           // b #rel
     if ((w & 0xffc00000u) == 0xf9400000u) return true;           // ldr Xt, [Xn, #uimm]
+    if ((w & 0xffe0ffe0u) == 0xaa0003e0u) return true;           // mov Xd, Xm (orr Xd, xzr, Xm)
+    if ((w & 0xffe0ffe0u) == 0x2a0003e0u) return true;           // mov Wd, Wm (orr Wd, wzr, Wm)
     return false;
 }
 
@@ -128,6 +130,18 @@ void fallback_exec(GuestThread &t, int slot) {
         const u64 imm = ((u64)((w >> 10) & 0xfffu)) << 3;
         const u64 base = rn == 31 ? t.sp() : t.x(rn);
         if (rt != 31) t.set_x(rt, GuestThread::rd<u64>(base + imm));
+        t.jit->SetPC(pc + 4);
+        return;
+    }
+    if ((w & 0xffe0ffe0u) == 0xaa0003e0u) {  // mov Xd, Xm
+        const int rd = w & 31, rm = (w >> 16) & 31;
+        if (rd != 31) t.set_x(rd, rm == 31 ? 0 : t.x(rm));
+        t.jit->SetPC(pc + 4);
+        return;
+    }
+    if ((w & 0xffe0ffe0u) == 0x2a0003e0u) {  // mov Wd, Wm
+        const int rd = w & 31, rm = (w >> 16) & 31;
+        if (rd != 31) t.set_x(rd, rm == 31 ? 0 : (u32)t.x(rm));
         t.jit->SetPC(pc + 4);
         return;
     }
@@ -336,12 +350,14 @@ struct DyldUnwindSections {
 
 void dyldapi_prepare(const std::string &cache_path) {
     if (mode() == 0) return;
-    std::vector<u64> addrs;
-    auto names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &addrs);
-    for (size_t i = 0; i < names.size(); i++) {
-        if (addrs[i] == ~0ull) continue;
-        for (int k = 0; k < kNumSlots; k++) {
-            if (names[i] == kSlotExport[k]) g_entry[k] = addrs[i];
+    for (const char *img : {"/usr/lib/system/libdyld.dylib", "/usr/lib/system/libmacho.dylib"}) {
+        std::vector<u64> addrs;
+        auto names = cache_exports(cache_path, img, &addrs);
+        for (size_t i = 0; i < names.size(); i++) {
+            if (addrs[i] == ~0ull) continue;
+            for (int k = 0; k < kNumSlots; k++) {
+                if (!g_entry[k] && names[i] == kSlotExport[k]) g_entry[k] = addrs[i];
+            }
         }
     }
 }
@@ -353,7 +369,10 @@ void dyldapi_install(GuestThread &t) {
         int armed = 0;
         for (int k = 0; k < kNumSlots; k++) {
             u64 a = g_entry[k];
-            if (!a) continue;
+            if (!a) {
+                if (stats_on()) logf("dyldapi: missing %s", kSlotExport[k]);
+                continue;
+            }
             u32 w = 0;
             if (!safe_read(a, &w, 4) || !can_emulate(w)) {
                 if (stats_on()) logf("dyldapi: skip %s at %#lx (word %#x)", kSlotExport[k], (unsigned long)a, w);

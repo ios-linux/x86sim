@@ -231,6 +231,51 @@ std::vector<std::string> cache_exports(const std::string &cache_path, const std:
     return out;
 }
 
+void cache_read_words(const std::string &cache_path, const std::vector<u64> &addrs, size_t count,
+                      std::vector<u32> &out, std::vector<uint8_t> &ok) {
+    out.assign(addrs.size() * count, 0);
+    ok.assign(addrs.size(), 0);
+    if (addrs.empty() || count == 0) return;
+    struct File { const uint8_t *p; size_t size; };
+    std::vector<File> files;
+    static const char *suffixes[] = {"", ".01", ".02", ".03", ".04", ".05", ".06", ".07", ".08", ".09", ".10"};
+    static auto *dopen = (int (*)(const char *, int, ...))dsym("open");
+    for (const char *s : suffixes) {
+        int fd = dopen((cache_path + s).c_str(), O_RDONLY);
+        if (fd < 0) break;
+        struct stat st; fstat(fd, &st);
+        void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) break;
+        files.push_back({(const uint8_t *)p, (size_t)st.st_size});
+    }
+    const size_t nbytes = count * sizeof(u32);
+    for (size_t idx = 0; idx < addrs.size(); idx++) {
+        u64 addr = addrs[idx];
+        if (!addr || addr == ~0ull) continue;
+        for (auto &f : files) {
+            if (f.size < 0x18) continue;
+            uint32_t mo, mc; memcpy(&mo, f.p + 0x10, 4); memcpy(&mc, f.p + 0x14, 4);
+            bool found = false;
+            for (uint32_t i = 0; i < mc; i++) {
+                if ((u64)mo + 32ull * (i + 1) > f.size) break;
+                u64 a, sz, fo;
+                memcpy(&a, f.p + mo + 32 * i, 8);
+                memcpy(&sz, f.p + mo + 32 * i + 8, 8);
+                memcpy(&fo, f.p + mo + 32 * i + 16, 8);
+                if (addr >= a && addr + nbytes <= a + sz && fo + (addr - a) + nbytes <= f.size) {
+                    memcpy(&out[idx * count], f.p + fo + (addr - a), nbytes);
+                    ok[idx] = 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    for (auto &f : files) munmap((void *)f.p, f.size);
+}
+
 StubLib build_stub_dylib(const std::string &install, const std::vector<std::string> &exports) {
     constexpr u64 kPage = 0x4000, kCodeStart = 0x1000;
     std::vector<uint32_t> code;

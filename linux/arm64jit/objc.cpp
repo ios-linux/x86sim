@@ -11,6 +11,7 @@
 //   isa mask 0x7ffffffffffff8; cache at class+0x10; HIGH_16_BIG_ADDRS (mask<<48 | buckets);
 //   bucket = {imp^class, sel}; scan decrements; no SEL_HASH_SHIFT_XOR on this build.
 #include "a64.h"
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,15 @@ u64 g_uncached = kDefaultUncached;
 u64 g_tagged = kTaggedGetClass;
 bool g_inline = false;
 bool g_svc_native = false;
+bool g_inline_arc = false;
+std::array<u64, 29> g_arc_retain_x{};
+std::array<u64, 29> g_arc_release_x{};
+u64 g_arc_retain = 0;
+u64 g_arc_release = 0;
+u64 g_arc_autorelease_rv = 0;
+u64 g_arc_claim_rv = 0;
+u64 g_arc_retain_autorelease_rv = 0;
+int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
 
 std::atomic<u64> g_hits{0}, g_misses{0}, g_nils{0}, g_taggeds{0};
 // Plain u64 for lock-inc from emitted x86 (inline path).
@@ -112,17 +122,33 @@ void h_objc_msgSend(GuestThread &t, u32) {
 
 static u64 g_bks_text, g_bks_hi;  // BackBoardServices' __TEXT in this runtime's cache (sim_service_patches)
 static u64 g_objc_text_lo, g_objc_text_hi;  // libobjc's __TEXT (objc_cache_gc_guard)
+static u64 g_dyld_text_lo, g_dyld_text_hi;  // libdyld's __TEXT (for _tlv_get_addr probe dump)
 static std::vector<std::pair<std::string, u64>> g_arc_dump_syms;
+
+static bool parse_arc_reg_suffix(const std::string &name, const char *prefix, int &reg_out) {
+    const size_t plen = strlen(prefix);
+    if (name.size() <= plen || name.compare(0, plen, prefix) != 0) return false;
+    int r = 0;
+    for (size_t i = plen; i < name.size(); i++) {
+        if (name[i] < '0' || name[i] > '9') return false;
+        r = r * 10 + (name[i] - '0');
+    }
+    if (r < 0 || r >= 29) return false;
+    reg_out = r;
+    return true;
+}
 
 void native_objc_prepare(const std::string &cache_path) {
     cache_exports(cache_path, "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", nullptr,
                   &g_bks_text, &g_bks_hi);
     std::vector<u64> objc_addrs;
     auto objc_names = cache_exports(cache_path, "/usr/lib/libobjc.A.dylib", &objc_addrs, &g_objc_text_lo, &g_objc_text_hi);
-    if (getenv("X86SIM_A64_DUMP_ARC_PROLOGUE") && atoi(getenv("X86SIM_A64_DUMP_ARC_PROLOGUE")) == 1) {
+    const bool dump_arc = getenv("X86SIM_A64_DUMP_ARC_PROLOGUE") && atoi(getenv("X86SIM_A64_DUMP_ARC_PROLOGUE")) == 1;
+    if (dump_arc) {
         static const char *const kWantObjc[] = {
             "_objc_autoreleaseReturnValue", "_objc_claimAutoreleasedReturnValue",
             "_objc_retainAutoreleaseReturnValue", "_objc_retain_x0", "_objc_release_x0",
+            "_objc_retain", "_objc_release",
         };
         for (size_t i = 0; i < objc_names.size(); i++) {
             if (objc_addrs[i] == ~0ull) continue;
@@ -130,14 +156,83 @@ void native_objc_prepare(const std::string &cache_path) {
                 if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
         }
         std::vector<u64> dyld_addrs;
-        auto dyld_names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &dyld_addrs);
+        auto dyld_names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &dyld_addrs, &g_dyld_text_lo, &g_dyld_text_hi);
         for (size_t i = 0; i < dyld_names.size(); i++)
             if (dyld_addrs[i] != ~0ull && dyld_names[i] == "__tlv_get_addr")
                 g_arc_dump_syms.push_back({"__tlv_get_addr", dyld_addrs[i]});
     }
-    // X86SIM_A64_GUEST_OBJC=1: leave guest A64 msgSend alone (baseline).
+    // X86SIM_A64_GUEST_OBJC=1: leave guest A64 msgSend/ARC alone (baseline).
     const char *guest = getenv("X86SIM_A64_GUEST_OBJC");
     if (guest && *guest == '1') return;
+
+    // PR #73: resolve and prologue-verify iOS 27.2 libobjc.A.dylib inline x86-64 ARC entry blocks.
+    const char *arc_env = getenv("X86SIM_A64_INLINE_ARC");
+    if (!arc_env || *arc_env != '0') {
+        struct Cand {
+            enum Kind { RetainX, ReleaseX, Retain0, Release0, AutoRV, ClaimRV, RetAutoRV } kind;
+            int reg;
+            u64 addr;
+            const char *name;
+        };
+        std::vector<Cand> cands;
+        for (size_t i = 0; i < objc_names.size(); i++) {
+            u64 a = objc_addrs[i];
+            if (!a || a == ~0ull) continue;
+            int r = 0;
+            if (parse_arc_reg_suffix(objc_names[i], "_objc_retain_x", r)) {
+                cands.push_back({Cand::RetainX, r, a, objc_names[i].c_str()});
+            } else if (parse_arc_reg_suffix(objc_names[i], "_objc_release_x", r)) {
+                cands.push_back({Cand::ReleaseX, r, a, objc_names[i].c_str()});
+            } else if (objc_names[i] == "_objc_retain") {
+                cands.push_back({Cand::Retain0, 0, a, "_objc_retain"});
+            } else if (objc_names[i] == "_objc_release") {
+                cands.push_back({Cand::Release0, 0, a, "_objc_release"});
+            } else if (objc_names[i] == "_objc_autoreleaseReturnValue") {
+                cands.push_back({Cand::AutoRV, 0, a, "_objc_autoreleaseReturnValue"});
+            } else if (objc_names[i] == "_objc_claimAutoreleasedReturnValue") {
+                cands.push_back({Cand::ClaimRV, 0, a, "_objc_claimAutoreleasedReturnValue"});
+            } else if (objc_names[i] == "_objc_retainAutoreleaseReturnValue") {
+                cands.push_back({Cand::RetAutoRV, 0, a, "_objc_retainAutoreleaseReturnValue"});
+            }
+        }
+        std::vector<u64> req;
+        req.reserve(cands.size());
+        for (const auto &c : cands) req.push_back(c.addr);
+        std::vector<u32> words;
+        std::vector<uint8_t> ok;
+        cache_read_words(cache_path, req, 16, words, ok);
+        for (size_t i = 0; i < cands.size(); i++) {
+            if (!ok[i]) continue;
+            const u32 *w = &words[i * 16];
+            const auto &c = cands[i];
+            const u32 want_ands = 0xea000000u | ((u32)c.reg << 16) | ((u32)c.reg << 5);
+            const bool is_ble = (w[1] & 0xff00001fu) == 0x5400000du;
+            if (c.kind == Cand::RetainX || c.kind == Cand::Retain0) {
+                if (w[0] == want_ands && is_ble && w[9] == 0xd2e02011u) {
+                    if (c.kind == Cand::RetainX) g_arc_retain_x[c.reg] = c.addr;
+                    else g_arc_retain = c.addr;
+                    g_arc_armed_retain++;
+                }
+            } else if (c.kind == Cand::ReleaseX || c.kind == Cand::Release0) {
+                if (w[0] == want_ands && is_ble && w[11] == 0xd2e02011u) {
+                    if (c.kind == Cand::ReleaseX) g_arc_release_x[c.reg] = c.addr;
+                    else g_arc_release = c.addr;
+                    g_arc_armed_release++;
+                }
+            } else {
+                if (w[0] == 0xa9bd57f6u && w[6] == 0x52800580u && w[9] == 0x528005a0u) {
+                    if (c.kind == Cand::AutoRV) g_arc_autorelease_rv = c.addr;
+                    else if (c.kind == Cand::ClaimRV) g_arc_claim_rv = c.addr;
+                    else g_arc_retain_autorelease_rv = c.addr;
+                    g_arc_armed_rv++;
+                }
+            }
+        }
+        g_inline_arc = (g_arc_armed_retain + g_arc_armed_release + g_arc_armed_rv) > 0;
+        if (dump_arc || getenv("X86SIM_A64_STATS")) {
+            logf("inline arc: armed retain=%d release=%d rv=%d", g_arc_armed_retain, g_arc_armed_release, g_arc_armed_rv);
+        }
+    }
 
     u64 text_lo = 0, text_hi = 0;
     std::vector<u64> addrs;
@@ -188,6 +283,20 @@ void native_objc_install() {
                     }
                 }
                 logf("%s", buf);
+            }
+            // Also scan libdyld.dylib __TEXT for private _tlv_get_addr (ldr x1, [x0, #8] + mrs ..., tpidrro_el0).
+            if (g_dyld_text_hi > g_dyld_text_lo + 64) {
+                for (u64 a = g_dyld_text_lo; a + 64 <= g_dyld_text_hi; a += 4) {
+                    const auto *w = (const uint32_t *)a;
+                    if (w[0] == 0xf9400401u && ((w[1] & 0xffffffe0u) == 0xd53bd060u || (w[2] & 0xffffffe0u) == 0xd53bd060u)) {
+                        char buf[256];
+                        int n = snprintf(buf, sizeof buf, "arc_prologue _tlv_get_addr_scan @ %#lx:", (unsigned long)a);
+                        for (int k = 0; k < 16 && n < (int)sizeof(buf) - 12; k++)
+                            n += snprintf(buf + n, sizeof(buf) - n, " %08x", w[k]);
+                        logf("%s", buf);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -317,6 +426,15 @@ void sim_service_patches(GuestThread &t) {
 }
 
 void native_objc_configure_jit(Dynarmic::A64::UserConfig &c) {
+    if (g_inline_arc) {
+        c.inline_objc_retain_x = g_arc_retain_x;
+        c.inline_objc_release_x = g_arc_release_x;
+        c.inline_objc_retain = g_arc_retain;
+        c.inline_objc_release = g_arc_release;
+        c.inline_objc_autorelease_rv = g_arc_autorelease_rv;
+        c.inline_objc_claim_rv = g_arc_claim_rv;
+        c.inline_objc_retain_autorelease_rv = g_arc_retain_autorelease_rv;
+    }
     if (!g_inline) return;
     c.inline_objc_msgsend = g_msgsend;
     c.inline_objc_uncached = g_uncached;

@@ -9,5 +9,5 @@
 	sync = merge
 [submodule "external/dynarmic"]
 	path = external/dynarmic
-	url = git@github.com:x86sim/dynarmic.git
+	url = https://github.com/ios-linux/dynarmic.git
 	branch = x86sim
