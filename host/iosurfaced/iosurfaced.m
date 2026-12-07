@@ -46,33 +46,17 @@ extern CFTypeRef IOCFUnserializeBinary(const char* buffer, size_t bufferSize, CF
 #define kIOReturnTimeout     0xE00002D6u
 #define kIOReturnNoSpace     0xE00002C3u
 
+#include "iosurfaced_shm.h"
+
 #pragma pack(push, 1)
-typedef struct {
-	uint32_t zero, id, allocSize, width, height, bytesPerRow, offset, pixelFormat, cacheMode, planeCount;
-	uint32_t bytesPerElement, elementWidth, elementHeight, seed, subsampling;
-	uint8_t flags;
-	uint64_t traceID;
-	uint8_t pad[3];
-} SurfaceState;
-typedef struct {
-	uint16_t zero, index;
-	uint32_t width, height, offset, bytesPerRow, size;
-	uint32_t extended[4];
-	uint16_t bytesPerElement;
-	uint8_t elementWidth, elementHeight, ncomp;
-	uint8_t depth[4], bitoff[4], name[4], type[4], range[4];
-	uint8_t pad[7];
-} PlaneState;
 typedef struct {
 	uint32_t one, offsetMask, bprMask, maxBpr, maxWidth, maxHeight;
 	uint64_t unknown, flags;
 } Limits;
 #pragma pack(pop)
-_Static_assert(sizeof(SurfaceState) == 0x48, "SurfaceState");
-_Static_assert(sizeof(PlaneState) == 0x48, "PlaneState");
 _Static_assert(sizeof(Limits) == 0x28, "Limits");
 
-#define MAXPLANES 20
+#define MAXPLANES IOSURF_MAXPLANES
 typedef struct Surf {
 	uint32_t id;
 	void* mem;          // page-aligned mapping
@@ -82,6 +66,7 @@ typedef struct Surf {
 	bool clientMem;     // ClientProvidedShmem: unmap only
 	SurfaceState st;
 	PlaneState planes[MAXPLANES];
+	IosurfShmSlot* shmSlot;
 	CFMutableDictionaryRef values;
 	xpc_object_t bulk;  // SetBulkAttachments keys
 	mach_port_t port;   // receive right minted by CreateMachPort
@@ -129,11 +114,14 @@ static uint32_t align64(uint64_t x) { return (uint32_t)((x + 63) & ~63ull); }
 static uint32_t align_row(uint64_t x) { return (uint32_t)((x + 255) & ~255ull); }
 
 static _Atomic uint32_t* gPending;
+static IosurfShmTable* gShm;
 #include "broker_plane.h"
 #include "surface_memory.h"
 
 static void surfFree(Surf* s) {
 	LOG("free surface %u\n", s->id);
+	iosurf_shm_unpublish(s->shmSlot);
+	s->shmSlot = NULL;
 	[gByID removeObjectForKey:@(s->id)];
 	if (s->nsSrc) { dispatch_source_cancel(s->nsSrc); dispatch_release(s->nsSrc); }
 	if (s->port) {
@@ -258,6 +246,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	s->id = gNextID++;
 	if (gNextID == 0) gNextID = 1;
 	s->st.id = s->id;
+	s->shmSlot = iosurf_shm_publish(gShm, s->id, &s->st, s->planes, s->yuvMatrix);
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
 	*out = s;
 	LOG("create %u: %ux%u '%.4s' bpe %u bpr %u alloc %u planes %u%s\n", s->id, W, H, (char*)&s->st.pixelFormat,
@@ -266,16 +255,13 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 }
 
 static void putState(xpc_object_t reply, Surf* s) {
-	xpc_dictionary_set_data(reply, "SurfaceState", &s->st, sizeof s->st);
+	SurfaceState st = s->st;
+	if (s->shmSlot) st.seed = atomic_load_explicit(&s->shmSlot->seed, memory_order_acquire);
+	xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
 }
 
 static PlaneState planeFor(Surf* s, uint32_t i) {
-	if (s->st.planeCount) return s->planes[i];
-	PlaneState p = {0};
-	p.width = s->st.width; p.height = s->st.height; p.offset = s->st.offset; p.bytesPerRow = s->st.bytesPerRow;
-	p.size = s->st.allocSize - s->st.offset; p.bytesPerElement = (uint16_t)s->st.bytesPerElement;
-	p.elementWidth = (uint8_t)s->st.elementWidth; p.elementHeight = (uint8_t)s->st.elementHeight;
-	return p;
+	return iosurf_shm_plane_for(&s->st, s->planes, i);
 }
 
 static xpc_object_t serialize(CFTypeRef obj) {
@@ -360,9 +346,6 @@ static void armNoSenders(Surf* s) {
 // then reads it in the app; backboardd does not wait for its command buffer). metalhostd (vkmtl.m) counts, per
 // surface, the committed command buffers that use a texture over it (IOSURF_PENDING_PATH, IOSURF_PENDING_N atomic
 // counters indexed by id % N); a Lock waits for that count to reach 0 (deferred reply, at most 1 s).
-#define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
-#define IOSURF_PENDING_N 65536
-#define kIOSurfaceLockAvoidSync 2
 static void pendingInit(void) {
 	int fd = open(IOSURF_PENDING_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", IOSURF_PENDING_PATH, strerror(errno)); return; }
@@ -371,6 +354,29 @@ static void pendingInit(void) {
 	if (ftruncate(fd, 0) == 0 && ftruncate(fd, IOSURF_PENDING_N * sizeof(uint32_t)) == 0) {
 		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 		if (m != MAP_FAILED) gPending = m;
+	}
+	close(fd);
+}
+
+static void shmInit(void) {
+	const char* env = getenv("X86SIM_IOSURFACE_SHM");
+	if (env && strcmp(env, "0") == 0) {
+		unlink(IOSURF_SHM_PATH);
+		return;
+	}
+	int fd = open(IOSURF_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no shm fast-path)\n", IOSURF_SHM_PATH, strerror(errno)); return; }
+	fchmod(fd, 0666);
+	if (ftruncate(fd, 0) == 0 && ftruncate(fd, (off_t)sizeof(IosurfShmTable)) == 0) {
+		void* m = mmap(NULL, sizeof(IosurfShmTable), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (m != MAP_FAILED) {
+			IosurfShmTable* tbl = (IosurfShmTable*)m;
+			tbl->version = IOSURF_SHM_VERSION;
+			tbl->slotCount = IOSURF_SHM_SLOTS;
+			tbl->reserved = 0;
+			atomic_store_explicit(&tbl->magic, IOSURF_SHM_MAGIC, memory_order_release);
+			gShm = tbl;
+		}
 	}
 	close(fd);
 }
@@ -474,7 +480,10 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 		}
 		break;
 	case 5:  // Unlock
-		if (!(xpc_dictionary_get_uint64(msg, "Options") & 1)) s->st.seed++;
+		if (!(xpc_dictionary_get_uint64(msg, "Options") & 1)) {
+			if (s->shmSlot) atomic_fetch_add_explicit(&s->shmSlot->seed, 1u, memory_order_acq_rel);
+			else s->st.seed++;
+		}
 		break;
 	case 6: {  // GetPlaneState
 		uint64_t i = xpc_dictionary_get_uint64(msg, "PlaneIndex");
@@ -536,9 +545,19 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 		LOG("surface %u -> port %#x\n", s->id, s->port);
 		break;
 	}
-	case 15: s->useCount++; break;
-	case 16: if (s->useCount > 0) s->useCount--; break;
-	case 17: xpc_dictionary_set_bool(reply, "IsInUse", s->useCount > 0); break;
+	case 15:
+		if (s->shmSlot) atomic_fetch_add_explicit(&s->shmSlot->useCount, 1u, memory_order_acq_rel);
+		else s->useCount++;
+		break;
+	case 16:
+		if (s->shmSlot) iosurf_shm_dec_sat(&s->shmSlot->useCount);
+		else if (s->useCount > 0) s->useCount--;
+		break;
+	case 17: {
+		bool inUse = s->shmSlot ? (atomic_load_explicit(&s->shmSlot->useCount, memory_order_acquire) > 0) : (s->useCount > 0);
+		xpc_dictionary_set_bool(reply, "IsInUse", inUse);
+		break;
+	}
 	case 18: {  // CopyDataValueBytes
 		const char* k = xpc_dictionary_get_string(msg, "PropertyKey");
 		uint64_t cap = xpc_dictionary_get_uint64(msg, "BufferSize");
@@ -570,13 +589,32 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 	case 22: case 23: case 24: case 25: {
 		uint64_t c = xpc_dictionary_get_uint64(msg, "Category");
 		if (c >= 16) { kr = kIOReturnBadArgument; break; }
-		if (method == 22) { s->catUse[c]++; s->useCount++; }
-		else if (method == 23) { if (s->catUse[c] > 0) { s->catUse[c]--; s->useCount--; } }
-		else if (method == 24) xpc_dictionary_set_bool(reply, "IsInUse", s->catUse[c] > 0);
-		else xpc_dictionary_set_bool(reply, "IsInUse", s->useCount - s->catUse[c] > 0);
+		if (s->shmSlot) {
+			if (method == 22) {
+				atomic_fetch_add_explicit(&s->shmSlot->catUse[c], 1u, memory_order_acq_rel);
+				atomic_fetch_add_explicit(&s->shmSlot->useCount, 1u, memory_order_acq_rel);
+			} else if (method == 23) {
+				if (iosurf_shm_dec_sat(&s->shmSlot->catUse[c])) iosurf_shm_dec_sat(&s->shmSlot->useCount);
+			} else if (method == 24) {
+				xpc_dictionary_set_bool(reply, "IsInUse", atomic_load_explicit(&s->shmSlot->catUse[c], memory_order_acquire) > 0);
+			} else {
+				uint32_t u = atomic_load_explicit(&s->shmSlot->useCount, memory_order_acquire);
+				uint32_t cu = atomic_load_explicit(&s->shmSlot->catUse[c], memory_order_acquire);
+				xpc_dictionary_set_bool(reply, "IsInUse", u > cu);
+			}
+		} else {
+			if (method == 22) { s->catUse[c]++; s->useCount++; }
+			else if (method == 23) { if (s->catUse[c] > 0) { s->catUse[c]--; s->useCount--; } }
+			else if (method == 24) xpc_dictionary_set_bool(reply, "IsInUse", s->catUse[c] > 0);
+			else xpc_dictionary_set_bool(reply, "IsInUse", s->useCount - s->catUse[c] > 0);
+		}
 		break;
 	}
-	case 26: xpc_dictionary_set_uint64(reply, "YCbCrMatrixIndex", s->yuvMatrix); break;
+	case 26: {
+		uint32_t ym = s->shmSlot ? atomic_load_explicit(&s->shmSlot->yuvMatrix, memory_order_acquire) : s->yuvMatrix;
+		xpc_dictionary_set_uint64(reply, "YCbCrMatrixIndex", ym);
+		break;
+	}
 	default:
 		kr = kIOReturnUnsupported;
 	}
@@ -592,6 +630,7 @@ int main(int argc, char** argv) {
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	gLog = getenv("X86SIM_IOSURFACE_LOG") != NULL;
 	pendingInit();
+	shmInit();
 	gByID = [NSMutableDictionary new];
 	gByPort = [NSMutableDictionary new];
 	// all state lives on the main queue: one serial queue for every peer
