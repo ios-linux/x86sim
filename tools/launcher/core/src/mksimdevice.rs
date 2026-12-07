@@ -673,6 +673,30 @@ fn prepare_data(c: &Ctx) -> Result<()> {
         }
         write_binary(&gp, prefs)?;
     }
+    // Inv 148: seed standard simulator keyboard-assistant off defaults (autocorrect/prediction/spellcheck) to avoid
+    // synchronous kbd/InputUI/SpringBoard XPC storms on every keystroke; opt-out with X86SIM_KEYBOARD_ASSISTANTS=1.
+    if !c.env.is("X86SIM_KEYBOARD_ASSISTANTS", "1") {
+        let kp = data.join("Library/Preferences/com.apple.Preferences.plist");
+        let mut prefs = read_dict(&kp).unwrap_or_default();
+        let mut changed = false;
+        for key in [
+            "KeyboardAutocorrection",
+            "KeyboardPrediction",
+            "KeyboardCheckSpelling",
+            "KeyboardInlinePrediction",
+            "KeyboardShowPredictionBar",
+            "KeyboardAssistant",
+            "KeyboardCapsLock",
+        ] {
+            if !prefs.contains_key(key) {
+                prefs.insert(key.into(), Value::Boolean(false));
+                changed = true;
+            }
+        }
+        if changed {
+            write_binary(&kp, prefs)?;
+        }
+    }
     Ok(())
 }
 
@@ -766,7 +790,7 @@ fn runtime_job(c: &Ctx, flags: &mut Flags, job: &str, angels: &Path, udid: &str,
         let nodt = c.env.list("X86SIM_NODT", ',');
         if nodt.contains(&format!("-{job}").as_str()) || (!nodt.contains(&job) && !nodt.contains(&"all")) {
             envs.push(("OS_ACTIVITY_DT_MODE".into(), "1".into()));
-        } else if matches!(c.env.get("X86SIM_OS_LOG"), Some("off" | "none")) {
+        } else if !matches!(c.env.get("X86SIM_OS_LOG"), Some("on" | "1" | "all")) {
             envs.push(("OS_ACTIVITY_MODE".into(), "disable".into()));
         }
     }

@@ -788,14 +788,15 @@ impl Boot {
         if let Some(tz) = own.or(host_tz).filter(|z| Path::new("/usr/share/zoneinfo").join(z).is_file()) {
             pre += &format!("ln -sf '/usr/share/zoneinfo/{tz}' /private/etc/localtime; ");
         }
-        // os_log on in every process, as in Apple's simulator; X86SIM_OS_LOG=off silences system daemons while keeping
-        // installed apps on; X86SIM_OS_LOG=none silences installed apps as well (libsimshim reads these markers in the
+        // Inv 148: default X86SIM_OS_LOG=off silences system daemons (avoiding diagnosticd/logd firehose storms during
+        // interactive typing/focus) while keeping installed apps' OSLogStore working; X86SIM_OS_LOG=on restores full
+        // daemon logging; X86SIM_OS_LOG=none silences installed apps as well (libsimshim reads these markers in the
         // container). Made from inside, once Darling has the prefix: a host-side file in a new device's prefix stops its
         // initialization.
         pre += match self.cfg.var("X86SIM_OS_LOG").as_str() {
             "none" => ": > /private/var/tmp/x86sim-os-log-off; : > /private/var/tmp/x86sim-os-log-none; ",
-            "off" => ": > /private/var/tmp/x86sim-os-log-off; rm -f /private/var/tmp/x86sim-os-log-none; ",
-            _ => "rm -f /private/var/tmp/x86sim-os-log-off /private/var/tmp/x86sim-os-log-none; ",
+            "on" | "1" | "all" => "rm -f /private/var/tmp/x86sim-os-log-off /private/var/tmp/x86sim-os-log-none; ",
+            _ => ": > /private/var/tmp/x86sim-os-log-off; rm -f /private/var/tmp/x86sim-os-log-none; ",
         };
         // Platforms 1: tvOS / watchOS launchd_sim has only the system domain, which stays in bootstrap mode until the
         // host's MIG 700: simhost sends it. A64_BOOTSTRAP_DONE=1: on iOS too.
