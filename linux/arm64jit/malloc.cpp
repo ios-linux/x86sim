@@ -433,8 +433,27 @@ void native_malloc_install(GuestThread &t) {
         if (h == h_size) return {kFastMallocSize, sizeof kFastMallocSize / 4};
         return {nullptr, 0};
     };
+    using HK = Dynarmic::A64::UserConfig::InlineHookKind;
+    auto fast_hook_kind = [&](Handler h) -> HK {
+        if (!g_fast_malloc) return HK::None;
+        if (h == h_malloc || h == ht_malloc) return HK::Malloc;
+        if (h == h_calloc || h == ht_calloc) return HK::Calloc;
+        if (h == h_realloc || h == ht_realloc) return HK::Realloc;
+        if (h == h_free) return HK::Free;
+        if (h == hz_free || h == ht_zone_free) return HK::ZoneFree;
+        if (h == hz_malloc || h == hz_type_malloc) return HK::ZoneMalloc;
+        if (h == hz_calloc || h == hz_type_calloc) return HK::ZoneCalloc;
+        if (h == hz_realloc || h == hz_type_realloc) return HK::ZoneRealloc;
+        if (h == hz_type_malloc_opt || h == hz_malloc_opt) return HK::ZoneMallocOpt;
+        if (h == h_default_zone) return HK::DefaultZone;
+        if (h == h_zone_from_ptr) return HK::ZoneFromPtr;
+        if (h == h_good_size) return HK::GoodSize;
+        if (h == h_size) return HK::MallocSize;
+        return HK::None;
+    };
     auto patch = [&](u64 addr, const std::string &name, Handler h, bool branch_only) -> bool {
         auto [fc, fn] = fast_code(h);
+        const HK hk = fast_hook_kind(h);
         if (fc && !branch_only && std::find(starts.begin(), starts.end(), addr) == starts.end()) fc = nullptr;
         u64 at = addr;  // where the fast path goes
         if (fc) {
@@ -462,6 +481,7 @@ void native_malloc_install(GuestThread &t) {
                 *(uint32_t *)addr = 0x14000000u | (uint32_t)(((int64_t)(at - addr) >> 2) & 0x3ffffff);  // b at
                 mprotect((void *)page2, len2, PROT_READ | PROT_EXEC);
             }
+            if (hk != HK::None && fn >= 2) inline_hook_register(addr, at + (fn - 2) * 4, hk);
             if (t.jit) {
                 t.jit->InvalidateCacheRange(at, fn * 4);
                 t.jit->InvalidateCacheRange(addr, 4);
@@ -484,6 +504,7 @@ void native_malloc_install(GuestThread &t) {
             }
             mprotect((void *)page, len, PROT_READ | PROT_EXEC);
         }
+        if (fc && hk != HK::None && fn >= 2) inline_hook_register(addr, addr + (fn - 2) * 4, hk);
         if (t.jit) t.jit->InvalidateCacheRange(addr, bytes);
         patched++;
         return true;
