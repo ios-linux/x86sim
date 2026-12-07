@@ -312,11 +312,17 @@ bool placement_claim(const Placement *p, int fd) {
 }
 
 void jitcache_prepare(const std::string &cache_path, const std::string &exe) {
-    // Speed 7 / Inv 146: FastDispatch table per process: 512K entries (8 MB) for apps and backboardd to eliminate
-    // direct-mapped aliasing across hot JIT blocks; 64K (1 MB) for daemons. X86SIM_A64_FD_ENTRIES=n overrides.
+    // Speed 7 / Inv 146 / Inv 148: FastDispatch table per process: 512K entries (8 MB) for apps and backboardd,
+    // 256K entries (4 MB) for hot interactive IPC daemons (runningboardd, kbd, iosurfaced), 64K (1 MB) for other
+    // daemons. X86SIM_A64_FD_ENTRIES=n overrides.
     {
         const char *b = strrchr(exe.c_str(), '/');
-        size_t n = exe.find(".app/") != std::string::npos || (b && !strcmp(b + 1, "backboardd")) ? 0x80000 : 0x10000;
+        const char *base = b ? b + 1 : exe.c_str();
+        size_t n = 0x10000;
+        if (exe.find(".app/") != std::string::npos || !strcmp(base, "backboardd"))
+            n = 0x80000;
+        else if (!strcmp(base, "runningboardd") || !strcmp(base, "kbd") || !strcmp(base, "iosurfaced"))
+            n = 0x40000;
         if (const char *e = getenv("X86SIM_A64_FD_ENTRIES")) n = strtoul(e, nullptr, 0);
         Dynarmic::A64::Jit::SetFastDispatchEntries(n);
     }
@@ -348,7 +354,7 @@ void jitcache_prepare(const std::string &cache_path, const std::string &exe) {
     char hex[40];
     for (int i = 0; i < 16; i++) sprintf(hex + 2 * i, "%02x", g_uuid[i]);
     auto on = [](const char *e, bool dflt) { const char *v = getenv(e); return v ? atoi(v) == 1 : dflt; };
-    g_build = kCodegenVersion | (u64)on("X86SIM_A64_FUSE_SVC", false) << 16 | (u64)on("X86SIM_A64_INLINE_OBJC", true) << 17 |
+    g_build = kCodegenVersion | (u64)on("X86SIM_A64_FUSE_SVC", true) << 16 | (u64)on("X86SIM_A64_INLINE_OBJC", true) << 17 |
               (u64)timebase_apple() << 18 |
               (u64)strict_monitor() << 19 | (u64)memcheck() << 20 |  // CNTFRQ and the Swift deadline patch are in the code
               (u64)device_conf_key_bits() << 21;  // code-shaping settings from <device>/translator.conf (host.cpp)

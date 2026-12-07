@@ -944,9 +944,9 @@ GuestThread::GuestThread() {
     c.cntfrq_el0 = timebase_apple() ? 24000000 : 1000000000;  // ns like Darling's mach time (1/1), or 24 MHz (125/3)
     c.tpidr_el0 = &tpidr;
     c.tpidrro_el0 = &tpidrro;
-    // Hybrid svc;ret (frontend): a thunk block ends in FastDispatchHint instead of PopRSBHint. With RSB off
-    // (shared translations) PopRSBHint is ReturnFromRunCode, so every libsystem call left Run(). Opt-in for now.
-    c.fuse_svc_ret = getenv("X86SIM_A64_FUSE_SVC") && atoi(getenv("X86SIM_A64_FUSE_SVC")) == 1;
+    // Hybrid svc;ret (frontend) / Inv 148: a thunk block ends in FastDispatchHint instead of PopRSBHint, avoiding
+    // ReturnFromRunCode on every libsystem thunk (~17.8K/s exits saved). Opt-out with X86SIM_A64_FUSE_SVC=0.
+    c.fuse_svc_ret = !(getenv("X86SIM_A64_FUSE_SVC") && atoi(getenv("X86SIM_A64_FUSE_SVC")) == 0);
     // Translate 1 (2026-11-25): X86SIM_A64_SIDE_EXITS=N: a conditional branch is a side exit and the block goes on, up
     // to N per block (dynarmic's TranslationOptions::max_side_exits; tests/arm64/sidexit.c). Off by default: on an
     // iPhone 18 Pro boot without the cache, -14% blocks but more instructions translated twice (the code after an

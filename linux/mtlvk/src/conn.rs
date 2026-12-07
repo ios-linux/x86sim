@@ -3820,6 +3820,9 @@ pub struct State {
     pub peer: String,
     commits: u64,
     queue_stats: HashMap<u64, Arc<QueueStat>>,
+    /// Inv 148: tail in-flight GPU CB per queue so zero-work CBs can chain `EV_CB_DONE` in FIFO order without `vkQueueSubmit`.
+    queue_tails: HashMap<u64, Arc<std::sync::Mutex<Option<Vec<u64>>>>>,
+    empty_cbs_elided: u64,
     pso_names: IdMap<Arc<str>>,
     rps_meta: IdMap<RpsMeta>,
     elision_pso: IdMap<ElisionPsoInfo>,
@@ -4008,7 +4011,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4022,7 +4025,8 @@ impl State {
             self.tex_pool_hits,
             self.tex_pool_parks,
             self.cpu_premul_blits.get(),
-            self.cpu_copy_blits.get()
+            self.cpu_copy_blits.get(),
+            self.empty_cbs_elided
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -4216,6 +4220,8 @@ impl State {
             peer: String::new(),
             commits: 0,
             queue_stats: HashMap::new(),
+            queue_tails: HashMap::new(),
+            empty_cbs_elided: 0,
             pso_names: IdMap::default(),
             rps_meta: IdMap::default(),
             elision_pso: IdMap::default(),
@@ -4818,6 +4824,7 @@ impl State {
                     }
                     let removed_obj = self.objs.remove(&id);
                     self.queue_helper_epoch.remove(&id);
+                    self.queue_tails.remove(&id);
                     self.mirrors.remove(&id);
                     let was_proxy = self.proxies.remove(&id).is_some();
                     let was_proxy_view = self.proxy_views.remove(&id).is_some();
@@ -8233,6 +8240,7 @@ impl State {
                 }
             }
             if !planned.is_empty() {
+                cb_has_gpu_work = true;
                 if let Some(s) = &mut sum {
                     s.proxy_copies = planned.len();
                 }
@@ -8272,6 +8280,29 @@ impl State {
         }
         let out = self.out.clone();
         let qstat = self.queue_stats.entry(queue).or_insert_with(|| Arc::new(QueueStat::default())).clone();
+        // Inv 148 Rank 3: zero-work CB submit elision & FIFO completion chaining.
+        // A CB with no GPU commands, no unsignaled event wait, no host mirror readback, and no dumps has no Vulkan
+        // work to submit. Complete immediately if the queue is idle, or chain `EV_CB_DONE` behind the queue's tail
+        // in-flight GPU CB to preserve exact Metal FIFO completion ordering without a `vkQueueSubmit` + fence wakeup.
+        if !cb_has_gpu_work && !cb_has_unsignaled_wait && to_host_mirrors.is_empty() && dumps.is_empty() {
+            self.empty_cbs_elided += 1;
+            qstat.cbs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let chained = self.queue_tails.get(&queue).is_some_and(|tail| {
+                let mut guard = tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(pending) = guard.as_mut() {
+                    pending.push(id);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !chained {
+                let ev = encode_cb_done(id, 4, 0, 0.0, 0.0);
+                out(EV_CB_DONE, 0, &ev);
+            }
+            drop(flight);
+            return Ok(());
+        }
         let qstat_start = std::time::Instant::now();
         let t_commit = (*TIMING).then(|| std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new()));
         let t_commit2 = t_commit.clone();
@@ -8281,6 +8312,8 @@ impl State {
         let in_flight = self.in_flight_gpu_cbs.clone();
         in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let in_flight_done = in_flight.clone();
+        let tail_chain: Arc<std::sync::Mutex<Option<Vec<u64>>>> = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let tail_chain_done = tail_chain.clone();
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             in_flight_done.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             // GPU execution has already retired; release the submission epoch before any blocking socket/file I/O.
@@ -8315,6 +8348,13 @@ impl State {
                 cb.gpu_end_time() as f64 / 1e9,
             );
             out(EV_CB_DONE, 0, &ev);
+            let deferred = tail_chain_done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            if let Some(ids) = deferred {
+                for empty_id in ids {
+                    let empty_ev = encode_cb_done(empty_id, 4, 0, 0.0, 0.0);
+                    out(EV_CB_DONE, 0, &empty_ev);
+                }
+            }
         })
         .inspect_err(|_| {
             in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -8331,6 +8371,7 @@ impl State {
                 crate::hang::done(token, false);
             })
             .map_err(err("commit"))?;
+        self.queue_tails.insert(queue, tail_chain);
         #[cfg(feature = "surface-diag")]
         if let (Some(diag), Some(blits)) = (&mut self.surface_diag, writebacks) {
             diag.writeback.count += blits.count;
@@ -12276,5 +12317,48 @@ mod tests {
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
         assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_kill).is_err());
+    }
+
+    #[test]
+    fn empty_cb_fifo_chaining_preserves_order_and_completes_when_idle() {
+        let mut queue_tails: HashMap<u64, Arc<std::sync::Mutex<Option<Vec<u64>>>>> = HashMap::new();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+
+        let submit_empty = |tails: &HashMap<u64, Arc<std::sync::Mutex<Option<Vec<u64>>>>>, q: u64, id: u64| {
+            let chained = tails.get(&q).is_some_and(|tail| {
+                let mut guard = tail.lock().unwrap();
+                if let Some(pending) = guard.as_mut() {
+                    pending.push(id);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !chained {
+                emitted.lock().unwrap().push(id);
+            }
+        };
+
+        // 1. Idle queue completes immediately.
+        submit_empty(&queue_tails, 7, 100);
+        assert_eq!(*emitted.lock().unwrap(), vec![100]);
+
+        // 2. While GPU CB 101 is in flight on queue 7, empty CBs 102 and 103 chain behind it.
+        let tail = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        queue_tails.insert(7, tail.clone());
+        submit_empty(&queue_tails, 7, 102);
+        submit_empty(&queue_tails, 7, 103);
+        assert_eq!(*emitted.lock().unwrap(), vec![100]);
+
+        // 3. When GPU CB 101 completes, it emits 101 then drains 102, 103 in exact FIFO order.
+        emitted.lock().unwrap().push(101);
+        if let Some(ids) = tail.lock().unwrap().take() {
+            emitted.lock().unwrap().extend(ids);
+        }
+        assert_eq!(*emitted.lock().unwrap(), vec![100, 101, 102, 103]);
+
+        // 4. Subsequent empty CB after tail retired completes immediately.
+        submit_empty(&queue_tails, 7, 104);
+        assert_eq!(*emitted.lock().unwrap(), vec![100, 101, 102, 103, 104]);
     }
 }
