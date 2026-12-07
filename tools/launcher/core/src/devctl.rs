@@ -852,7 +852,9 @@ fn last_abort(dev: &Path, exe: &str) -> Option<(PathBuf, String)> {
             .lines()
             .rev()
             .find_map(|l| Some(format!("translator: {}", l.split_once("translator fatal: ")?.1.trim())))
-            .or_else(|| txt.lines().rev().find_map(parse_abort).map(|(ns, code, why)| if ns == "6" { format!("dyld: {why}") } else { format!("namespace {ns} code {code}: {why}") }))?;
+            .or_else(|| txt.lines().rev().find_map(parse_abort).map(|(ns, code, why)| if ns == "6" { format!("dyld: {why}") } else { format!("namespace {ns} code {code}: {why}") }))
+            .or_else(|| txt.lines().rev().find_map(|l| Some(format!("crash_info: {}", l.split_once("crash_info ")?.1.trim()))))
+            .or_else(|| txt.lines().rev().find_map(|l| Some(format!("objc: {}", l.split_once("last ObjC exception: ")?.1.trim()))))?;
         Some((p, why))
     })
 }
@@ -909,7 +911,7 @@ impl Symbolizer {
             let end = h.segments.iter().find(|g| g.name == "__TEXT").map_or(0, |g| g.vmaddr + g.vmsize);
             Some((end, crate::profile::symbols(h, mem, 0).into_iter().filter_map(|(a, n)| Some((a, n?))).collect()))
         };
-        if rest == "cache" {
+        if rest == "cache" || rest.starts_with("cache ") {
             let Some(k) = self.images.partition_point(|i| i.0 <= a).checked_sub(1).filter(|_| self.cache.is_some()) else { return format!("{pre}0x{hex}  (dyld cache)") };
             let (mh, path) = self.images[k].clone();
             let cache = self.cache.take();

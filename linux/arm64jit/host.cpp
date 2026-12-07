@@ -933,6 +933,8 @@ static void on_abrt(int sig, siginfo_t *si, void *uc) {
         else logf("  %p", bt[i]);
     }
     if (GuestThread *t = GuestThread::current()) {
+        if (t->last_objc_exception[0]) logf("last ObjC exception: %s", t->last_objc_exception);
+        dump_crash_info();
         logf("guest pc %#lx, in thunk %s", (unsigned long)t->jit->GetPC(), t->in_thunk >= 0 ? g_thunks[t->in_thunk].name.c_str() : "-");
         guest_backtrace(*t);
     } else {

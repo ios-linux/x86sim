@@ -11,6 +11,7 @@
 //   isa mask 0x7ffffffffffff8; cache at class+0x10; HIGH_16_BIG_ADDRS (mask<<48 | buckets);
 //   bucket = {imp^class, sel}; scan decrements; no SEL_HASH_SHIFT_XOR on this build.
 #include "a64.h"
+#include "macho.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -54,6 +55,20 @@ u64 g_dispatch_once_f = 0;
 u32 g_dispatch_once_f_w0 = 0;
 u64 g_objc_exc_throw = 0;
 u32 g_objc_exc_w0 = 0;
+u64 g_objc_exc_rethrow = 0;
+u32 g_objc_exc_rethrow_w0 = 0;
+
+static bool exc_w0_supported(u32 w0) {
+    return w0 == 0xd503237fu || w0 == 0xd503245fu ||          // pacibsp / bti c
+           (w0 & 0xff8003ffu) == 0xd10003ffu ||               // sub sp, sp, #imm{, lsl #12}
+           (w0 & 0xffc003e0u) == 0xa98003e0u ||               // stp Xt, Xt2, [sp, #simm7]!
+           (w0 & 0xffc003e0u) == 0xa90003e0u ||               // stp Xt, Xt2, [sp, #simm7]
+           (w0 & 0xffe00fe0u) == 0xf8000fe0u ||               // str Xt, [sp, #simm9]!
+           (w0 & 0xffc003e0u) == 0x6d8003e0u ||               // stp Dt, Dt2, [sp, #simm7]!
+           (w0 & 0xffe0ffe0u) == 0xaa0003e0u ||               // mov Xd, Xm
+           (w0 & 0x9f000000u) == 0x90000000u ||               // adrp Xd, #imm
+           (w0 & 0xfc000000u) == 0x14000000u;                 // b #rel
+}
 int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
 int g_arc_armed_autorelease = 0, g_arc_armed_opt = 0;
 int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
@@ -196,30 +211,31 @@ void native_objc_prepare(const std::string &cache_path) {
                 if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
         }
     }
-    // PR #77 (#60): hook _objc_exception_throw via MemoryReadCode SVC to capture thrown NSException name/reason.
+    // PR #77 / Inv 149 (#60): hook _objc_exception_{throw,rethrow} via MemoryReadCode SVC to capture thrown NSException name/reason.
     const char *exc_env = getenv("X86SIM_A64_EXC_DIAG");
     if (!exc_env || *exc_env != '0') {
-        u64 exc_addr = 0;
-        for (size_t i = 0; i < objc_names.size(); i++) {
-            if (objc_addrs[i] != ~0ull && objc_names[i] == "_objc_exception_throw") {
-                exc_addr = objc_addrs[i];
-                break;
+        auto arm_exc = [&](const char *sym, u64 &dst_addr, u32 &dst_w0) {
+            u64 addr = 0;
+            for (size_t i = 0; i < objc_names.size(); i++) {
+                if (objc_addrs[i] != ~0ull && objc_names[i] == sym) {
+                    addr = objc_addrs[i];
+                    break;
+                }
             }
-        }
-        if (exc_addr) {
+            if (!addr) return;
             std::vector<u32> ew;
             std::vector<uint8_t> eok;
-            cache_read_words(cache_path, {exc_addr}, 1, ew, eok);
+            cache_read_words(cache_path, {addr}, 1, ew, eok);
             const u32 w0 = !eok.empty() && eok[0] ? ew[0] : 0;
-            const bool exc_ok = w0 == 0xd503237fu || w0 == 0xd503245fu ||
-                                (w0 & 0xffc003ffu) == 0xd10003ffu ||
-                                (w0 & 0xffc003e0u) == 0xa98003e0u ||
-                                (w0 & 0xffe0ffe0u) == 0xaa0003e0u;
-            if (exc_ok) {
-                g_objc_exc_throw = exc_addr;
-                g_objc_exc_w0 = w0;
+            if (exc_w0_supported(w0)) {
+                dst_addr = addr;
+                dst_w0 = w0;
+            } else {
+                logf("objc_exc: skip %s at %#lx (unsupported w0=%#010x)", sym, (unsigned long)addr, w0);
             }
-        }
+        };
+        arm_exc("_objc_exception_throw", g_objc_exc_throw, g_objc_exc_w0);
+        arm_exc("_objc_exception_rethrow", g_objc_exc_rethrow, g_objc_exc_rethrow_w0);
     }
     if (dump_arc) {
         for (size_t i = 0; i < dyld_names.size(); i++)
@@ -502,7 +518,13 @@ void native_objc_prepare(const std::string &cache_path) {
     }
 }
 
-void native_objc_install() {
+void native_objc_install(GuestThread &t) {
+    // Inv 149: evict any pre-loaded AOT translations of _objc_exception_{throw,rethrow} so MemoryReadCode arms them
+    // (same zero-AOT-key-break pattern as dyldapi_install).
+    if (t.jit) {
+        if (g_objc_exc_throw) t.jit->InvalidateCacheRange(g_objc_exc_throw, 4);
+        if (g_objc_exc_rethrow) t.jit->InvalidateCacheRange(g_objc_exc_rethrow, 4);
+    }
     if (!g_arc_dump_syms.empty()) {
         static bool dumped;
         if (!dumped) {
@@ -748,7 +770,7 @@ static bool exc_safe_read(u64 addr, void *buf, size_t n) {
 static void exc_read_cstr(u64 addr, char *out, size_t cap) {
     out[0] = '\0';
     if (!cap) return;
-    char tmp[192]{};
+    char tmp[512]{};
     const size_t n = std::min(cap - 1, sizeof(tmp) - 1);
     if (!exc_safe_read(addr, tmp, n)) {
         // Retry byte-by-byte near page boundary.
@@ -837,34 +859,151 @@ static void exc_read_classname(u64 obj, char *out, size_t cap) {
     if (exc_safe_read(ro + 0x18, &name_ptr, 8)) exc_read_cstr(name_ptr, out, cap);
 }
 
+struct CrashReporterAnnotations {
+    u64 version;           // 4 or 5 on Darwin/iOS
+    u64 message;           // const char *
+    u64 signature_string;  // const char *
+    u64 backtrace;         // const char *
+    u64 message2;          // const char *
+    u64 thread;
+    u64 dialog_mode;
+    u64 abort_cause;
+};
+
+static void exc_read_crash_str(u64 addr, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!addr || cap < 2) return;
+    size_t pos = 0;
+    while (pos + 1 < cap) {
+        char chunk[64]{};
+        const size_t want = std::min<size_t>(sizeof chunk, cap - 1 - pos);
+        if (!exc_safe_read(addr + pos, chunk, want)) {
+            for (size_t i = 0; i < want && pos + 1 < cap; i++) {
+                char c = 0;
+                if (!exc_safe_read(addr + pos, &c, 1) || !c) { out[pos] = '\0'; return; }
+                out[pos++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : ((c >= 0x20 && c < 0x7f) ? c : '?');
+            }
+            break;
+        }
+        for (size_t i = 0; i < want; i++) {
+            const char c = chunk[i];
+            if (!c) { out[pos] = '\0'; return; }
+            out[pos++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : ((c >= 0x20 && c < 0x7f) ? c : '?');
+        }
+    }
+    out[pos] = '\0';
+}
+
 }  // namespace
 
+void dump_crash_info() {
+    static thread_local bool in_dump = false;
+    if (in_dump) return;
+    in_dump = true;
+
+    std::vector<std::pair<u64, std::string>> imgs;
+    a64_image_list(imgs);
+
+    int emitted = 0;
+    for (const auto &[mh_raw, path] : imgs) {
+        const u64 mh = mh_raw & GuestThread::kTbi;
+        mach_header_64 hdr{};
+        if (!exc_safe_read(mh, &hdr, sizeof hdr) || hdr.magic != MH_MAGIC_64) continue;
+        if (hdr.sizeofcmds == 0 || hdr.sizeofcmds > (2u << 20) || hdr.ncmds > 4096) continue;
+        std::vector<uint8_t> cmds(hdr.sizeofcmds);
+        if (!exc_safe_read(mh + sizeof(mach_header_64), cmds.data(), cmds.size())) continue;
+
+        u64 text_vm = 0;
+        bool have_text = false;
+        size_t off = 0;
+        for (u32 i = 0; i < hdr.ncmds && off + sizeof(load_command) <= cmds.size(); i++) {
+            const auto *lc = (const load_command *)(cmds.data() + off);
+            if (lc->cmdsize < sizeof(load_command) || off + lc->cmdsize > cmds.size()) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(segment_command_64)) {
+                const auto *sg = (const segment_command_64 *)lc;
+                if (!strncmp(sg->segname, "__TEXT", 16)) { text_vm = sg->vmaddr; have_text = true; break; }
+            }
+            off += lc->cmdsize;
+        }
+        if (!have_text) continue;
+        const u64 slide = mh - text_vm;
+
+        off = 0;
+        for (u32 i = 0; i < hdr.ncmds && off + sizeof(load_command) <= cmds.size(); i++) {
+            const auto *lc = (const load_command *)(cmds.data() + off);
+            if (lc->cmdsize < sizeof(load_command) || off + lc->cmdsize > cmds.size()) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(segment_command_64)) {
+                const auto *sg = (const segment_command_64 *)lc;
+                if (!strncmp(sg->segname, "__DATA", 16) || !strncmp(sg->segname, "__DATA_DIRTY", 16)) {
+                    const size_t max_s = (lc->cmdsize - sizeof(segment_command_64)) / sizeof(section_64);
+                    const size_t ns = std::min<size_t>(sg->nsects, max_s);
+                    const auto *sects = (const section_64 *)(sg + 1);
+                    for (size_t s = 0; s < ns; s++) {
+                        if (strncmp(sects[s].sectname, "__crash_info", 16) != 0) continue;
+                        if (sects[s].size < 40) continue;
+                        CrashReporterAnnotations ann{};
+                        if (!exc_safe_read(sects[s].addr + slide, &ann, std::min<size_t>(sizeof ann, sects[s].size)))
+                            continue;
+                        if (ann.version < 4 || ann.version > 6) continue;
+                        const char *base = strrchr(path.c_str(), '/');
+                        base = base ? base + 1 : path.c_str();
+                        char msg[1024]{};
+                        if (ann.message) {
+                            exc_read_crash_str(ann.message, msg, sizeof msg);
+                            if (msg[0]) { logf("crash_info [%s]: %s", base, msg); emitted++; }
+                        }
+                        if (ann.message2) {
+                            exc_read_crash_str(ann.message2, msg, sizeof msg);
+                            if (msg[0]) { logf("crash_info2 [%s]: %s", base, msg); emitted++; }
+                        }
+                    }
+                }
+            }
+            off += lc->cmdsize;
+        }
+    }
+    if (emitted == 0) logf("crash_info: (none populated across %zu loaded images)", imgs.size());
+    in_dump = false;
+}
+
 std::optional<u32> objc_exc_read_code(u64 a) {
-    if (__builtin_expect(g_objc_exc_throw && (a & GuestThread::kTbi) == g_objc_exc_throw, 0))
+    const u64 ca = a & GuestThread::kTbi;
+    if (__builtin_expect(g_objc_exc_throw && ca == g_objc_exc_throw, 0))
         return 0xd4000001u | (kObjcExcThrowSvc << 5);
+    if (__builtin_expect(g_objc_exc_rethrow && ca == g_objc_exc_rethrow, 0))
+        return 0xd4000001u | (kObjcExcRethrowSvc << 5);
     return std::nullopt;
 }
 
-void objc_exc_step(GuestThread &t) {
-    const u64 obj = t.x(0);
-    char cls[64]{}, name[128]{}, reason[256]{};
-    exc_read_classname(obj, cls, sizeof cls);
-    u64 name_obj = 0, reason_obj = 0;
-    if (obj && (int64_t)obj > 0) {
-        if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
-        if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+void objc_exc_step(GuestThread &t, bool is_rethrow) {
+    if (!is_rethrow) {
+        const u64 obj = t.x(0);
+        char cls[64]{}, name[128]{}, reason[512]{};
+        exc_read_classname(obj, cls, sizeof cls);
+        u64 name_obj = 0, reason_obj = 0;
+        if (obj && (int64_t)obj > 0) {
+            if (exc_safe_read(obj + 0x08, &name_obj, 8)) exc_read_nsstring(name_obj, name, sizeof name);
+            if (exc_safe_read(obj + 0x10, &reason_obj, 8)) exc_read_nsstring(reason_obj, reason, sizeof reason);
+        }
+        snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "%s: name='%s' reason='%s' obj=%#lx lr=%#lx",
+                 cls[0] ? cls : "?", name, reason, (unsigned long)obj, (unsigned long)t.x(30));
+        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+            logf("objc_exception_throw: %s", t.last_objc_exception);
+        }
+    } else if (!t.last_objc_exception[0]) {
+        snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "<rethrow> lr=%#lx", (unsigned long)t.x(30));
+        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+            logf("objc_exception_rethrow: %s", t.last_objc_exception);
+        }
     }
-    snprintf(t.last_objc_exception, sizeof t.last_objc_exception, "%s: name='%s' reason='%s' obj=%#lx lr=%#lx",
-             cls[0] ? cls : "?", name, reason, (unsigned long)obj, (unsigned long)t.x(30));
-    if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
-        logf("objc_exception_throw: %s", t.last_objc_exception);
-    }
-    // Replay verified w[0] of _objc_exception_throw; PC is already at entry + 4.
-    const u32 w0 = g_objc_exc_w0;
+    // Replay verified w[0] of _objc_exception_{throw,rethrow}; PC is already at entry + 4.
+    const u64 entry = is_rethrow ? g_objc_exc_rethrow : g_objc_exc_throw;
+    const u32 w0 = is_rethrow ? g_objc_exc_rethrow_w0 : g_objc_exc_w0;
     if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
         // pacibsp / bti c
-    } else if ((w0 & 0xffc003ffu) == 0xd10003ffu) {
-        const u32 imm = (w0 >> 10) & 0xfffu;
+    } else if ((w0 & 0xff8003ffu) == 0xd10003ffu) {
+        u64 imm = (w0 >> 10) & 0xfffu;
+        if ((w0 >> 22) & 1u) imm <<= 12;
         t.set_x(31, t.sp() - imm);
     } else if ((w0 & 0xffc003e0u) == 0xa98003e0u) {
         const int rt = (int)(w0 & 31u);
@@ -874,10 +1013,38 @@ void objc_exc_step(GuestThread &t) {
         t.set_x(31, sp);
         GuestThread::wr<u64>(sp, rt == 31 ? 0 : t.x(rt));
         GuestThread::wr<u64>(sp + 8, rt2 == 31 ? 0 : t.x(rt2));
+    } else if ((w0 & 0xffc003e0u) == 0xa90003e0u) {
+        const int rt = (int)(w0 & 31u);
+        const int rt2 = (int)((w0 >> 10) & 31u);
+        const int32_t simm7 = (int32_t)((w0 >> 15) << 25) >> 25;
+        const u64 sp = t.sp() + (int64_t)simm7 * 8;
+        GuestThread::wr<u64>(sp, rt == 31 ? 0 : t.x(rt));
+        GuestThread::wr<u64>(sp + 8, rt2 == 31 ? 0 : t.x(rt2));
+    } else if ((w0 & 0xffe00fe0u) == 0xf8000fe0u) {
+        const int rt = (int)(w0 & 31u);
+        const int32_t simm9 = (int32_t)((w0 >> 12) << 23) >> 23;
+        const u64 sp = t.sp() + (int64_t)simm9;
+        t.set_x(31, sp);
+        GuestThread::wr<u64>(sp, rt == 31 ? 0 : t.x(rt));
+    } else if ((w0 & 0xffc003e0u) == 0x6d8003e0u) {
+        const int rt = (int)(w0 & 31u);
+        const int rt2 = (int)((w0 >> 10) & 31u);
+        const int32_t simm7 = (int32_t)((w0 >> 15) << 25) >> 25;
+        const u64 sp = t.sp() + (int64_t)simm7 * 8;
+        t.set_x(31, sp);
+        GuestThread::wr<u64>(sp, t.d(rt));
+        GuestThread::wr<u64>(sp + 8, t.d(rt2));
     } else if ((w0 & 0xffe0ffe0u) == 0xaa0003e0u) {
         const int rd = (int)(w0 & 31u);
         const int rm = (int)((w0 >> 16) & 31u);
         if (rd != 31) t.set_x(rd, rm == 31 ? 0 : t.x(rm));
+    } else if ((w0 & 0x9f000000u) == 0x90000000u) {
+        const int rd = (int)(w0 & 31u);
+        const int64_t imm = ((int64_t)((int32_t)((((w0 >> 5) & 0x7ffffu) << 2) | ((w0 >> 29) & 3u)) << 11) >> 11) << 12;
+        if (rd != 31) t.set_x(rd, (entry & ~0xfffull) + (u64)imm);
+    } else if ((w0 & 0xfc000000u) == 0x14000000u) {
+        const int64_t off = (int64_t)((int32_t)((w0 & 0x3ffffffu) << 6) >> 6) * 4;
+        t.jit->SetPC(entry + (u64)off);
     }
 }
 
