@@ -11,7 +11,7 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan::Budget;
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, SlotClass, SlotInterface, SlotRef, Stage, StageInputAttributeDescriptor, StageInputDescriptor,
+    BufferKind, ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, SlotClass, SlotInterface, SlotRef, Stage, StageInputAttributeDescriptor, StageInputDescriptor,
     StageInputLayoutDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor, Window,
 };
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
@@ -507,6 +507,10 @@ struct Knobs {
     /// MTLVK_CPU_PREMUL_BLIT: execute eligible 1:1 `BrokerPlane` linear UNORM8 `PremulSrcOver`
     /// and opaque copy quads directly in host SIMD on CPU Vulkan devices (default true; "0" disables)
     cpu_premul_blit: bool,
+    /// MTLVK_ELIDE_UNCHANGED_SUBPASS: elide pure single-color Private offscreen render passes
+    /// (`Clear`/`DontCare`) whose inputs and uniforms match the last rendered 128-bit digest
+    /// (default true; "0" disables)
+    elide_unchanged_subpass: bool,
     /// MTLVK_QUAD_DIAG: 1-shot diagnostic logger for QuartzCore `VfxU10/TimgXc_Isrc` & `Vfx/Xc` draws
     quad_diag: bool,
     /// True iff any render-pass debug knob (`MTLVK_LOG_PASSES`, `MTLVK_DUMP_*`, `MTLVK_SKIP_*`,
@@ -537,6 +541,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let scoped_render_area = var("MTLVK_SCOPED_RENDER_AREA").as_deref() != Some("0");
     let tex_pool = var("MTLVK_TEX_POOL").as_deref() != Some("0");
     let cpu_premul_blit = var("MTLVK_CPU_PREMUL_BLIT").as_deref() != Some("0");
+    let elide_unchanged_subpass = var("MTLVK_ELIDE_UNCHANGED_SUBPASS").as_deref() != Some("0");
     let quad_diag = set("MTLVK_QUAD_DIAG");
     let any_render_debug = log_passes
         || dump_dir.is_some()
@@ -565,6 +570,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         scoped_render_area,
         tex_pool,
         cpu_premul_blit,
+        elide_unchanged_subpass,
         quad_diag,
         any_render_debug,
     }
@@ -2640,6 +2646,286 @@ struct QuadDiagState {
 
 /// Active render pass metadata for P5-1a scissor-bounded dirty-rect tracking on `LoadAction::Load`
 /// VRAM proxy attachments and cross-queue `opaque_alpha` tracking on `color_attachments[0]`.
+#[derive(Clone, Debug)]
+struct ElisionBufSlot {
+    index: u8,
+    start: u32,
+    len: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElisionVertexInput {
+    index: u8,
+    stride: u32,
+    step_function: VertexStepFunction,
+    step_rate: u32,
+}
+
+/// Compiler-proven pure resource footprint for unchanged offscreen sub-pass elision.
+/// Populated at `rps_new` ONLY when the shader has zero unbound/bindless/pointer-translated/
+/// writable resources and uses only standard vertex+fragment stages.
+#[derive(Clone, Debug)]
+struct ElisionPsoInfo {
+    pso_gen: u64,
+    vert_bufs: Vec<ElisionBufSlot>,
+    frag_bufs: Vec<ElisionBufSlot>,
+    vertex_inputs: Vec<ElisionVertexInput>,
+    vert_texs: Vec<u8>,
+    frag_texs: Vec<u8>,
+    vert_samps: Vec<u8>,
+    frag_samps: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedSubpass {
+    dst_gen: u64,
+    digest: [u64; 2],
+}
+
+#[derive(Default)]
+struct TexGenState {
+    seq: u64,
+    roots: IdMap<u64>,
+    external: IdSet,
+    gens: IdMap<u64>,
+    view_gens: IdMap<u64>,
+    obj_gens: IdMap<u64>,
+    subpass_cache: HashMap<(u64, u32, u32), CachedSubpass>,
+}
+
+impl TexGenState {
+    fn next_gen(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.seq
+    }
+
+    fn root_of(&self, id: u64) -> u64 {
+        *self.roots.get(&id).unwrap_or(&id)
+    }
+
+    fn gen_of_root(&self, root: u64) -> u64 {
+        self.gens.get(&root).copied().unwrap_or(0)
+    }
+
+    fn view_gen(&self, id: u64) -> u64 {
+        self.view_gens.get(&id).copied().unwrap_or(0)
+    }
+
+    fn obj_gen(&self, id: u64) -> u64 {
+        self.obj_gens.get(&id).copied().unwrap_or(0)
+    }
+
+    fn on_obj_new(&mut self, id: u64) -> u64 {
+        let g = self.next_gen();
+        self.obj_gens.insert(id, g);
+        g
+    }
+
+    fn on_new(&mut self, id: u64, external: bool) {
+        self.roots.insert(id, id);
+        self.view_gens.remove(&id);
+        if external {
+            self.external.insert(id);
+        } else {
+            self.external.remove(&id);
+        }
+        let g = self.next_gen();
+        self.gens.insert(id, g);
+        self.subpass_cache.retain(|&(r, _, _), _| r != id);
+    }
+
+    fn on_view(&mut self, id: u64, parent: u64) {
+        let root = self.root_of(parent);
+        self.roots.insert(id, root);
+        let g = self.next_gen();
+        self.view_gens.insert(id, g);
+    }
+
+    fn on_del(&mut self, id: u64, was_view: bool) {
+        self.roots.remove(&id);
+        self.view_gens.remove(&id);
+        self.obj_gens.remove(&id);
+        if !was_view {
+            self.external.remove(&id);
+            self.gens.remove(&id);
+            self.subpass_cache.retain(|&(r, _, _), _| r != id);
+        }
+    }
+
+    fn bump(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let root = self.root_of(id);
+        let g = self.next_gen();
+        self.gens.insert(root, g);
+    }
+}
+
+struct Hash128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl Hash128 {
+    fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.h1 ^= v;
+        self.h1 = self.h1.wrapping_mul(0x1000_0000_01b3);
+        self.h2 = self
+            .h2
+            .wrapping_add(v ^ 0x517c_c1b7_2722_0a95)
+            .rotate_left(27)
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+
+    fn write_bytes(&mut self, b: &[u8]) {
+        self.write_u64(b.len() as u64);
+        let mut chunks = b.chunks_exact(8);
+        for c in &mut chunks {
+            self.write_u64(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    fn finish(self) -> [u64; 2] {
+        [self.h1 ^ (self.h1 >> 33), self.h2 ^ (self.h2 >> 31)]
+    }
+}
+
+fn build_elision_pso_info(
+    desc: &RenderPipelineDescriptor,
+    translator: &metal2vulkan::device::Device,
+    pso_gen: u64,
+) -> Option<ElisionPsoInfo> {
+    if desc.fragment.is_none() {
+        return None;
+    }
+    let rp = translator.compile_render_pipeline(desc, &Budget::default()).ok()?;
+    let iface = &rp.interface;
+    if iface.reads_unbound_resources
+        || iface.writes_unbound_resources
+        || iface.writes_memory
+        || !iface.texture_writing_stages.is_empty()
+        || iface.needs_pointer_translation
+        || iface.needs_handle_translation
+        || iface.reaches_command_buffers
+    {
+        return None;
+    }
+    let mut info = ElisionPsoInfo {
+        pso_gen,
+        vert_bufs: Vec::new(),
+        frag_bufs: Vec::new(),
+        vertex_inputs: Vec::new(),
+        vert_texs: Vec::new(),
+        frag_texs: Vec::new(),
+        vert_samps: Vec::new(),
+        frag_samps: Vec::new(),
+    };
+    for (slot, si) in &iface.slots {
+        if slot.index >= 16 {
+            return None;
+        }
+        let idx = slot.index as u8;
+        match (slot.stage, slot.class) {
+            (Stage::Vertex, SlotClass::Buffer) | (Stage::Fragment, SlotClass::Buffer) => {
+                let (start, len) = match si {
+                    SlotInterface::Buffer(bs) => {
+                        if bs.access.write || bs.kind != BufferKind::Buffer {
+                            return None;
+                        }
+                        match bs.window {
+                            Window::Bounded { len: 0, .. } => continue,
+                            Window::Bounded { start, len }
+                                if start >= 0 && start <= u32::MAX as i64 && len <= u32::MAX as u64 =>
+                            {
+                                (start as u32, Some(len as u32))
+                            }
+                            _ => (0, None),
+                        }
+                    }
+                    _ => return None,
+                };
+                let entry = ElisionBufSlot { index: idx, start, len };
+                if slot.stage == Stage::Vertex {
+                    info.vert_bufs.push(entry);
+                } else {
+                    info.frag_bufs.push(entry);
+                }
+            }
+            (Stage::Vertex, SlotClass::Texture) => {
+                let SlotInterface::Texture(ts) = si else { return None };
+                if ts.storage || ts.access.write {
+                    return None;
+                }
+                info.vert_texs.push(idx);
+            }
+            (Stage::Fragment, SlotClass::Texture) => {
+                let SlotInterface::Texture(ts) = si else { return None };
+                if ts.storage || ts.access.write {
+                    return None;
+                }
+                info.frag_texs.push(idx);
+            }
+            (Stage::Vertex, SlotClass::Sampler) => info.vert_samps.push(idx),
+            (Stage::Fragment, SlotClass::Sampler) => info.frag_samps.push(idx),
+            _ => return None,
+        }
+    }
+    if let Some(vd) = &desc.vertex_descriptor {
+        let mut seen_bufs = BTreeSet::new();
+        for attr in vd.attributes.values() {
+            if attr.format == VertexFormat::Invalid {
+                continue;
+            }
+            if attr.buffer_index >= 16 {
+                return None;
+            }
+            seen_bufs.insert(attr.buffer_index);
+        }
+        for buf_idx in seen_bufs {
+            let layout = vd.layouts.get(&buf_idx)?;
+            let stride = layout.stride?;
+            if stride == 0 {
+                return None;
+            }
+            match layout.step_function {
+                VertexStepFunction::PerVertex if layout.step_rate == 1 => {}
+                VertexStepFunction::Constant => {}
+                VertexStepFunction::PerInstance if layout.step_rate >= 1 => {}
+                _ => return None,
+            }
+            info.vertex_inputs.push(ElisionVertexInput {
+                index: buf_idx as u8,
+                stride,
+                step_function: layout.step_function,
+                step_rate: layout.step_rate,
+            });
+        }
+    }
+    info.vert_bufs.sort_by_key(|b| b.index);
+    info.frag_bufs.sort_by_key(|b| b.index);
+    info.vertex_inputs.sort_by_key(|v| v.index);
+    info.vert_texs.sort_unstable();
+    info.frag_texs.sort_unstable();
+    info.vert_samps.sort_unstable();
+    info.frag_samps.sort_unstable();
+    Some(info)
+}
+
 struct ActivePass {
     load_proxies: Vec<u64>,
     pass_w: u32,
@@ -2657,6 +2943,10 @@ struct ActivePass {
     color0_resolve_writes: bool,
     color0_resolve_unorm8: bool,
     secondary_written_colors: Vec<u64>,
+    /// All written attachment IDs (color, resolve, depth, stencil) for `tex_gen` invalidation.
+    all_written_attachments: Vec<u64>,
+    /// If set, stores `((dst_root, level, slice), digest)` into `subpass_cache` after execution.
+    pending_subpass_cache: Option<((u64, u32, u32), [u64; 2])>,
     /// Writable textures bound via `C_RE_TEXTURE` in this pass; `alpha_state` is invalidated
     /// lazily on `C_RE_DRAW*` only when the active RPS has `may_write_texture == true`.
     writable_bound_tex: Vec<u64>,
@@ -2683,6 +2973,8 @@ impl Default for ActivePass {
             color0_resolve_writes: false,
             color0_resolve_unorm8: false,
             secondary_written_colors: Vec::new(),
+            all_written_attachments: Vec::new(),
+            pending_subpass_cache: None,
             writable_bound_tex: Vec::new(),
             pass_alpha: TexAlphaState::NonOpaque,
             diag: None,
@@ -2975,6 +3267,10 @@ pub struct State {
     queue_stats: HashMap<u64, Arc<QueueStat>>,
     pso_names: IdMap<Arc<str>>,
     rps_meta: IdMap<RpsMeta>,
+    elision_pso: IdMap<ElisionPsoInfo>,
+    tex_gen_state: RefCell<TexGenState>,
+    pending_gpu_written_bufs: IdSet,
+    unchanged_subpasses_elided: Cell<u64>,
     opaque_tex: RefCell<IdMap<TexAlphaState>>,
     empty_passes_elided: Cell<u64>,
     quad_clears_folded: Cell<u64>,
@@ -3155,10 +3451,11 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
+            self.unchanged_subpasses_elided.get(),
             self.quad_clears_folded.get(),
             self.quad_blits_bypassed.get(),
             self.quad_hole_blits_bypassed.get(),
@@ -3364,6 +3661,10 @@ impl State {
             queue_stats: HashMap::new(),
             pso_names: IdMap::default(),
             rps_meta: IdMap::default(),
+            elision_pso: IdMap::default(),
+            tex_gen_state: RefCell::new(TexGenState::default()),
+            pending_gpu_written_bufs: IdSet::default(),
+            unchanged_subpasses_elided: Cell::new(0),
             opaque_tex: RefCell::new(IdMap::default()),
             empty_passes_elided: Cell::new(0),
             quad_clears_folded: Cell::new(0),
@@ -3449,8 +3750,10 @@ impl State {
             .get(&active_pass.cur_rps)
             .is_none_or(|m| m.may_write_texture);
         if may_write {
+            let mut tg = self.tex_gen_state.borrow_mut();
             for &tid in &active_pass.writable_bound_tex {
                 self.set_tex_opaque_alpha(tid, false);
+                tg.bump(tid);
             }
         }
     }
@@ -3525,6 +3828,16 @@ impl State {
         for &cid in &active_pass.secondary_written_colors {
             self.set_tex_alpha_state(cid, TexAlphaState::NonOpaque);
         }
+        {
+            let mut tg = self.tex_gen_state.borrow_mut();
+            for &aid in &active_pass.all_written_attachments {
+                tg.bump(aid);
+            }
+            if let Some((key, digest)) = active_pass.pending_subpass_cache.take() {
+                let dst_gen = tg.gen_of_root(key.0);
+                tg.subpass_cache.insert(key, CachedSubpass { dst_gen, digest });
+            }
+        }
         active_pass.load_proxies.clear();
         active_pass.color0_id = 0;
         active_pass.color0_writes = false;
@@ -3532,6 +3845,7 @@ impl State {
         active_pass.color0_resolve_writes = false;
         active_pass.color0_resolve_unorm8 = false;
         active_pass.secondary_written_colors.clear();
+        active_pass.all_written_attachments.clear();
         active_pass.writable_bound_tex.clear();
         active_pass.pass_alpha = TexAlphaState::NonOpaque;
         active_pass.viewport = None;
@@ -3958,6 +4272,8 @@ impl State {
                     let removed_kind = self.kinds.remove(&id);
                     self.pso_names.remove(&id);
                     self.rps_meta.remove(&id);
+                    self.elision_pso.remove(&id);
+                    self.pending_gpu_written_bufs.remove(&id);
                     self.opaque_tex.borrow_mut().remove(&id);
                     self.sync.on_obj_del(id);
                     let was_view = if let Some(view_root) = self.tex_view_parent.remove(&id) {
@@ -3971,6 +4287,7 @@ impl State {
                     } else {
                         false
                     };
+                    self.tex_gen_state.borrow_mut().on_del(id, was_view);
                     let has_children = self.tex_child_views.get(&id).copied().unwrap_or(0) > 0;
                     let mut held = self.idx.remove(&id);
                     let removed_proxy_key = self.proxy_keys.remove(&id);
@@ -4575,6 +4892,7 @@ impl State {
         };
         let rid = s.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Sampler(s));
+        self.tex_gen_state.borrow_mut().on_obj_new(id);
         self.hold_index(id, IndexClass::Sampler, Some(index));
         Ok(rid)
     }
@@ -4675,6 +4993,7 @@ impl State {
                     self.objs.insert(id, Obj::Tex(entry.tex));
                     self.set_tex_opaque_alpha(id, false);
                     self.sync.on_tex_new(id);
+                    self.tex_gen_state.borrow_mut().on_new(id, false);
                     return Ok(rid);
                 }
             }
@@ -4691,6 +5010,7 @@ impl State {
         let rid = t.gpu_resource_id().to_bits();
         self.objs.insert(id, Obj::Tex(t));
         self.sync.on_tex_new(id);
+        self.tex_gen_state.borrow_mut().on_new(id, false);
         Ok(rid)
     }
 
@@ -4760,6 +5080,7 @@ impl State {
                                 }
                             }
                             self.sync.on_tex_new_buf(id, buf, shader_writable);
+                            self.tex_gen_state.borrow_mut().on_new(id, true);
                             if self.log {
                                 eprintln!("mtlvk: IOSurface texture {id:#x} uses broker allocation");
                             }
@@ -4880,6 +5201,7 @@ impl State {
                     self.objs.insert(id, Obj::Tex(v));
                     self.kinds.insert(id, (Kind::TexProxy, 0));
                     self.sync.on_tex_new_buf(id, buf, shader_writable);
+                    self.tex_gen_state.borrow_mut().on_new(id, true);
                     return Ok(rid);
                 }
                 Err(e) => eprintln!("mtlvk: texture {id:#x}: no VRAM proxy ({e}); drawing into the surface"),
@@ -4890,6 +5212,7 @@ impl State {
         self.objs.insert(id, Obj::Tex(t));
         self.kinds.insert(id, (Kind::TexOverBuf, 0));
         self.sync.on_tex_new_buf(id, buf, shader_writable);
+        self.tex_gen_state.borrow_mut().on_new(id, true);
         #[cfg(feature = "surface-diag")]
         if let Some(diag) = &mut self.surface_diag {
             diag.over_buffer_textures += 1;
@@ -4969,6 +5292,7 @@ impl State {
         self.tex_view_parent.insert(id, view_root);
         *self.tex_child_views.entry(view_root).or_insert(0) += 1;
         self.sync.on_tex_view(id, parent);
+        self.tex_gen_state.borrow_mut().on_view(id, parent);
         Ok(rid)
     }
 
@@ -5221,6 +5545,12 @@ impl State {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
+        let pso_gen = self.tex_gen_state.borrow_mut().on_obj_new(id);
+        if KNOBS.elide_unchanged_subpass && meta.single_color_only && !meta.may_write_texture {
+            if let Some(ei) = build_elision_pso_info(&desc, self.device.translator(), pso_gen) {
+                self.elision_pso.insert(id, ei);
+            }
+        }
         self.rps_meta.insert(id, meta);
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
@@ -5247,6 +5577,7 @@ impl State {
         d.back_face_stencil = face(r)?;
         let s = self.device.new_depth_stencil_state(&d);
         self.objs.insert(id, Obj::Dss(s));
+        self.tex_gen_state.borrow_mut().on_obj_new(id);
         Ok(())
     }
 
@@ -5400,6 +5731,7 @@ impl State {
         let (bpr, bpi, len) = (r.u64(), r.u64(), r.u64());
         let data = r.bytes(len as usize);
         self.set_tex_opaque_alpha(id, false);
+        self.tex_gen_state.borrow_mut().bump(id);
         let backing_buf = self.sync.backing_buf(id);
         let backed_mirror = backing_buf.and_then(|b| self.mirrors.get(&b)).cloned();
         if let (Some(b), Some(m)) = (backing_buf, &backed_mirror) {
@@ -5570,6 +5902,361 @@ impl State {
             BufSlot::Bytes(b) => Some(b),
             BufSlot::Buf(id, off) => self.host_buf_bytes(id, off, dirty_bufs),
         }
+    }
+
+    fn elision_buf_bytes(&self, id: u64, off: u64, dirty_bufs: &IdSet) -> Option<&[u8]> {
+        if self.pending_gpu_written_bufs.contains(&id) {
+            return None;
+        }
+        self.host_buf_bytes(id, off, dirty_bufs)
+    }
+
+    fn elision_slot_bytes<'a>(&'a self, slot: BufSlot<'a>, dirty_bufs: &IdSet) -> Option<&'a [u8]> {
+        match slot {
+            BufSlot::None => None,
+            BufSlot::Bytes(b) => Some(b),
+            BufSlot::Buf(id, off) => self.elision_buf_bytes(id, off, dirty_bufs),
+        }
+    }
+
+    /// Computes a deterministic 128-bit digest of a pure single-color `Kind::TexPrivate` offscreen
+    /// render pass (`LoadAction::Clear` or `DontCare`, `StoreAction::Store`) when every read input
+    /// (buffers, vertex inputs, samplers, and non-external private textures) is provably captured.
+    /// Returns `None` conservatively if any resource, command, or size limit cannot be proven pure.
+    fn compute_subpass_elision_digest(
+        &self,
+        pass: &RenderPassDescriptor,
+        ap: &ActivePass,
+        cmds: &[(u32, &[u8])],
+        pass_idx: usize,
+        end_idx: usize,
+        dirty_bufs: &IdSet,
+    ) -> Option<((u64, u32, u32), [u64; 2])> {
+        const MAX_HASH_BYTES: usize = 16 * 1024;
+        let att0 = &pass.color_attachments[0];
+        if att0.texture.is_none()
+            || att0.resolve_texture.is_some()
+            || att0.depth_plane != 0
+            || !matches!(att0.load_action, LoadAction::Clear | LoadAction::DontCare)
+            || !matches!(att0.store_action, StoreAction::Store)
+            || pass.color_attachments[1..].iter().any(|a| a.texture.is_some())
+            || pass.depth_attachment.texture.is_some()
+            || pass.stencil_attachment.texture.is_some()
+            || pass.render_target_array_length > 1
+            || pass.default_raster_sample_count > 1
+            || ap.color0_id == 0
+            || !ap.color0_writes
+            || ap.all_written_attachments.len() != 1
+            || ap.all_written_attachments[0] != ap.color0_id
+        {
+            return None;
+        }
+        let tg = self.tex_gen_state.borrow();
+        let dst_root = tg.root_of(ap.color0_id);
+        if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate, _)))
+            || tg.external.contains(&dst_root)
+            || tg.gen_of_root(dst_root) == 0
+        {
+            return None;
+        }
+        let cache_key = (dst_root, att0.level, att0.slice);
+        let mut h = Hash128::new();
+        h.write_u64(0x5355_4250_4153_5331); // "SUBPASS1"
+        h.write_u64(dst_root);
+        h.write_u64(tg.view_gen(ap.color0_id));
+        h.write_u64(((att0.level as u64) << 32) | (att0.slice as u64));
+        h.write_u64(((ap.pass_w as u64) << 32) | (ap.pass_h as u64));
+        match att0.load_action {
+            LoadAction::Clear => {
+                h.write_u64(2);
+                h.write_u64(att0.clear_color.red.to_bits());
+                h.write_u64(att0.clear_color.green.to_bits());
+                h.write_u64(att0.clear_color.blue.to_bits());
+                h.write_u64(att0.clear_color.alpha.to_bits());
+            }
+            LoadAction::DontCare => h.write_u64(0),
+            _ => return None,
+        }
+
+        let mut cur_rps: u64 = 0;
+        let mut vert_bufs = [BufSlot::None; 16];
+        let mut frag_bufs = [BufSlot::None; 16];
+        let mut vert_texs = [0u64; 16];
+        let mut frag_texs = [0u64; 16];
+        let mut vert_samps = [(0u64, 0u32, 0u32, 0u32); 16];
+        let mut frag_samps = [(0u64, 0u32, 0u32, 0u32); 16];
+        let mut budget = MAX_HASH_BYTES;
+
+        for &(kind, body) in &cmds[pass_idx + 1..end_idx] {
+            let mut c = Rd::new(body);
+            match kind {
+                C_RE_PIPELINE => {
+                    let id = c.u64();
+                    if c.short {
+                        return None;
+                    }
+                    let info = self.elision_pso.get(&id)?;
+                    cur_rps = id;
+                    h.write_u64(kind as u64);
+                    h.write_u64(info.pso_gen);
+                }
+                C_RE_BUFFER => {
+                    let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
+                    if c.short || stage >= 2 || index >= 16 {
+                        return None;
+                    }
+                    let slot = if b == 0 { BufSlot::None } else { BufSlot::Buf(b, off) };
+                    if stage == 0 {
+                        vert_bufs[index as usize] = slot;
+                    } else {
+                        frag_bufs[index as usize] = slot;
+                    }
+                }
+                C_RE_BUFFER_OFFSET => {
+                    let (off, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if c.short || stage >= 2 || index >= 16 {
+                        return None;
+                    }
+                    let arr = if stage == 0 { &mut vert_bufs } else { &mut frag_bufs };
+                    match &mut arr[index as usize] {
+                        BufSlot::Buf(_, o) => *o = off,
+                        _ => return None,
+                    }
+                }
+                C_RE_BYTES => {
+                    let (stage, index, len, _) = (c.u32(), c.u32(), c.u32(), c.u32());
+                    let bytes = c.bytes(len as usize);
+                    if c.short || stage >= 2 || index >= 16 {
+                        return None;
+                    }
+                    if stage == 0 {
+                        vert_bufs[index as usize] = BufSlot::Bytes(bytes);
+                    } else {
+                        frag_bufs[index as usize] = BufSlot::Bytes(bytes);
+                    }
+                }
+                C_RE_TEXTURE => {
+                    let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if c.short || stage >= 2 || index >= 16 {
+                        return None;
+                    }
+                    if stage == 0 {
+                        vert_texs[index as usize] = tid;
+                    } else {
+                        frag_texs[index as usize] = tid;
+                    }
+                }
+                C_RE_SAMPLER => {
+                    let (sid, stage, index, has_lod, lmin, lmax) =
+                        (c.u64(), c.u32(), c.u32(), c.u32(), c.f32(), c.f32());
+                    if c.short || stage >= 2 || index >= 16 {
+                        return None;
+                    }
+                    let entry = (sid, has_lod, lmin.to_bits(), lmax.to_bits());
+                    if stage == 0 {
+                        vert_samps[index as usize] = entry;
+                    } else {
+                        frag_samps[index as usize] = entry;
+                    }
+                }
+                C_RE_VIEWPORT
+                | C_RE_VIEWPORTS
+                | C_RE_SCISSOR
+                | C_RE_SCISSORS
+                | C_RE_CULL
+                | C_RE_WINDING
+                | C_RE_FILL
+                | C_RE_DEPTH_CLIP
+                | C_RE_DEPTH_BIAS
+                | C_RE_STENCIL_REF
+                | C_RE_BLEND_COLOR => {
+                    h.write_u64(kind as u64);
+                    h.write_bytes(body);
+                }
+                C_RE_DSS => {
+                    let id = c.u64();
+                    if c.short {
+                        return None;
+                    }
+                    let g = if id == 0 {
+                        0
+                    } else {
+                        let g = tg.obj_gen(id);
+                        if g == 0 {
+                            return None;
+                        }
+                        g
+                    };
+                    h.write_u64(kind as u64);
+                    h.write_u64(g);
+                }
+                C_RE_USE => {
+                    let (_res, raw_usage, _is_tex) = (c.u64(), c.u32(), c.u32());
+                    if c.short || (raw_usage & 2) != 0 {
+                        return None;
+                    }
+                }
+                C_RE_DRAW | C_RE_DRAW_INDEXED => {
+                    let info = self.elision_pso.get(&cur_rps)?;
+                    h.write_u64(kind as u64);
+                    h.write_u64(info.pso_gen);
+                    let (max_v, inst, base_inst): (u32, u32, u32) = if kind == C_RE_DRAW {
+                        let (p, start, count, inst, base_inst) =
+                            (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+                        if c.short {
+                            return None;
+                        }
+                        h.write_u64(((p as u64) << 32) | (start as u64));
+                        h.write_u64(((count as u64) << 32) | (inst as u64));
+                        h.write_u64(base_inst as u64);
+                        (start.checked_add(count)?, inst, base_inst)
+                    } else {
+                        let (p, count, it_raw, inst) = (c.u32(), c.u32(), c.u32(), c.u32());
+                        let (ib, off, base_vertex, base_inst) =
+                            (c.u64(), c.u64(), c.i32(), c.u32());
+                        if c.short || base_vertex < 0 {
+                            return None;
+                        }
+                        let it = IndexType::try_from(it_raw).ok()?;
+                        let idx_stride = match it {
+                            IndexType::UInt16 => 2usize,
+                            IndexType::UInt32 => 4usize,
+                        };
+                        let ib_len = (count as usize).checked_mul(idx_stride)?;
+                        if ib_len > budget {
+                            return None;
+                        }
+                        let ib_all = self.elision_buf_bytes(ib, off, dirty_bufs)?;
+                        let ib_slice = ib_all.get(..ib_len)?;
+                        budget -= ib_len;
+                        h.write_u64(((p as u64) << 32) | (count as u64));
+                        h.write_u64(((it_raw as u64) << 32) | (inst as u64));
+                        h.write_u64(((base_vertex as u32 as u64) << 32) | (base_inst as u64));
+                        h.write_bytes(ib_slice);
+                        let mut max_idx = 0u32;
+                        if count > 0 {
+                            match it {
+                                IndexType::UInt16 => {
+                                    for ch in ib_slice.chunks_exact(2) {
+                                        let v = u16::from_le_bytes([ch[0], ch[1]]) as u32;
+                                        if v > max_idx {
+                                            max_idx = v;
+                                        }
+                                    }
+                                }
+                                IndexType::UInt32 => {
+                                    for ch in ib_slice.chunks_exact(4) {
+                                        let v = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                                        if v > max_idx {
+                                            max_idx = v;
+                                        }
+                                    }
+                                }
+                            }
+                            let mv = max_idx.checked_add(1)?.checked_add(base_vertex as u32)?;
+                            (mv, inst, base_inst)
+                        } else {
+                            (0, inst, base_inst)
+                        }
+                    };
+
+                    for vi in &info.vertex_inputs {
+                        let bytes = self.elision_slot_bytes(vert_bufs[vi.index as usize], dirty_bufs)?;
+                        let n_elems: usize = match vi.step_function {
+                            VertexStepFunction::PerVertex => max_v as usize,
+                            VertexStepFunction::Constant => 1,
+                            VertexStepFunction::PerInstance => {
+                                let total = (base_inst as u64).checked_add(inst as u64)?;
+                                usize::try_from(total.div_ceil(vi.step_rate as u64)).ok()?
+                            }
+                            _ => return None,
+                        };
+                        let n_bytes = n_elems.checked_mul(vi.stride as usize)?;
+                        if n_bytes > budget {
+                            return None;
+                        }
+                        let slice = bytes.get(..n_bytes)?;
+                        budget -= n_bytes;
+                        h.write_u64(0x100 | (vi.index as u64));
+                        h.write_bytes(slice);
+                    }
+
+                    for (stage_tag, bufs, slots) in [
+                        (0x200u64, &vert_bufs, &info.vert_bufs),
+                        (0x300u64, &frag_bufs, &info.frag_bufs),
+                    ] {
+                        for bs in slots {
+                            let bytes = self.elision_slot_bytes(bufs[bs.index as usize], dirty_bufs)?;
+                            let start = bs.start as usize;
+                            let slice = match bs.len {
+                                Some(len) => {
+                                    let end = start.checked_add(len as usize)?;
+                                    bytes.get(start..end)?
+                                }
+                                None => bytes.get(start..)?,
+                            };
+                            if slice.len() > budget {
+                                return None;
+                            }
+                            budget -= slice.len();
+                            h.write_u64(stage_tag | (bs.index as u64));
+                            h.write_bytes(slice);
+                        }
+                    }
+
+                    for (stage_tag, texs, slots) in [
+                        (0x400u64, &vert_texs, &info.vert_texs),
+                        (0x500u64, &frag_texs, &info.frag_texs),
+                    ] {
+                        for &idx in slots {
+                            let tid = texs[idx as usize];
+                            h.write_u64(stage_tag | (idx as u64));
+                            if tid == 0 {
+                                h.write_u64(0);
+                                h.write_u64(0);
+                                h.write_u64(0);
+                            } else {
+                                let root = tg.root_of(tid);
+                                if tg.external.contains(&root) {
+                                    return None;
+                                }
+                                let g = tg.gen_of_root(root);
+                                if g == 0 {
+                                    return None;
+                                }
+                                h.write_u64(root);
+                                h.write_u64(g);
+                                h.write_u64(tg.view_gen(tid));
+                            }
+                        }
+                    }
+
+                    for (stage_tag, samps, slots) in [
+                        (0x600u64, &vert_samps, &info.vert_samps),
+                        (0x700u64, &frag_samps, &info.frag_samps),
+                    ] {
+                        for &idx in slots {
+                            let (sid, has_lod, lmin_bits, lmax_bits) = samps[idx as usize];
+                            h.write_u64(stage_tag | (idx as u64));
+                            let sg = if sid == 0 {
+                                0
+                            } else {
+                                let g = tg.obj_gen(sid);
+                                if g == 0 {
+                                    return None;
+                                }
+                                g
+                            };
+                            h.write_u64(sg);
+                            h.write_u64(((has_lod as u64) << 32) | (lmin_bits as u64));
+                            h.write_u64(lmax_bits as u64);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((cache_key, h.finish()))
     }
 
     fn is_quad_fast_pass(&self, pass: &RenderPassDescriptor, ap: &ActivePass) -> bool {
@@ -6650,6 +7337,9 @@ impl State {
         if track_mirrors {
             self.cb_access.clear();
         }
+        if self.in_flight_gpu_cbs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            self.pending_gpu_written_bufs.clear();
+        }
         let mut cb_gpu_written_bufs = IdSet::default();
         // Pre-index command slices (zero-copy borrow of payload) so render passes can look ahead
         // for drawless Load-only pass elision and Stage B quad fast-paths.
@@ -6675,7 +7365,7 @@ impl State {
                 if self.log {
                     eprintln!("mtlvk: cb {id:#x}: command {kind} ({} bytes)", body.len());
                 }
-                let (mut pass, ap) = self.pass(&mut c, render_debug)?;
+                let (mut pass, mut ap) = self.pass(&mut c, render_debug)?;
                 if let Some(end_idx) = empty_end {
                     if is_elidable_empty_load_pass(&pass) {
                         enc.end()?;
@@ -6683,6 +7373,40 @@ impl State {
                         self.empty_passes_elided.set(self.empty_passes_elided.get() + 1);
                         cmd_idx = end_idx + 1;
                         continue;
+                    }
+                }
+                if KNOBS.elide_unchanged_subpass && !render_debug {
+                    if let Some(end_idx) = find_render_pass_end(&cmds, cmd_idx) {
+                        enc.end()?;
+                        self.finalize_active_pass(&mut active_pass);
+                        if let Some((cache_key, digest)) = self.compute_subpass_elision_digest(
+                            &pass,
+                            &ap,
+                            &cmds,
+                            cmd_idx,
+                            end_idx,
+                            &cb_gpu_written_bufs,
+                        ) {
+                            let hit = {
+                                let tg = self.tex_gen_state.borrow();
+                                let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                tg.subpass_cache
+                                    .get(&cache_key)
+                                    .is_some_and(|e| e.dst_gen == cur_dst_gen && e.digest == digest)
+                            };
+                            if hit {
+                                if let Some(s) = &mut sum {
+                                    for &(pk, pb) in &cmds[cmd_idx..=end_idx] {
+                                        self.summarize(s, pk, pb);
+                                    }
+                                }
+                                self.unchanged_subpasses_elided
+                                    .set(self.unchanged_subpasses_elided.get() + 1);
+                                cmd_idx = end_idx + 1;
+                                continue;
+                            }
+                            ap.pending_subpass_cache = Some((cache_key, digest));
+                        }
                     }
                 }
                 if KNOBS.quad_blit_bypass && !render_debug && !KNOBS.quad_diag && self.is_quad_fast_pass(&pass, &ap) {
@@ -6754,13 +7478,14 @@ impl State {
             if track_mirrors {
                 self.sync.record_command(&mut self.cb_access, kind, body);
             }
-            if KNOBS.quad_blit_bypass {
+            if KNOBS.quad_blit_bypass || KNOBS.elide_unchanged_subpass {
                 match kind {
                     C_COPY_BB => {
                         let mut dc = Rd::new(body);
                         let (_s, _so, d) = (dc.u64(), dc.u64(), dc.u64());
                         if d != 0 {
                             cb_gpu_written_bufs.insert(d);
+                            self.pending_gpu_written_bufs.insert(d);
                         }
                     }
                     C_COPY_TB => {
@@ -6769,6 +7494,7 @@ impl State {
                         let d = dc.u64();
                         if d != 0 {
                             cb_gpu_written_bufs.insert(d);
+                            self.pending_gpu_written_bufs.insert(d);
                         }
                     }
                     C_FILL | C_CS_BUFFER => {
@@ -6776,6 +7502,15 @@ impl State {
                         let b = dc.u64();
                         if b != 0 {
                             cb_gpu_written_bufs.insert(b);
+                            self.pending_gpu_written_bufs.insert(b);
+                        }
+                    }
+                    C_CS_USE | C_RE_USE => {
+                        let mut dc = Rd::new(body);
+                        let (res, raw_usage, is_tex) = (dc.u64(), dc.u32(), dc.u32());
+                        if is_tex == 0 && (raw_usage & 2) != 0 && res != 0 {
+                            cb_gpu_written_bufs.insert(res);
+                            self.pending_gpu_written_bufs.insert(res);
                         }
                     }
                     _ => {}
@@ -7165,6 +7900,7 @@ impl State {
                 } else {
                     self.mark(d);
                 }
+                self.tex_gen_state.borrow_mut().bump(d);
                 let layout = BufferLayout { offset: so, bytes_per_row: bpr, bytes_per_image: bpi };
                 enc.copy_from_buffer(self.buf(s)?, layout, size, self.tex(d)?, place(slice, level, origin)).map_err(err("copy buffer to texture"))?;
             }
@@ -7194,6 +7930,7 @@ impl State {
                 } else {
                     self.mark(d);
                 }
+                self.tex_gen_state.borrow_mut().bump(d);
                 enc.copy_from_texture(self.tex(s)?, place(ss, sl, so), size, self.tex(d)?, place(ds, dl, dor)).map_err(err("copy texture"))?;
             }
             C_FILL => {
@@ -7206,6 +7943,7 @@ impl State {
                 if KNOBS.log_passes {
                     eprintln!("mtlvk: blit kind {kind} texture {t:#x}");
                 }
+                self.tex_gen_state.borrow_mut().bump(t);
                 enc.generate_mipmaps(self.tex(t)?).map_err(err("mipmaps"))?;
             }
         }
@@ -7250,6 +7988,7 @@ impl State {
                 if tex.is_some_and(|tex| compute_texture_is_writable(tex.descriptor().usage)) {
                     self.mark(t);
                     self.set_tex_opaque_alpha(t, false);
+                    self.tex_gen_state.borrow_mut().bump(t);
                 }
                 enc.set_texture(tex, index).map_err(e)?;
             }
@@ -7290,6 +8029,7 @@ impl State {
                 let (res, raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
                 if is_tex != 0 && (raw_usage & 2) != 0 {
                     self.set_tex_opaque_alpha(res, false);
+                    self.tex_gen_state.borrow_mut().bump(res);
                 }
                 let usage = resource_usage(raw_usage);
                 let r = if is_tex != 0 { Resource::Texture(self.tex(res)?) } else { Resource::Buffer(self.buf(res)?) };
@@ -7802,6 +8542,7 @@ impl State {
                 let (res, raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
                 if is_tex != 0 && (raw_usage & 2) != 0 {
                     self.set_tex_opaque_alpha(res, false);
+                    self.tex_gen_state.borrow_mut().bump(res);
                 }
                 let usage = resource_usage(raw_usage);
                 let r = if is_tex != 0 { Resource::Texture(self.tex(res)?) } else { Resource::Buffer(self.buf(res)?) };
@@ -7900,10 +8641,17 @@ impl State {
         let mut pass_load0 = 0u32;
         let mut pass_clear0_a = 0.0f64;
         let mut secondary_written_colors = Vec::new();
+        let mut all_written_attachments = Vec::new();
         for (i, at) in colors.into_iter().enumerate() {
             let Some(at) = at else { continue };
             if at.tex.is_none() || i >= pass.color_attachments.len() {
                 continue;
+            }
+            if store_action_writes_attachment(at.store) && at.tex_id != 0 {
+                all_written_attachments.push(at.tex_id);
+            }
+            if store_action_writes_resolve(at.store) && at.resolve_id != 0 {
+                all_written_attachments.push(at.resolve_id);
             }
             if i == 0 {
                 color0_id = at.tex_id;
@@ -7956,6 +8704,12 @@ impl State {
             (a.resolve_texture, a.resolve_level, a.resolve_slice) = at.resolve;
         }
         if depth.tex.is_some() {
+            if store_action_writes_attachment(depth.store) && depth.tex_id != 0 {
+                all_written_attachments.push(depth.tex_id);
+            }
+            if store_action_writes_resolve(depth.store) && depth.resolve_id != 0 {
+                all_written_attachments.push(depth.resolve_id);
+            }
             let a = &mut pass.depth_attachment;
             a.texture = depth.tex;
             a.level = depth.level;
@@ -7966,6 +8720,12 @@ impl State {
             (a.resolve_texture, a.resolve_level, a.resolve_slice) = depth.resolve;
         }
         if stencil.tex.is_some() {
+            if store_action_writes_attachment(stencil.store) && stencil.tex_id != 0 {
+                all_written_attachments.push(stencil.tex_id);
+            }
+            if store_action_writes_resolve(stencil.store) && stencil.resolve_id != 0 {
+                all_written_attachments.push(stencil.resolve_id);
+            }
             let a = &mut pass.stencil_attachment;
             a.texture = stencil.tex;
             a.level = stencil.level;
@@ -8015,6 +8775,8 @@ impl State {
             color0_resolve_writes,
             color0_resolve_unorm8,
             secondary_written_colors,
+            all_written_attachments,
+            pending_subpass_cache: None,
             writable_bound_tex: Vec::new(),
             pass_alpha,
             diag,
@@ -10612,5 +11374,147 @@ mod tests {
             premul_src_over_row(&mut dst_b, &src);
             assert_eq!(dst_b, dst_a, "tail mismatch at npix={npix}");
         }
+    }
+
+    #[test]
+    fn subpass_elision_tex_gen_lifecycle_and_aba_safety() {
+        let mut tg = TexGenState::default();
+        // Private root texture + view.
+        tg.on_new(100, false);
+        assert!(!tg.external.contains(&100));
+        let g1 = tg.gen_of_root(100);
+        assert_ne!(g1, 0);
+
+        tg.on_view(101, 100);
+        assert_eq!(tg.root_of(101), 100);
+        let vg1 = tg.view_gen(101);
+        assert_ne!(vg1, 0);
+
+        // Mutating through a view bumps the root generation.
+        tg.bump(101);
+        let g2 = tg.gen_of_root(100);
+        assert!(g2 > g1);
+
+        // Cache hit matches only while dst_gen == cur_dst_gen.
+        let key = (100u64, 0u32, 0u32);
+        tg.subpass_cache.insert(key, CachedSubpass { dst_gen: g2, digest: [11, 22] });
+        assert!(tg.subpass_cache.get(&key).is_some_and(|e| e.dst_gen == tg.gen_of_root(100)));
+
+        // Any subsequent mutation invalidates the cached dst_gen.
+        tg.bump(100);
+        assert!(!tg.subpass_cache.get(&key).is_some_and(|e| e.dst_gen == tg.gen_of_root(100)));
+
+        // View ABA reuse gets a distinct monotonic view_gen without clobbering root.
+        tg.on_del(101, true);
+        assert!(tg.gen_of_root(100) > g2);
+        tg.on_view(101, 100);
+        assert_ne!(tg.view_gen(101), vg1);
+
+        // Root deletion + ID reuse clears cache and allocates a fresh generation.
+        let g_before_del = tg.gen_of_root(100);
+        tg.on_del(100, false);
+        assert!(tg.subpass_cache.is_empty());
+        tg.on_new(100, true);
+        assert!(tg.external.contains(&100));
+        assert!(tg.gen_of_root(100) > g_before_del);
+
+        // Non-texture object ABA safety (RPS / Sampler / DSS).
+        let og1 = tg.on_obj_new(500);
+        tg.on_del(500, false);
+        assert_eq!(tg.obj_gen(500), 0);
+        let og2 = tg.on_obj_new(500);
+        assert!(og2 > og1);
+    }
+
+    #[test]
+    fn subpass_elision_elides_identical_clear_and_rejects_external_or_load() {
+        let Ok((device, _)) = crate::open_device() else { return };
+        let mut s = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let make_tex_req = |id: u64, storage_opts: u64| {
+            let mut td = Wr::default();
+            td.u64(id)
+                .u32(2) // Type2D
+                .u32(80) // BGRA8Unorm
+                .u64(32)
+                .u64(32)
+                .u64(1)
+                .u32(1)
+                .u32(1)
+                .u64(1)
+                .u64(storage_opts)
+                .u64(5) // ShaderRead | RenderTarget
+                .u32(0x05040302)
+                .u32(1);
+            td
+        };
+        // Private texture 200.
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(200, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        // Shared texture 201 (not Kind::TexPrivate -> must be rejected).
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(201, 0x00).0, None).unwrap()[..4], &[0; 4]);
+        // Queue 1.
+        let mut q = Wr::default();
+        q.u64(1);
+        assert!(s.handle(QUEUE_NEW, &q.0, None).is_none());
+
+        let build_clear_cb_body = |tex_id: u64, load: u32, clear_r: f64| {
+            let mut pass_body = Wr::default();
+            let write_att = |w: &mut Wr, tid: u64, ld: u32, st: u32, cr: f64| {
+                w.u64(tid)
+                    .u32(0)
+                    .u32(0)
+                    .u32(0)
+                    .u32(ld)
+                    .u32(st)
+                    .u32(0)
+                    .f64(cr)
+                    .f64(0.0)
+                    .f64(0.0)
+                    .f64(1.0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(0);
+            };
+            write_att(&mut pass_body, tex_id, load, 1, clear_r); // StoreAction::Store = 1
+            for _ in 1..MAX_COLOR {
+                write_att(&mut pass_body, 0, 0, 0, 0.0);
+            }
+            write_att(&mut pass_body, 0, 0, 0, 0.0); // depth
+            write_att(&mut pass_body, 0, 0, 0, 0.0); // stencil
+            pass_body.u64(32).u64(32).u64(0).u64(1);
+            assert_eq!(pass_body.0.len(), 832);
+
+            let mut cb = Wr::default();
+            cb.u32(2).u32(0); // count=2, pad
+            cb.u32(C_RENDER_PASS).u32(pass_body.0.len() as u32);
+            cb.0.extend_from_slice(&pass_body.0);
+            cb.u32(C_RE_END).u32(0);
+            cb
+        };
+
+        // Pass 1: Clear Private tex 200 to red=0.5 -> executes (miss), populates cache.
+        s.cb_commit(1, 10, &mut Rd::new(&build_clear_cb_body(200, 2, 0.5).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 0);
+
+        // Pass 2: Identical Clear on Private tex 200 -> ELIDED!
+        s.cb_commit(1, 11, &mut Rd::new(&build_clear_cb_body(200, 2, 0.5).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 1);
+
+        // Pass 3: Different clear color (0.25) -> NOT elided (digest differs).
+        s.cb_commit(1, 12, &mut Rd::new(&build_clear_cb_body(200, 2, 0.25).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 1);
+
+        // Pass 4: Repeat clear color 0.25 -> ELIDED!
+        s.cb_commit(1, 13, &mut Rd::new(&build_clear_cb_body(200, 2, 0.25).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 2);
+
+        // Pass 5: Mutate Private tex 200 via tex_gen bump -> next identical Clear must NOT elide.
+        s.tex_gen_state.borrow_mut().bump(200);
+        s.cb_commit(1, 14, &mut Rd::new(&build_clear_cb_body(200, 2, 0.25).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 2);
+
+        // Pass 6 & 7: Shared texture 201 (non-Private) must NEVER be elided.
+        s.cb_commit(1, 15, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
+        s.cb_commit(1, 16, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
+        assert_eq!(s.unchanged_subpasses_elided.get(), 2);
     }
 }
