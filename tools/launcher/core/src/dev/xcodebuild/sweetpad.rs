@@ -156,11 +156,14 @@ pub fn passthrough(x: &Ctx) -> Result<Vec<String>> {
             out.push(format!("ACTOOL={}", w.display()));
         }
     }
-    // SwiftUI's macros from the SDK bundle's OpenAppleMacrosServer (@State on a backticked property), ahead of
-    // sweetpad's: the first plugin named wins
+    // SwiftUI, AppIntents (#58), TipKit (#62), and SwiftData (#46) macros from the SDK bundle's OpenAppleMacrosServer,
+    // ahead of sweetpad's: the first plugin named wins
     let oam = sdk_bundle()?.join("OpenAppleMacrosServer");
     if crate::dev::xcrun::command_v(&oam.to_string_lossy()).is_some() && !out.iter().any(|s| s.starts_with("OTHER_SWIFT_FLAGS=")) {
-        out.push(format!("OTHER_SWIFT_FLAGS=-load-plugin-executable {}#SwiftUIMacros $(inherited)", oam.display()));
+        out.push(format!(
+            "OTHER_SWIFT_FLAGS=-load-plugin-executable {}#SwiftUIMacros,AppIntentsMacros,TipKitMacros,SwiftDataMacros $(inherited)",
+            oam.display()
+        ));
     }
     // Xcode's previews engine (XOJIT): a Debug app's code in <Name>.debug.dylib loaded by a stub executable, as Xcode
     // 27 builds it (sweetpad asks for the older dynamic-replacement previews); off for optimized builds and archives.

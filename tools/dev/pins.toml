@@ -9,10 +9,10 @@ repo = "https://github.com/x86sim/xtool"
 commit = "0a2b5d077d44daf97789573602e8858d2c0e9024"
 sdk_stamp = "epoch=6,darwinTools=1.2.0-x86sim.1,oam=1.4.1"
 
-# OpenAppleMacros with SwiftData, #Preview and #Predicate macros (the SDK's macro plugin server), + patches/
+# OpenAppleMacros with AppIntents, TipKit, SwiftData, #Preview and #Predicate macros (the SDK's macro plugin server)
 [oam]
-repo = "https://github.com/joshuaswarren/OpenAppleMacros"
-commit = "cb003a1763b08947dd37376ed8240cbfb4745c32"
+repo = "https://github.com/ios-linux/OpenAppleMacros"
+commit = "84cccbd57c93560640e252ec3209d69f48072020"
 
 [rcodesign]
 version = "0.29.0"
