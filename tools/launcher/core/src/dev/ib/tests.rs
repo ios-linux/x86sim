@@ -296,3 +296,66 @@ fn nested_navigation_and_bar_button_item_outlets_strip_and_inject() {
     assert!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeOutletConnection").count() >= 4);
     assert!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "UIRuntimeEventConnection").count() >= 3);
 }
+
+#[test]
+fn nav_bar_title_view_and_nested_bar_button_connections_stripped() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1">
+            <connections>
+                <outlet property="cancelButton" destination="sqJ-Z7-zxj" id="J6u-hz-ePK"/>
+                <outlet property="customNavItem" destination="5CU-MZ-p1K" id="ih7-d3-nco"/>
+                <outlet property="doneButton" destination="daA-Ag-vVv" id="P53-fy-Sbh"/>
+                <outlet property="photosButton" destination="spQ-SO-lth" id="Vy3-rM-vY9"/>
+                <outlet property="titleLabel" destination="xuG-bc-Oq9" id="o1"/>
+                <outlet property="titleView" destination="VAz-Py-dsa" id="o2"/>
+            </connections>
+        </placeholder>
+        <barButtonItem title="photo" id="spQ-SO-lth">
+            <connections><action selector="limitButtonTap" destination="-1" id="a1"/></connections>
+        </barButtonItem>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="375" height="667"/>
+            <subviews>
+                <navigationBar contentMode="scaleToFill" id="nav-bar">
+                    <items>
+                        <navigationItem id="5CU-MZ-p1K">
+                            <barButtonItem key="leftBarButtonItem" title="Cancel" id="sqJ-Z7-zxj">
+                                <connections><action selector="cancelButtonTap" destination="-1" id="a2"/></connections>
+                            </barButtonItem>
+                            <view key="titleView" id="VAz-Py-dsa">
+                                <subviews>
+                                    <label text="Recents" id="xuG-bc-Oq9"/>
+                                </subviews>
+                                <connections>
+                                    <outletCollection property="gestureRecognizers" destination="tap-1" id="g1"/>
+                                </connections>
+                            </view>
+                            <barButtonItem key="rightBarButtonItem" title="Done" id="daA-Ag-vVv">
+                                <connections><action selector="doneButtonTap" destination="-1" id="a3"/></connections>
+                            </barButtonItem>
+                        </navigationItem>
+                    </items>
+                </navigationBar>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+    let (stripped, items, navs, outlets) = strip_unsupported_xib_bar_and_nav_items(xib).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(navs.len(), 1);
+    assert_eq!(outlets.len(), 4);
+    // Outgoing actions on nested <barButtonItem> and <view key="titleView"> must be stripped so
+    // sweetpad does not fail with "the connection source <id> isn't in this nib".
+    assert!(!stripped.contains("cancelButtonTap"));
+    assert!(!stripped.contains("doneButtonTap"));
+    assert!(!stripped.contains("gestureRecognizers"));
+    // Incoming outlets to <navigationBar><items> descendants must also be stripped upfront.
+    assert!(!stripped.contains(r#"destination="xuG-bc-Oq9""#));
+    assert!(!stripped.contains(r#"destination="VAz-Py-dsa""#));
+    assert!(!stripped.contains(r#"destination="sqJ-Z7-zxj""#));
+    // And stripped XML must still parse cleanly.
+    assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
+}

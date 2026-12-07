@@ -481,13 +481,123 @@ fn parse_bar_button_item(el: &El) -> Option<TopBarButtonItem> {
 fn strip_connection_id(xml: &str, id: &str) -> String {
     let eid = regex_lite::escape(id);
     let mut out = xml.to_string();
-    if let Ok(re) = regex_lite::Regex::new(&format!(r#"<outlet\b[^>]*\bdestination="{eid}"[^>]*/\s*>"#)) {
-        out = re.replace_all(&out, "").into_owned();
-    }
-    if let Ok(re) = regex_lite::Regex::new(&format!(r#"<action\b[^>]*\bdestination="{eid}"[^>]*/\s*>"#)) {
-        out = re.replace_all(&out, "").into_owned();
+    for tag in ["outlet", "outletCollection", "action"] {
+        if let Ok(re) = regex_lite::Regex::new(&format!(r#"(?s)<{tag}\b[^>]*\bdestination="{eid}"[^>]*(?:/\s*>|>.*?</{tag}>)"#)) {
+            out = re.replace_all(&out, "").into_owned();
+        }
     }
     out
+}
+
+fn strip_element_connections(xml: &str, id: &str) -> String {
+    let needle = format!(r#"id="{id}""#);
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        if pos == 0 || !bytes[pos - 1].is_ascii_whitespace() {
+            search_from = pos + needle.len();
+            continue;
+        }
+        let Some(tag_start) = xml[..pos].rfind('<') else {
+            search_from = pos + needle.len();
+            continue;
+        };
+        if bytes.get(tag_start + 1).is_some_and(|&b| b == b'/' || b == b'!' || b == b'?') {
+            search_from = pos + needle.len();
+            continue;
+        }
+        let Some(tag_end_rel) = xml[pos..].find('>') else {
+            break;
+        };
+        let tag_end = pos + tag_end_rel;
+        if tag_end > tag_start && bytes[tag_end - 1] == b'/' {
+            search_from = tag_end + 1;
+            continue;
+        }
+        let mut i = tag_end + 1;
+        let mut depth = 1i32;
+        while i < bytes.len() && depth > 0 {
+            let Some(lt_rel) = xml[i..].find('<') else { break };
+            let lt = i + lt_rel;
+            if xml[lt..].starts_with("<!--") {
+                if let Some(end_c) = xml[lt + 4..].find("-->") {
+                    i = lt + 4 + end_c + 3;
+                    continue;
+                }
+                break;
+            }
+            let Some(gt_rel) = xml[lt..].find('>') else { break };
+            let gt = lt + gt_rel;
+            let inner = &xml[lt + 1..gt];
+            let is_close = inner.starts_with('/');
+            let is_self = !is_close && inner.ends_with('/');
+            if inner.starts_with('!') || inner.starts_with('?') {
+                i = gt + 1;
+                continue;
+            }
+            if is_close {
+                depth -= 1;
+                i = gt + 1;
+                continue;
+            }
+            let tag_name = inner.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
+            if depth == 1 && tag_name == "connections" {
+                if is_self {
+                    out.push_str(&xml[cursor..lt]);
+                    cursor = gt + 1;
+                    i = gt + 1;
+                    continue;
+                }
+                let mut j = gt + 1;
+                let mut cdepth = 1i32;
+                while j < bytes.len() && cdepth > 0 {
+                    let Some(clt_rel) = xml[j..].find('<') else { break };
+                    let clt = j + clt_rel;
+                    if xml[clt..].starts_with("<!--") {
+                        if let Some(end_c) = xml[clt + 4..].find("-->") {
+                            j = clt + 4 + end_c + 3;
+                            continue;
+                        }
+                        break;
+                    }
+                    let Some(cgt_rel) = xml[clt..].find('>') else { break };
+                    let cgt = clt + cgt_rel;
+                    let cinner = &xml[clt + 1..cgt];
+                    if cinner.starts_with('/') {
+                        cdepth -= 1;
+                    } else if !cinner.ends_with('/') && !cinner.starts_with('!') && !cinner.starts_with('?') {
+                        cdepth += 1;
+                    }
+                    j = cgt + 1;
+                }
+                out.push_str(&xml[cursor..lt]);
+                cursor = j;
+                i = j;
+                continue;
+            }
+            if !is_self {
+                depth += 1;
+            }
+            i = gt + 1;
+        }
+        search_from = i.max(tag_end + 1);
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+fn collect_element_ids(el: &El, out: &mut Vec<String>) {
+    if let Some(id) = el.get("id") {
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    for kid in &el.kids {
+        collect_element_ids(kid, out);
+    }
 }
 
 /// Extracts top-level `<barButtonItem>` children of `<objects>` plus any nested `<barButtonItem>` /
@@ -506,6 +616,7 @@ pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
     let mut top_bar_ids: Vec<String> = vec![];
     let mut items: Vec<TopBarButtonItem> = vec![];
     let mut navs: Vec<NavItemSpec> = vec![];
+    let mut nav_bar_descendant_ids: Vec<String> = vec![];
     let mut has_other_top_level = false;
 
     for child in &objects.kids {
@@ -519,6 +630,14 @@ pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
     }
     if !has_other_top_level {
         return None;
+    }
+
+    // Sweetpad's ibtool does not emit objects inside <navigationBar><items>; collect all descendant
+    // IDs so both incoming outlets and outgoing <connections> inside <items> are stripped upfront.
+    for nb in objects.iter_tag("navigationBar") {
+        for items_el in nb.findall("items") {
+            collect_element_ids(items_el, &mut nav_bar_descendant_ids);
+        }
     }
 
     // Collect IBFilesOwner outlets so we also catch nested <barButtonItem> / <navigationItem>
@@ -536,7 +655,8 @@ pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
     for el in objects.iter_tag("barButtonItem") {
         if let Some(item) = parse_bar_button_item(el) {
             let referenced = all_owner_outlets.iter().any(|(_, d)| d == &item.id);
-            if referenced && !items.iter().any(|x| x.id == item.id) {
+            let in_nav = nav_bar_descendant_ids.iter().any(|d| d == &item.id);
+            if (referenced || (in_nav && !item.actions.is_empty())) && !items.iter().any(|x| x.id == item.id) {
                 items.push(item);
             }
         }
@@ -555,7 +675,7 @@ pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
         }
     }
 
-    if items.is_empty() && navs.is_empty() {
+    if items.is_empty() && navs.is_empty() && nav_bar_descendant_ids.is_empty() {
         return None;
     }
 
@@ -576,9 +696,15 @@ pub(crate) fn strip_unsupported_xib_bar_and_nav_items(
     }
     for item in &items {
         stripped = strip_connection_id(&stripped, &item.id);
+        stripped = strip_element_connections(&stripped, &item.id);
     }
     for nav in &navs {
         stripped = strip_connection_id(&stripped, &nav.id);
+        stripped = strip_element_connections(&stripped, &nav.id);
+    }
+    for id in &nav_bar_descendant_ids {
+        stripped = strip_connection_id(&stripped, id);
+        stripped = strip_element_connections(&stripped, id);
     }
     Some((stripped, items, navs, outlets))
 }
@@ -795,8 +921,8 @@ pub(crate) fn inject_bar_and_nav_items(
 }
 
 /// Retries a failed sweetpad xib compile after stripping top-level `<barButtonItem>` objects and
-/// unresolved bar/nav/sub-element connection destinations, then re-injects real `UIBarButtonItem` /
-/// `UINavigationItem` objects (with outlets/actions) into the output nib.
+/// unresolved bar/nav/sub-element connection sources & destinations, then re-injects real
+/// `UIBarButtonItem` / `UINavigationItem` objects (with outlets/actions) into the output nib.
 fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String]) -> Option<i32> {
     use std::os::unix::process::CommandExt;
     let pos = argv.iter().position(|a| a == "--compile")?;
@@ -812,24 +938,34 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-strip-{}.xib", std::process::id()));
     let mut retry_argv = argv.to_vec();
     retry_argv[pos + 2] = tmp.to_string_lossy().into_owned();
-    let missing_re = regex_lite::Regex::new(r"the connection destination ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
+    let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
+
+    let strip_from_err = |cur: &mut String, combined: &str| -> bool {
+        let mut found_any = false;
+        for cap in missing_re.captures_iter(combined) {
+            let kind = &cap[1];
+            let id = &cap[2];
+            let next = if kind == "source" {
+                strip_element_connections(cur, id)
+            } else {
+                strip_connection_id(cur, id)
+            };
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
+        found_any
+    };
 
     let mut succeeded = false;
-    for _attempt in 0..8 {
+    let mut last_err = String::new();
+    for _attempt in 0..32 {
         if !changed {
-            // Probe once on original XML only if needed to discover missing destination IDs.
+            // Probe once on original XML only if needed to discover missing connection IDs.
             let out = std::process::Command::new(real).arg0("ibtool").args(argv).output().ok()?;
             let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            let mut found_any = false;
-            for cap in missing_re.captures_iter(&combined) {
-                let id = &cap[1];
-                let next = strip_connection_id(&stripped, id);
-                if next != stripped {
-                    stripped = next;
-                    found_any = true;
-                }
-            }
-            if !found_any {
+            if !strip_from_err(&mut stripped, &combined) {
                 return None;
             }
             changed = true;
@@ -841,27 +977,31 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
             break;
         }
         let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let mut found_any = false;
-        for cap in missing_re.captures_iter(&combined) {
-            let id = &cap[1];
-            let next = strip_connection_id(&stripped, id);
-            if next != stripped {
-                stripped = next;
-                found_any = true;
-            }
-        }
-        if !found_any {
+        last_err = combined.trim().to_string();
+        if !strip_from_err(&mut stripped, &combined) {
             let _ = std::fs::remove_file(&tmp);
+            if !last_err.is_empty() {
+                eprintln!("warning: ibtool: retry on {in_path} failed: {last_err}");
+            }
             return None;
         }
     }
     let _ = std::fs::remove_file(&tmp);
     if !succeeded {
+        if !last_err.is_empty() {
+            eprintln!("warning: ibtool: retry on {in_path} exhausted attempts: {last_err}");
+        }
         return None;
     }
     if !items.is_empty() || !navs.is_empty() {
         let raw = std::fs::read(out_path).ok()?;
-        let patched = inject_bar_and_nav_items(&raw, &items, &navs, &outlets).ok()?;
+        let patched = match inject_bar_and_nav_items(&raw, &items, &navs, &outlets) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("warning: ibtool: nib injection failed for {out_path}: {e}");
+                return None;
+            }
+        };
         std::fs::write(out_path, patched).ok()?;
         eprintln!(
             "warning: ibtool: injected {} <barButtonItem> and {} <navigationItem> object(s) into {}",
@@ -870,7 +1010,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
             out_path
         );
     } else {
-        eprintln!("warning: ibtool: stripped unresolved xib connection destination(s) for {}", out_path);
+        eprintln!("warning: ibtool: stripped unresolved xib connection(s) for {}", out_path);
     }
     Some(0)
 }
