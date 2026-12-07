@@ -131,6 +131,8 @@ for k in ${want:-$all}; do
 			press 0.5 0.56 0.08; nap 1; press 0.5 0.856 0.08; } ; undo() { :; } ;;
 		# (P25) the photo picker's first grid cell (selection limit 1: picked at once; Apple: ref-mac.sh INPUT='tap 0.17 0.22')
 		photopick) id=func:PhotosUI.input-picker-selection; send() { press 0.17 0.22 0.08; } ; undo() { :; } ;;
+		# (P25) PHPicker .compatible + loadFileRepresentation("public.image") + security-scoped copyItem
+		photopickcompat) id=func:PhotosUI.input-picker-file-compatible; send() { press 0.17 0.22 0.08; } ; undo() { :; } ;;
 		# (P25) the sdkcov control placed in Control Center before the app starts (pre: a swipe down at the top right, +,
 		# Add a Control, search "sdkcov", the control, two taps on an empty spot), then, while the check waits, Control
 		# Center opened, the control (top left) tapped, closed (iPhone 17 Pro layout; Apple: ref-mac.sh PRE= / INPUT=)

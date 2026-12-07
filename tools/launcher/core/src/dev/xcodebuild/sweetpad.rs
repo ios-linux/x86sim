@@ -234,6 +234,7 @@ pub fn run(x: &mut Ctx, cmd: &[&str], extra: &[String], stream: bool) -> Result<
     if keep.is_none() {
         x.temp_events.push(events.clone());
     }
+    let _pbx_guard = stage_missing_package_product_dependencies(&a.project_files());
     let (r, w) = std::io::pipe()?;
     let mut child = Command::new(&sp).args(&full).envs(env).stdout(w.try_clone()?).stderr(w).spawn().with_context(|| sp.display().to_string())?;
     x.last = super::LastBuild { started: Some(super::now()), events: Some(events), ..Default::default() };
@@ -651,6 +652,170 @@ pub fn list_project(x: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
+/// RAII guard that temporarily augments `project.pbxproj` files whose `PBXNativeTarget`s link SwiftPM products
+/// via `PBXFrameworksBuildPhase` `PBXBuildFile.productRef` without listing them in `packageProductDependencies`
+/// (which Apple Xcode supports, e.g. VLC for iOS, but Swift Build / sweetpad PIF generation omits). Restores the
+/// exact original bytes on drop so the source checkout is never left dirty.
+struct PbxprojPkgDepGuard(Vec<(PathBuf, Vec<u8>)>);
+
+impl Drop for PbxprojPkgDepGuard {
+    fn drop(&mut self) {
+        for (path, orig) in self.0.drain(..) {
+            let _ = std::fs::write(&path, orig);
+        }
+    }
+}
+
+fn find_pbx_object_span(text: &str, id: &str) -> Option<(usize, usize)> {
+    let re = Regex::new(&format!(r"(?m)^\s*{}(?:\s*/\*[^*]*\*/)?\s*=\s*\{{", regex_lite::escape(id))).ok()?;
+    let m = re.find(text)?;
+    let open = m.end() - 1;
+    let bytes = text.as_bytes();
+    let mut i = open;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((open, i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn synthesize_missing_package_product_dependencies(text: &str) -> Option<String> {
+    let doc = match crate::dev::pbxproj::parse(text).ok()? {
+        plist::Value::Dictionary(d) => d,
+        _ => return None,
+    };
+    let pbx = crate::dev::pbxproj::Pbxproj { doc };
+    let mut patches: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (tid, target) in pbx.of_isa("PBXNativeTarget") {
+        let mut existing: std::collections::BTreeSet<String> = target
+            .get("packageProductDependencies")
+            .and_then(plist::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(plist::Value::as_string)
+            .map(String::from)
+            .collect();
+        let mut missing: Vec<(String, String)> = Vec::new();
+        for (_, phase) in pbx.refs(target, "buildPhases") {
+            if crate::dev::pbxproj::str(phase, "isa") != Some("PBXFrameworksBuildPhase") {
+                continue;
+            }
+            for (_, bf) in pbx.refs(phase, "files") {
+                let Some(pref) = crate::dev::pbxproj::str(bf, "productRef").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(dep) = pbx.object(pref) else { continue };
+                if crate::dev::pbxproj::str(dep, "isa") != Some("XCSwiftPackageProductDependency") {
+                    continue;
+                }
+                if existing.insert(pref.to_string()) {
+                    let name = crate::dev::pbxproj::str(dep, "productName").unwrap_or("").to_string();
+                    missing.push((pref.to_string(), name));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            patches.push((tid.to_string(), missing));
+        }
+    }
+    if patches.is_empty() {
+        return None;
+    }
+    let mut out = text.to_string();
+    let mut applied = false;
+    for (tid, missing) in patches {
+        let Some((start, end)) = find_pbx_object_span(&out, &tid) else {
+            continue;
+        };
+        let block = &out[start..end];
+        let entries: String = missing
+            .iter()
+            .map(|(id, name)| {
+                if name.is_empty() {
+                    format!("\t\t\t\t{id},\n")
+                } else {
+                    format!("\t\t\t\t{id} /* {name} */,\n")
+                }
+            })
+            .collect();
+        if let Some(re) = Regex::new(r"packageProductDependencies\s*=\s*\(").ok() {
+            if let Some(m) = re.find(block) {
+                if let Some(close_rel) = block[m.end()..].find(");") {
+                    let ins = start + m.end() + close_rel;
+                    let prefix = if ins > 0 && !out.as_bytes()[ins - 1].is_ascii_whitespace() { "\n" } else { "" };
+                    out.insert_str(ins, &format!("{prefix}{entries}"));
+                    applied = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(isa_pos) = block.find("isa = PBXNativeTarget;") {
+            let line_end = block[isa_pos..].find('\n').map(|o| isa_pos + o + 1).unwrap_or(isa_pos + "isa = PBXNativeTarget;".len());
+            let ins = start + line_end;
+            out.insert_str(ins, &format!("\t\t\tpackageProductDependencies = (\n{entries}\t\t\t);\n"));
+            applied = true;
+        }
+    }
+    applied.then_some(out)
+}
+
+fn stage_missing_package_product_dependencies(project_files: &[PathBuf]) -> PbxprojPkgDepGuard {
+    let mut saved = Vec::new();
+    for path in project_files {
+        let Ok(orig) = std::fs::read(path) else { continue };
+        let Ok(text) = std::str::from_utf8(&orig) else { continue };
+        if let Some(patched) = synthesize_missing_package_product_dependencies(text) {
+            if std::fs::write(path, patched.as_bytes()).is_ok() {
+                say(&format!(
+                    "synthesizing missing packageProductDependencies from Frameworks productRef entries in {} (restored after build)",
+                    path.display()
+                ));
+                saved.push((path.clone(), orig));
+            }
+        }
+    }
+    PbxprojPkgDepGuard(saved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +838,61 @@ mod tests {
         assert!(alias_dir.join("openssl.framework/Headers/provider.h").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn synthesizes_missing_package_product_dependencies_from_product_ref() {
+        let pbx = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objects = {
+		BF0001 /* PCloudSDKSwift in Frameworks */ = {isa = PBXBuildFile; productRef = PD0001 /* PCloudSDKSwift */; };
+		BF0002 /* MarqueeLabel in Frameworks */ = {isa = PBXBuildFile; productRef = PD0002 /* MarqueeLabel */; };
+		FW0001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+				BF0001 /* PCloudSDKSwift in Frameworks */,
+				BF0002 /* MarqueeLabel in Frameworks */,
+			);
+		};
+		TG0001 /* App */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+				FW0001 /* Frameworks */,
+			);
+			name = App;
+		};
+		PD0001 /* PCloudSDKSwift */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PCloudSDKSwift;
+		};
+		PD0002 /* MarqueeLabel */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MarqueeLabel;
+		};
+	};
+}
+"#;
+        let patched = synthesize_missing_package_product_dependencies(pbx).expect("should synthesize missing deps");
+        assert!(patched.contains("packageProductDependencies = ("));
+        assert!(patched.contains("PD0001 /* PCloudSDKSwift */,"));
+        assert!(patched.contains("PD0002 /* MarqueeLabel */,"));
+        // Parsed output must remain valid OpenStep pbxproj with both product deps on TG0001.
+        let doc = match crate::dev::pbxproj::parse(&patched).expect("valid pbxproj") {
+            plist::Value::Dictionary(d) => d,
+            _ => panic!("expected dictionary"),
+        };
+        let parsed = crate::dev::pbxproj::Pbxproj { doc };
+        let tg = parsed.object("TG0001").expect("target exists");
+        let deps: Vec<&str> = tg
+            .get("packageProductDependencies")
+            .and_then(plist::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(deps, vec!["PD0001", "PD0002"]);
+        // Idempotent on second pass.
+        assert!(synthesize_missing_package_product_dependencies(&patched).is_none());
     }
 }
