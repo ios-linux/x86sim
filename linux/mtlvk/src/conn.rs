@@ -1039,6 +1039,59 @@ enum QuadFastKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TexAlphaState {
+    NonOpaque,
+    Opaque,
+    /// Every pixel of mip 0 / slice 0 strictly outside `[x0, x1) x [y0, y1)` is proven `alpha == 1.0`.
+    OpaqueWithHole(u32, u32, u32, u32),
+}
+
+impl TexAlphaState {
+    #[inline]
+    pub(super) fn encode_u64(self) -> u64 {
+        match self {
+            TexAlphaState::NonOpaque => 0,
+            TexAlphaState::Opaque => 1,
+            TexAlphaState::OpaqueWithHole(x0, y0, x1, y1) => {
+                if x0 < x1 && y0 < y1 && x1 <= u16::MAX as u32 && y1 <= u16::MAX as u32 {
+                    (x0 as u64) | ((y0 as u64) << 16) | ((x1 as u64) << 32) | ((y1 as u64) << 48)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn decode_u64(raw: u64) -> Self {
+        match raw {
+            0 => TexAlphaState::NonOpaque,
+            1 => TexAlphaState::Opaque,
+            v => {
+                let x0 = (v & 0xffff) as u32;
+                let y0 = ((v >> 16) & 0xffff) as u32;
+                let x1 = ((v >> 32) & 0xffff) as u32;
+                let y1 = ((v >> 48) & 0xffff) as u32;
+                if x0 < x1 && y0 < y1 {
+                    TexAlphaState::OpaqueWithHole(x0, y0, x1, y1)
+                } else {
+                    TexAlphaState::NonOpaque
+                }
+            }
+        }
+    }
+}
+
+/// Verified Skia pixel-space quad pipeline layout (`sk_RTAdjust` at vertex `Buffer[0]+0`,
+/// `Float2` device-pixel positions in `vb_slot` with `PerVertex` stepping and zero view matrix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SkiaPixelQuadLayout {
+    vb_slot: u8,
+    stride: u32,
+    pos_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 struct RpsMeta {
     quad_kind: QuadFastKind,
@@ -1050,6 +1103,7 @@ struct RpsMeta {
     preserves_opaque_alpha: bool,
     color0_format: Option<PixelFormat>,
     single_color_only: bool,
+    skia_quad: Option<SkiaPixelQuadLayout>,
 }
 
 fn classify_rps_meta_parts(
@@ -1150,6 +1204,7 @@ fn classify_rps_meta_parts(
         preserves_opaque_alpha,
         color0_format,
         single_color_only,
+        skia_quad: None,
     }
 }
 
@@ -1202,9 +1257,305 @@ fn format_reflection_bindings(bindings: &[metal2vulkan::reflection::Binding]) ->
     parts.join("; ")
 }
 
+fn verify_ca_uniforms_members(members: &[(&str, u64, DataType)]) -> Result<(), String> {
+    const REQUIRED: &[(&str, u64, DataType)] = &[
+        ("edr_factors", 192, DataType::Array),
+        ("hdr_scale", 200, DataType::Array),
+        ("premultiply", 208, DataType::UChar),
+        ("linear_edr", 209, DataType::UChar),
+        ("clamp_range", 216, DataType::Float2),
+    ];
+    for &(name, off, dt) in REQUIRED {
+        if !members.iter().any(|&(mn, mo, mdt)| mn == name && mo == off && mdt == dt) {
+            return Err(format!("uniforms missing required member {name}@{off}:{dt:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_ca_uniforms_binding(b: &metal2vulkan::reflection::Binding) -> Result<(), String> {
+    if b.name() != "uniforms" {
+        return Err(format!("fragment Buffer[1] name={:?} != \"uniforms\"", b.name()));
+    }
+    let Some(bb) = b.buffer() else {
+        return Err("fragment Buffer[1] missing buffer reflection".into());
+    };
+    if bb.buffer_data_size() != 384 || bb.buffer_data_type() != DataType::Struct {
+        return Err(format!(
+            "fragment Buffer[1] size={} type={:?} != 384 Struct",
+            bb.buffer_data_size(),
+            bb.buffer_data_type()
+        ));
+    }
+    let Some(st) = bb.buffer_struct_type() else {
+        return Err("fragment Buffer[1] missing struct members".into());
+    };
+    let members: Vec<(&str, u64, DataType)> = st
+        .members()
+        .iter()
+        .map(|m| (m.name(), m.offset(), m.data_type()))
+        .collect();
+    verify_ca_uniforms_members(&members)
+}
+
+#[inline]
+fn is_unit_or_zero_8(b: &[u8]) -> bool {
+    if b.len() < 8 {
+        return false;
+    }
+    if b[..8] == [0u8; 8] {
+        return true;
+    }
+    let f0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let f1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    if (f0 == 1.0 && (f1 == 1.0 || f1 == 0.0)) || (f0 == 0.0 && f1 == 1.0) {
+        return true;
+    }
+    let h0 = u16::from_le_bytes([b[0], b[1]]);
+    let h1 = u16::from_le_bytes([b[2], b[3]]);
+    let h2 = u16::from_le_bytes([b[4], b[5]]);
+    let h3 = u16::from_le_bytes([b[6], b[7]]);
+    h0 == 0x3c00 && h1 == 0x3c00 && h2 == 0x3c00 && h3 == 0x3c00
+}
+
+/// Runtime guard verifying QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B) are in pure SDR
+/// identity mode so bypassing `Vfx/Xc` / `VfxU10/TimgXc_Isrc` is bit-for-bit identical.
+fn quad_frag_uniforms_identity(u: &[u8], alpha_is_one: bool) -> Result<(), &'static str> {
+    if u.len() < 224 {
+        return Err("short_uniforms");
+    }
+    if u[209] != 0 {
+        return Err("linear_edr");
+    }
+    if !(u[208] == 0 || (u[208] == 1 && alpha_is_one)) {
+        return Err("premultiply");
+    }
+    if !is_unit_or_zero_8(&u[192..200]) {
+        return Err("edr_factors");
+    }
+    if !is_unit_or_zero_8(&u[200..208]) {
+        return Err("hdr_scale");
+    }
+    let cmin = read_f32_le(u, 216);
+    let cmax = read_f32_le(u, 220);
+    let clamp_ok = (cmin == 0.0 && cmax == 0.0)
+        || (cmin.is_finite() && cmax.is_finite() && cmin <= 0.0 && cmax >= 1.0);
+    if !clamp_ok {
+        return Err("clamp_range");
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_matrix_or_complex_data_type(dt: DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Struct
+            | DataType::Array
+            | DataType::Pointer
+            | DataType::Float2x2
+            | DataType::Float2x3
+            | DataType::Float2x4
+            | DataType::Float3x2
+            | DataType::Float3x3
+            | DataType::Float3x4
+            | DataType::Float4x2
+            | DataType::Float4x3
+            | DataType::Float4x4
+            | DataType::Half2x2
+            | DataType::Half2x3
+            | DataType::Half2x4
+            | DataType::Half3x2
+            | DataType::Half3x3
+            | DataType::Half3x4
+            | DataType::Half4x2
+            | DataType::Half4x3
+            | DataType::Half4x4
+    )
+}
+
+/// Static reflection guard executed once at `rps_new` for non-alpha-preserving single-color
+/// pipelines (e.g. Skia's `0x327` `BlendMode.Clear` cutout). Returns `Some(layout)` iff the
+/// pipeline takes `Float2` positions from `PerVertex` buffer `vb_slot` and applies ONLY a
+/// `Float4` `sk_RTAdjust` at vertex `Buffer[0]+0` with zero view/model matrix.
+fn classify_skia_pixel_quad(desc: &RenderPipelineDescriptor) -> Option<SkiaPixelQuadLayout> {
+    let vd = desc.vertex_descriptor.as_ref()?;
+    let attr0 = vd.attributes.get(&0)?;
+    if attr0.format != VertexFormat::Float2 || attr0.buffer_index > 3 {
+        return None;
+    }
+    if vd.layouts.values().any(|l| l.step_function != VertexStepFunction::PerVertex) {
+        return None;
+    }
+    let layout = vd.layouts.get(&attr0.buffer_index)?;
+    let stride = layout.stride?;
+    if !(8..=128).contains(&stride) || attr0.offset.saturating_add(8) > stride {
+        return None;
+    }
+    let refl = desc.reflection(&Budget::default()).ok()?;
+    let mut saw_buf0 = false;
+    for b in refl.vertex_bindings().iter().filter(|b| b.is_used()) {
+        if b.binding_type() != BindingType::Buffer {
+            return None;
+        }
+        if b.index() == 0 {
+            saw_buf0 = true;
+            let bb = b.buffer()?;
+            let sz = bb.buffer_data_size();
+            if !(16..=64).contains(&sz) {
+                return None;
+            }
+            match bb.buffer_data_type() {
+                DataType::Float4 if sz == 16 => {}
+                DataType::Struct => {
+                    let st = bb.buffer_struct_type()?;
+                    let members = st.members();
+                    let first = members.first()?;
+                    if first.offset() != 0 || first.data_type() != DataType::Float4 {
+                        return None;
+                    }
+                    if members.iter().any(|m| is_matrix_or_complex_data_type(m.data_type())) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        } else if b.index() != attr0.buffer_index {
+            return None;
+        }
+    }
+    if !saw_buf0 {
+        return None;
+    }
+    Some(SkiaPixelQuadLayout {
+        vb_slot: attr0.buffer_index as u8,
+        stride,
+        pos_offset: attr0.offset,
+    })
+}
+
+/// Decodes a small `TriangleStrip`/`Triangle` Skia pixel-space cutout (`count in 3..=6`) using
+/// `sk_RTAdjust` in `s0[0]` and `Float2` vertices in `s0[vb_slot]`, returning a conservative
+/// `±1 px` integer bounding rect clamped to `eff`.
+#[allow(clippy::too_many_arguments)]
+fn decode_skia_pixel_quad_hole(
+    rt_bytes: &[u8],
+    vb_bytes: &[u8],
+    layout: SkiaPixelQuadLayout,
+    start: u32,
+    count: u32,
+    vp: Viewport,
+    pass_w: u32,
+    pass_h: u32,
+    eff: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    if rt_bytes.len() < 16 || !(3..=6).contains(&count) || pass_w == 0 || pass_h == 0 {
+        return None;
+    }
+    if vp.origin_x.abs() > 1e-4
+        || vp.origin_y.abs() > 1e-4
+        || (vp.width - pass_w as f64).abs() > 1e-4
+        || (vp.height - pass_h as f64).abs() > 1e-4
+    {
+        return None;
+    }
+    let rt = [
+        read_f32_le(rt_bytes, 0),
+        read_f32_le(rt_bytes, 4),
+        read_f32_le(rt_bytes, 8),
+        read_f32_le(rt_bytes, 12),
+    ];
+    if rt.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let exp_sx = 2.0f32 / (pass_w as f32);
+    let exp_sy = 2.0f32 / (pass_h as f32);
+    if (rt[0] - exp_sx).abs() > 1e-4
+        || (rt[1] + 1.0).abs() > 1e-4
+        || (rt[2].abs() - exp_sy).abs() > 1e-4
+        || (rt[3].abs() - 1.0).abs() > 1e-4
+        || rt[2] * rt[3] >= 0.0
+    {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let stride = layout.stride as usize;
+    let pos_off = layout.pos_offset as usize;
+    for i in 0..count {
+        let vidx = (start as usize).checked_add(i as usize)?;
+        let off = vidx.checked_mul(stride)?.checked_add(pos_off)?;
+        if off.checked_add(8)? > vb_bytes.len() {
+            return None;
+        }
+        let vx = read_f32_le(vb_bytes, off) as f64;
+        let vy = read_f32_le(vb_bytes, off + 4) as f64;
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let ndc_x = vx * (rt[0] as f64) + (rt[1] as f64);
+        let ndc_y = vy * (rt[2] as f64) + (rt[3] as f64);
+        let px = (ndc_x * 0.5 + 0.5) * vp.width + vp.origin_x;
+        let py = (0.5 - ndc_y * 0.5) * vp.height + vp.origin_y;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let x0 = ((min_x.floor() as i64) - 1).clamp(eff.0 as i64, eff.2 as i64) as u32;
+    let y0 = ((min_y.floor() as i64) - 1).clamp(eff.1 as i64, eff.3 as i64) as u32;
+    let x1 = ((max_x.ceil() as i64) + 1).clamp(eff.0 as i64, eff.2 as i64) as u32;
+    let y1 = ((max_y.ceil() as i64) + 1).clamp(eff.1 as i64, eff.3 as i64) as u32;
+    Some((x0, y0, x1, y1))
+}
+
+/// Partitions `dst \ hole` (`hole ⊆ dst`) into up to 4 strictly pixel-disjoint rectangles
+/// (Top, Bottom, Left, Right) that together with `hole` cover 100% of `dst`.
+fn compute_opaque_strips(
+    dst: (u32, u32, u32, u32),
+    hole: (u32, u32, u32, u32),
+) -> ([Option<(u32, u32, u32, u32)>; 4], usize) {
+    let (dx0, dy0, dx1, dy1) = dst;
+    let hx0 = hole.0.clamp(dx0, dx1);
+    let hy0 = hole.1.clamp(dy0, dy1);
+    let hx1 = hole.2.clamp(dx0, dx1);
+    let hy1 = hole.3.clamp(dy0, dy1);
+    let mut out = [None; 4];
+    let mut n = 0usize;
+    if hx0 >= hx1 || hy0 >= hy1 {
+        if dx0 < dx1 && dy0 < dy1 {
+            out[0] = Some((dx0, dy0, dx1, dy1));
+            return (out, 1);
+        }
+        return (out, 0);
+    }
+    if hy0 > dy0 {
+        out[n] = Some((dx0, dy0, dx1, hy0));
+        n += 1;
+    }
+    if dy1 > hy1 {
+        out[n] = Some((dx0, hy1, dx1, dy1));
+        n += 1;
+    }
+    if hx0 > dx0 {
+        out[n] = Some((dx0, hy0, hx0, hy1));
+        n += 1;
+    }
+    if dx1 > hx1 {
+        out[n] = Some((hx1, hy0, dx1, hy1));
+        n += 1;
+    }
+    (out, n)
+}
+
 /// Static shader reflection guard executed once at `rps_new` for QuartzCore `Vfx/Xc` and
-/// `VfxU10/TimgXc_Isrc` pipelines. Verifies that no unexpected fragment buffer/texture bindings
-/// (such as QuartzCore's stale ring-buffer prologue slots `s1[1]`/`s1[2]`) are actually used.
+/// `VfxU10/TimgXc_Isrc` pipelines. Verifies exact QuartzCore fragment `uniforms` (`Buffer[1]`,
+/// 384B) and `lod_bias` (`Buffer[2]`, 4B) bindings and rejects all other unexpected bindings.
 fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescriptor) -> Result<(), String> {
     if let Some(vd) = &desc.vertex_descriptor {
         if let Some(l1) = vd.layouts.get(&1) {
@@ -1231,13 +1582,16 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
     }
     match kind {
         QuadFastKind::VfxXc => {
-            if let Some(b) = refl.fragment_bindings().iter().find(|b| b.is_used()) {
-                return Err(format!(
-                    "unexpected used fragment binding {:?}[{}] (frag_bindings: {})",
-                    b.binding_type(),
-                    b.index(),
-                    format_reflection_bindings(refl.fragment_bindings()),
-                ));
+            for b in refl.fragment_bindings().iter().filter(|b| b.is_used()) {
+                match (b.binding_type(), b.index()) {
+                    (BindingType::Buffer, 1) => verify_ca_uniforms_binding(b)?,
+                    (ty, idx) => {
+                        return Err(format!(
+                            "unexpected used fragment binding {ty:?}[{idx}] (frag_bindings: {})",
+                            format_reflection_bindings(refl.fragment_bindings()),
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -1246,7 +1600,24 @@ fn verify_quad_rps_reflection(kind: QuadFastKind, desc: &RenderPipelineDescripto
             for b in refl.fragment_bindings().iter().filter(|b| b.is_used()) {
                 match (b.binding_type(), b.index()) {
                     (BindingType::Texture, 3) => saw_tex3 = true,
-                    (BindingType::Sampler, _) => {}
+                    (BindingType::Sampler, 0) => {}
+                    (BindingType::Buffer, 1) => verify_ca_uniforms_binding(b)?,
+                    (BindingType::Buffer, 2) => {
+                        let Some(bb) = b.buffer() else {
+                            return Err("fragment Buffer[2] missing buffer reflection".into());
+                        };
+                        if b.name() != "lod_bias"
+                            || bb.buffer_data_size() != 4
+                            || bb.buffer_data_type() != DataType::Float
+                        {
+                            return Err(format!(
+                                "unexpected fragment Buffer[2] name={:?} size={} type={:?}",
+                                b.name(),
+                                bb.buffer_data_size(),
+                                bb.buffer_data_type()
+                            ));
+                        }
+                    }
                     (ty, idx) => {
                         return Err(format!(
                             "unexpected used fragment binding {ty:?}[{idx}] (frag_bindings: {})",
@@ -1687,6 +2058,8 @@ struct PassQuadState<'a> {
     dss: u64,
     s1_tex3: u64,
     s0_bufs: [BufSlot<'a>; 4],
+    s1_buf1: BufSlot<'a>,
+    s1_buf2: BufSlot<'a>,
 }
 
 struct QuadBlitPlan {
@@ -1695,7 +2068,8 @@ struct QuadBlitPlan {
     dst_origin: [u32; 3],
     extent: [u32; 3],
     is_full_target: bool,
-    src_opaque_alpha: bool,
+    src_alpha: TexAlphaState,
+    hole_dst: Option<(u32, u32, u32, u32)>,
 }
 
 /// Scans forward from `cmds[pass_idx]` (`C_RENDER_PASS`) and returns `Some(end_idx)` iff a matching
@@ -1770,13 +2144,16 @@ struct QuadDiagState {
 
 /// Active render pass metadata for P5-1a scissor-bounded dirty-rect tracking on `LoadAction::Load`
 /// VRAM proxy attachments and cross-queue `opaque_alpha` tracking on `color_attachments[0]`.
-#[derive(Default)]
 struct ActivePass {
     load_proxies: Vec<u64>,
     pass_w: u32,
     pass_h: u32,
     scissor: Option<(u32, u32, u32, u32)>,
     multi_scissor: bool,
+    viewport: Option<Viewport>,
+    multi_viewport: bool,
+    s0_bufs: [(u64, u64); 4],
+    s0_inline0: Option<[u8; 16]>,
     cur_rps: u64,
     color0_id: u64,
     color0_writes: bool,
@@ -1784,8 +2161,33 @@ struct ActivePass {
     color0_resolve_writes: bool,
     color0_resolve_unorm8: bool,
     secondary_written_colors: Vec<u64>,
-    pass_opaque_alpha: bool,
+    pass_alpha: TexAlphaState,
     diag: Option<Box<QuadDiagState>>,
+}
+
+impl Default for ActivePass {
+    fn default() -> Self {
+        Self {
+            load_proxies: Vec::new(),
+            pass_w: 0,
+            pass_h: 0,
+            scissor: None,
+            multi_scissor: false,
+            viewport: None,
+            multi_viewport: false,
+            s0_bufs: [(0, 0); 4],
+            s0_inline0: None,
+            cur_rps: 0,
+            color0_id: 0,
+            color0_writes: false,
+            color0_resolve_id: 0,
+            color0_resolve_writes: false,
+            color0_resolve_unorm8: false,
+            secondary_written_colors: Vec::new(),
+            pass_alpha: TexAlphaState::NonOpaque,
+            diag: None,
+        }
+    }
 }
 
 impl ActivePass {
@@ -1796,6 +2198,36 @@ impl ActivePass {
         match self.scissor {
             Some((x0, y0, x1, y1)) => (x0.min(self.pass_w), y0.min(self.pass_h), x1.min(self.pass_w), y1.min(self.pass_h)),
             None => (0, 0, self.pass_w, self.pass_h),
+        }
+    }
+
+    /// Conservatively unions a non-alpha-preserving cutout `cand` into `pass_alpha`, downgrading
+    /// to `NonOpaque` whenever the union exceeds 15% of the pass area or `u16::MAX` bounds.
+    fn record_alpha_hole(&mut self, cand: (u32, u32, u32, u32)) {
+        if self.pass_alpha == TexAlphaState::NonOpaque {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = cand;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let (ux0, uy0, ux1, uy1) = match self.pass_alpha {
+            TexAlphaState::Opaque => (cx0, cy0, cx1, cy1),
+            TexAlphaState::OpaqueWithHole(ox0, oy0, ox1, oy1) => {
+                (ox0.min(cx0), oy0.min(cy0), ox1.max(cx1), oy1.max(cy1))
+            }
+            TexAlphaState::NonOpaque => return,
+        };
+        let pass_area = (self.pass_w as u64).saturating_mul(self.pass_h as u64);
+        let hole_area = (ux1 - ux0) as u64 * (uy1 - uy0) as u64;
+        if pass_area > 0
+            && hole_area.saturating_mul(100) <= pass_area.saturating_mul(15)
+            && ux1 <= u16::MAX as u32
+            && uy1 <= u16::MAX as u32
+        {
+            self.pass_alpha = TexAlphaState::OpaqueWithHole(ux0, uy0, ux1, uy1);
+        } else {
+            self.pass_alpha = TexAlphaState::NonOpaque;
         }
     }
 }
@@ -2041,10 +2473,12 @@ pub struct State {
     queue_stats: HashMap<u64, Arc<QueueStat>>,
     pso_names: IdMap<Arc<str>>,
     rps_meta: IdMap<RpsMeta>,
-    opaque_tex: RefCell<IdMap<bool>>,
+    opaque_tex: RefCell<IdMap<TexAlphaState>>,
     empty_passes_elided: Cell<u64>,
     quad_clears_folded: Cell<u64>,
     quad_blits_bypassed: Cell<u64>,
+    quad_hole_blits_bypassed: Cell<u64>,
+    quad_uniforms_rejected: Cell<u64>,
 }
 
 #[derive(Default)]
@@ -2158,12 +2592,14 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
             self.quad_clears_folded.get(),
-            self.quad_blits_bypassed.get()
+            self.quad_blits_bypassed.get(),
+            self.quad_hole_blits_bypassed.get(),
+            self.quad_uniforms_rejected.get()
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -2361,39 +2797,44 @@ impl State {
             empty_passes_elided: Cell::new(0),
             quad_clears_folded: Cell::new(0),
             quad_blits_bypassed: Cell::new(0),
+            quad_hole_blits_bypassed: Cell::new(0),
+            quad_uniforms_rejected: Cell::new(0),
         })
     }
 
-    /// Returns true iff texture `id` is mathematically proven to have `alpha == 1.0` across all
-    /// mip-0 / slice-0 pixels (tracking cross-connection `BrokerPlane` state and per-connection
-    /// `opaque_tex` state; conservatively `false` for non-default swizzle or unknown writes).
-    fn is_tex_opaque_alpha(&self, id: u64) -> bool {
+    /// Returns the lock-free cross-connection `TexAlphaState` for mip 0 / slice 0 of texture `id`.
+    /// Conservatively returns `NonOpaque` for non-default swizzle or unknown writes.
+    fn tex_alpha_state(&self, id: u64) -> TexAlphaState {
         if let Ok(t) = self.tex(id) {
             if t.descriptor().swizzle != TextureSwizzleChannels::DEFAULT {
-                return false;
+                return TexAlphaState::NonOpaque;
             }
         }
         let root = *self.proxy_views.get(&id).unwrap_or(&id);
         if let Some(plane) = self.broker_planes.get(&id).or_else(|| self.broker_planes.get(&root)) {
-            return plane.opaque_alpha.load(std::sync::atomic::Ordering::Acquire);
+            return TexAlphaState::decode_u64(plane.alpha_state.load(std::sync::atomic::Ordering::Acquire));
         }
-        self.opaque_tex.borrow().get(&root).copied().unwrap_or(false)
+        self.opaque_tex.borrow().get(&root).copied().unwrap_or(TexAlphaState::NonOpaque)
     }
 
-    /// Updates the `opaque_alpha` invariant for texture `id` (and its shared `BrokerPlane`, if any).
-    fn set_tex_opaque_alpha(&self, id: u64, val: bool) {
+    fn is_tex_opaque_alpha(&self, id: u64) -> bool {
+        self.tex_alpha_state(id) == TexAlphaState::Opaque
+    }
+
+    /// Updates the `TexAlphaState` invariant for texture `id` (and its shared `BrokerPlane`, if any).
+    fn set_tex_alpha_state(&self, id: u64, state: TexAlphaState) {
         if id == 0 {
             return;
         }
         let root = *self.proxy_views.get(&id).unwrap_or(&id);
         if let Some(plane) = self.broker_planes.get(&id).or_else(|| self.broker_planes.get(&root)) {
-            plane.opaque_alpha.store(val, std::sync::atomic::Ordering::Release);
+            plane.alpha_state.store(state.encode_u64(), std::sync::atomic::Ordering::Release);
         }
         let mut map = self.opaque_tex.borrow_mut();
-        if val {
-            map.insert(root, true);
+        if state != TexAlphaState::NonOpaque {
+            map.insert(root, state);
             if id != root {
-                map.insert(id, true);
+                map.insert(id, state);
             }
         } else {
             map.remove(&root);
@@ -2403,25 +2844,80 @@ impl State {
         }
     }
 
-    /// Conservatively invalidates `opaque_alpha` if `buf_id` backs a shared `BrokerPlane`.
+    fn set_tex_opaque_alpha(&self, id: u64, val: bool) {
+        self.set_tex_alpha_state(id, if val { TexAlphaState::Opaque } else { TexAlphaState::NonOpaque });
+    }
+
+    /// Conservatively invalidates `alpha_state` if `buf_id` backs a shared `BrokerPlane`.
     fn invalidate_buf_opaque_alpha(&self, buf_id: u64) {
         if let Some(plane) = self.broker_planes.get(&buf_id) {
-            plane.opaque_alpha.store(false, std::sync::atomic::Ordering::Release);
+            plane.alpha_state.store(0, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Commits `active_pass`'s `opaque_alpha` outcome to its written color attachment(s) and clears
+    /// Verifies runtime QuartzCore fragment `uniforms` (`s1[1]`) and `lod_bias` (`s1[2]`) are in
+    /// identity SDR state. Increments `quad_uniforms_rejected` and logs up to 4 rejection dumps
+    /// (always active even with `MTLVK_QUAD_DIAG=0`) if any draw fails the guard.
+    fn check_quad_frag_uniforms<'a>(
+        &self,
+        kind: QuadFastKind,
+        qstate: &PassQuadState<'a>,
+        alpha_is_one: bool,
+        dirty_bufs: &IdSet,
+    ) -> bool {
+        static REJECT_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if !matches!(qstate.s1_buf1, BufSlot::None) {
+            let Some(u) = self.slot_bytes(qstate.s1_buf1, dirty_bufs) else {
+                self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
+                return false;
+            };
+            if let Err(why) = quad_frag_uniforms_identity(u, alpha_is_one) {
+                self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
+                if REJECT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    let slice = &u[192.min(u.len())..224.min(u.len())];
+                    let hex: Vec<String> = slice.iter().map(|b| format!("{b:02x}")).collect();
+                    let f32s: Vec<String> = slice
+                        .chunks_exact(4)
+                        .map(|c| format!("{:.3}", f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect();
+                    eprintln!(
+                        "mtlvk: quad_fast uniforms rejected ({kind:?}, {why}, alpha1={alpha_is_one}): u[192..224]={} f32=[{}]",
+                        hex.join(""),
+                        f32s.join(", ")
+                    );
+                }
+                return false;
+            }
+        }
+        if kind == QuadFastKind::TimgXcIsrc && !matches!(qstate.s1_buf2, BufSlot::None) {
+            let Some(lb) = self.slot_bytes(qstate.s1_buf2, dirty_bufs) else {
+                self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
+                return false;
+            };
+            if lb.len() < 4 || !read_f32_le(lb, 0).is_finite() {
+                self.quad_uniforms_rejected.set(self.quad_uniforms_rejected.get() + 1);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Commits `active_pass`'s `pass_alpha` outcome to its written color attachment(s) and clears
     /// per-pass tracking fields.
     fn finalize_active_pass(&self, active_pass: &mut ActivePass) {
         if active_pass.color0_writes && active_pass.color0_id != 0 {
-            self.set_tex_opaque_alpha(active_pass.color0_id, active_pass.pass_opaque_alpha);
+            self.set_tex_alpha_state(active_pass.color0_id, active_pass.pass_alpha);
         }
         if active_pass.color0_resolve_writes && active_pass.color0_resolve_id != 0 {
-            let resolve_opaque = active_pass.pass_opaque_alpha && active_pass.color0_resolve_unorm8;
-            self.set_tex_opaque_alpha(active_pass.color0_resolve_id, resolve_opaque);
+            let resolve_state = if active_pass.color0_resolve_unorm8 && active_pass.pass_alpha == TexAlphaState::Opaque {
+                TexAlphaState::Opaque
+            } else {
+                TexAlphaState::NonOpaque
+            };
+            self.set_tex_alpha_state(active_pass.color0_resolve_id, resolve_state);
         }
         for &cid in &active_pass.secondary_written_colors {
-            self.set_tex_opaque_alpha(cid, false);
+            self.set_tex_alpha_state(cid, TexAlphaState::NonOpaque);
         }
         active_pass.load_proxies.clear();
         active_pass.color0_id = 0;
@@ -2430,7 +2926,11 @@ impl State {
         active_pass.color0_resolve_writes = false;
         active_pass.color0_resolve_unorm8 = false;
         active_pass.secondary_written_colors.clear();
-        active_pass.pass_opaque_alpha = false;
+        active_pass.pass_alpha = TexAlphaState::NonOpaque;
+        active_pass.viewport = None;
+        active_pass.multi_viewport = false;
+        active_pass.s0_bufs = [(0, 0); 4];
+        active_pass.s0_inline0 = None;
         active_pass.cur_rps = 0;
         active_pass.diag = None;
     }
@@ -3830,6 +4330,8 @@ impl State {
                 );
                 meta.quad_kind = QuadFastKind::None;
             }
+        } else if meta.single_color_only && !meta.preserves_opaque_alpha {
+            meta.skia_quad = classify_skia_pixel_quad(&desc);
         }
         if KNOBS.quad_diag && meta.quad_kind != QuadFastKind::None {
             if let Some(a) = &desc.color_attachments[0] {
@@ -4265,8 +4767,13 @@ impl State {
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
+                let slot = if b == 0 { BufSlot::None } else { BufSlot::Buf(b, off) };
                 if stage == 0 && (index as usize) < qstate.s0_bufs.len() {
-                    qstate.s0_bufs[index as usize] = if b == 0 { BufSlot::None } else { BufSlot::Buf(b, off) };
+                    qstate.s0_bufs[index as usize] = slot;
+                } else if stage == 1 && index == 1 {
+                    qstate.s1_buf1 = slot;
+                } else if stage == 1 && index == 2 {
+                    qstate.s1_buf2 = slot;
                 }
             }
             C_RE_BUFFER_OFFSET => {
@@ -4275,6 +4782,14 @@ impl State {
                     if let BufSlot::Buf(b, _) = qstate.s0_bufs[index as usize] {
                         qstate.s0_bufs[index as usize] = BufSlot::Buf(b, off);
                     }
+                } else if stage == 1 && index == 1 {
+                    if let BufSlot::Buf(b, _) = qstate.s1_buf1 {
+                        qstate.s1_buf1 = BufSlot::Buf(b, off);
+                    }
+                } else if stage == 1 && index == 2 {
+                    if let BufSlot::Buf(b, _) = qstate.s1_buf2 {
+                        qstate.s1_buf2 = BufSlot::Buf(b, off);
+                    }
                 }
             }
             C_RE_BYTES => {
@@ -4282,6 +4797,10 @@ impl State {
                 let bytes = c.bytes(len as usize);
                 if stage == 0 && (index as usize) < qstate.s0_bufs.len() {
                     qstate.s0_bufs[index as usize] = BufSlot::Bytes(bytes);
+                } else if stage == 1 && index == 1 {
+                    qstate.s1_buf1 = BufSlot::Bytes(bytes);
+                } else if stage == 1 && index == 2 {
+                    qstate.s1_buf2 = BufSlot::Bytes(bytes);
                 }
             }
             C_RE_TEXTURE => {
@@ -4382,7 +4901,7 @@ impl State {
             znear: 0.0,
             zfar: 1.0,
         });
-        decode_fullscreen_clear_quad(
+        let cc = decode_fullscreen_clear_quad(
             vb,
             ib_bytes,
             it,
@@ -4391,7 +4910,12 @@ impl State {
             active_pass.scissor,
             dst_desc.width,
             dst_desc.height,
-        )
+        )?;
+        let alpha_is_one = cc.alpha.is_finite() && cc.alpha >= 1.0;
+        if !self.check_quad_frag_uniforms(QuadFastKind::VfxXc, qstate, alpha_is_one, dirty_bufs) {
+            return None;
+        }
+        Some(cc)
     }
 
     fn try_decode_1to1_blit<'a>(
@@ -4435,10 +4959,10 @@ impl State {
                 return None;
             }
         }
-        let src_opaque_alpha = self.is_tex_opaque_alpha(src_id);
+        let src_alpha = self.tex_alpha_state(src_id);
         let blend_ok = match meta.blend {
             RpsBlendKind::OpaqueOverwrite => true,
-            RpsBlendKind::PremulSrcOver => src_opaque_alpha,
+            RpsBlendKind::PremulSrcOver => matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)),
             RpsBlendKind::Other => false,
         };
         if !blend_ok {
@@ -4490,6 +5014,40 @@ impl State {
             active_pass.pass_h,
             min_pixels,
         )?;
+        // Map any `OpaqueWithHole` from src coords into dst coords (only needed for `PremulSrcOver`).
+        let hole_dst = match (meta.blend, src_alpha) {
+            (RpsBlendKind::PremulSrcOver, TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)) => {
+                let rdx = src_origin[0] as i64 - dst_origin[0] as i64;
+                let rdy = src_origin[1] as i64 - dst_origin[1] as i64;
+                let dx0 = dst_origin[0] as i64;
+                let dy0 = dst_origin[1] as i64;
+                let dx1 = dx0 + extent[0] as i64;
+                let dy1 = dy0 + extent[1] as i64;
+                let dhx0 = (hx0 as i64 - rdx).clamp(dx0, dx1) as u32;
+                let dhy0 = (hy0 as i64 - rdy).clamp(dy0, dy1) as u32;
+                let dhx1 = (hx1 as i64 - rdx).clamp(dx0, dx1) as u32;
+                let dhy1 = (hy1 as i64 - rdy).clamp(dy0, dy1) as u32;
+                if dhx0 < dhx1 && dhy0 < dhy1 {
+                    let total_px = (extent[0] as u64).saturating_mul(extent[1] as u64);
+                    let hole_px = ((dhx1 - dhx0) as u64).saturating_mul((dhy1 - dhy0) as u64);
+                    if total_px.saturating_sub(hole_px) < min_pixels {
+                        return None;
+                    }
+                    Some((dhx0, dhy0, dhx1, dhy1))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        // Every pixel copied by the fast path (all of `D` when `Opaque`, or `D \ H` when
+        // `OpaqueWithHole` + `PremulSrcOver`) has `src_alpha == 1.0`. For `OpaqueOverwrite` on
+        // `NonOpaque`, pass `alpha_is_one = false` so `premultiply == 1` is safely rejected.
+        let copy_alpha_is_one = matches!(src_alpha, TexAlphaState::Opaque)
+            || (meta.blend == RpsBlendKind::PremulSrcOver && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..)));
+        if !self.check_quad_frag_uniforms(QuadFastKind::TimgXcIsrc, qstate, copy_alpha_is_one, dirty_bufs) {
+            return None;
+        }
         let is_full_target =
             full_pass && active_pass.pass_w == dst_desc.width && active_pass.pass_h == dst_desc.height;
         Some(QuadBlitPlan {
@@ -4498,14 +5056,15 @@ impl State {
             dst_origin,
             extent,
             is_full_target,
-            src_opaque_alpha,
+            src_alpha,
+            hole_dst,
         })
     }
 
     /// Executes a single-color-attachment UNORM8 render pass (`cmds[pass_idx + 1..end_idx]`) with
     /// lazy render-encoder open, folding leading full-target opaque `Vfx/Xc` draws into
     /// `LoadAction::Clear` and bypassing eligible 1:1 `VfxU10/TimgXc_Isrc` draws via
-    /// `BlitCommandEncoder::copy_from_texture`.
+    /// `BlitCommandEncoder::copy_from_texture` (including Stage C 4-strip + 1 tiny hole draw).
     #[allow(clippy::too_many_arguments)]
     fn execute_quad_fast_pass(
         &self,
@@ -4536,7 +5095,7 @@ impl State {
                 self.update_quad_state(&mut qstate, active_pass, kind, body);
                 if pass_opened {
                     let Enc::Render(re) = &mut enc else { unreachable!() };
-                    self.render_command(re, kind, &mut Rd::new(body), active_pass, false)
+                    self.render_command(re, kind, &mut Rd::new(body), active_pass, dirty_bufs, false)
                         .map_err(|e| format!("render command {kind}: {e}"))?;
                 }
                 continue;
@@ -4552,8 +5111,11 @@ impl State {
                     pass.color_attachments[0].load_action = LoadAction::Clear;
                     pass.color_attachments[0].clear_color = clear_color;
                     pending_clear = Some(clear_color);
-                    active_pass.pass_opaque_alpha =
-                        clear_color.alpha.is_finite() && clear_color.alpha >= 1.0;
+                    active_pass.pass_alpha = if clear_color.alpha.is_finite() && clear_color.alpha >= 1.0 {
+                        TexAlphaState::Opaque
+                    } else {
+                        TexAlphaState::NonOpaque
+                    };
                     for &root in &active_pass.load_proxies {
                         self.mark_rect(root, 0, 0, active_pass.pass_w, active_pass.pass_h);
                     }
@@ -4561,13 +5123,99 @@ impl State {
                     continue;
                 }
             }
-            // Step 2: bypass eligible 1:1 `VfxU10/TimgXc_Isrc` compositor quads via copy_from_texture.
+            // Step 2: bypass eligible 1:1 `VfxU10/TimgXc_Isrc` compositor quads via copy_from_texture
+            // (and Stage C 4-strip copy + 1 tiny scissored hole draw for `OpaqueWithHole`).
             if kind == C_RE_DRAW_INDEXED {
                 let will_split = pass_opened && has_remaining_draws(cmds, k + 1, end_idx);
                 let min_pixels = if will_split { 200_000 } else { 65_536 };
                 if let Some(plan) =
                     self.try_decode_1to1_blit(&qstate, active_pass, body, dirty_bufs, min_pixels)
                 {
+                    let prior_pass_alpha = active_pass.pass_alpha;
+                    if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
+                        // Stage C optimal 1-RP ordering: render ONLY the tiny hole `H` first
+                        // (folding any `pending_clear` in the same render pass!), then copy the
+                        // up to 4 strictly disjoint opaque strips `D \ H` in one BlitCommandEncoder.
+                        if !pass_opened {
+                            let mut re = Box::new(cb.render_command_encoder(pass).map_err(err("render encoder"))?);
+                            *rp_count += 1;
+                            pending_clear = None;
+                            pass.color_attachments[0].load_action = LoadAction::Load;
+                            active_pass.scissor = None;
+                            active_pass.multi_scissor = false;
+                            active_pass.viewport = None;
+                            active_pass.multi_viewport = false;
+                            active_pass.s0_bufs = [(0, 0); 4];
+                            active_pass.s0_inline0 = None;
+                            active_pass.cur_rps = 0;
+                            self.skip_draws.set(false);
+                            for &(rk, rb) in &cmds[pass_idx + 1..k] {
+                                if !is_draw_cmd(rk) {
+                                    self.render_command(&mut re, rk, &mut Rd::new(rb), active_pass, dirty_bufs, false)
+                                        .map_err(|e| format!("render command {rk}: {e}"))?;
+                                }
+                            }
+                            enc = Enc::Render(re);
+                            pass_opened = true;
+                        }
+                        let Enc::Render(re) = &mut enc else { unreachable!() };
+                        re.set_scissor_rect(ScissorRect {
+                            x: hx0 as u64,
+                            y: hy0 as u64,
+                            width: (hx1 - hx0) as u64,
+                            height: (hy1 - hy0) as u64,
+                        });
+                        self.render_command(re, kind, &mut Rd::new(body), active_pass, dirty_bufs, false)
+                            .map_err(|e| format!("render command {kind}: {e}"))?;
+                        enc.end()?;
+                        pass_opened = false;
+                        pass.color_attachments[0].load_action = LoadAction::Load;
+                        pending_clear = None;
+
+                        let dx0 = plan.dst_origin[0];
+                        let dy0 = plan.dst_origin[1];
+                        let dx1 = dx0.saturating_add(plan.extent[0]);
+                        let dy1 = dy0.saturating_add(plan.extent[1]);
+                        let (strips, n_strips) = compute_opaque_strips((dx0, dy0, dx1, dy1), (hx0, hy0, hx1, hy1));
+                        if n_strips > 0 {
+                            let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+                            let src_tex = self.tex(plan.src_id)?;
+                            let dst_tex = self.tex(active_pass.color0_id)?;
+                            let mut copy_res = Ok(());
+                            for strip in strips.iter().take(n_strips).flatten() {
+                                let &(sx_dst, sy_dst, ex_dst, ey_dst) = strip;
+                                let src_o = [
+                                    plan.src_origin[0] + (sx_dst - dx0),
+                                    plan.src_origin[1] + (sy_dst - dy0),
+                                    0,
+                                ];
+                                let dst_o = [sx_dst, sy_dst, 0];
+                                let ext = [ex_dst - sx_dst, ey_dst - sy_dst, 1];
+                                if let Err(e) = be
+                                    .copy_from_texture(src_tex, place(0, 0, src_o), ext, dst_tex, place(0, 0, dst_o))
+                                    .map_err(err("quad hole strip copy"))
+                                {
+                                    copy_res = Err(e);
+                                    break;
+                                }
+                            }
+                            be.end_encoding();
+                            copy_res?;
+                        }
+                        any_emitted = true;
+                        for &root in &active_pass.load_proxies {
+                            self.mark_rect(root, dx0, dy0, dx1, dy1);
+                        }
+                        active_pass.pass_alpha = if prior_pass_alpha == TexAlphaState::Opaque {
+                            TexAlphaState::Opaque
+                        } else if plan.is_full_target {
+                            TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)
+                        } else {
+                            TexAlphaState::NonOpaque
+                        };
+                        self.quad_hole_blits_bypassed.set(self.quad_hole_blits_bypassed.get() + 1);
+                        continue;
+                    }
                     if pass_opened {
                         enc.end()?;
                         pass_opened = false;
@@ -4609,10 +5257,20 @@ impl State {
                         );
                     }
                     if plan.is_full_target {
-                        active_pass.pass_opaque_alpha = plan.src_opaque_alpha;
+                        active_pass.pass_alpha = if plan.src_alpha == TexAlphaState::Opaque
+                            || matches!(plan.src_alpha, TexAlphaState::OpaqueWithHole(..))
+                        {
+                            // `hole_dst` was `None`, so the copied region had zero hole intersection.
+                            TexAlphaState::Opaque
+                        } else {
+                            TexAlphaState::NonOpaque
+                        };
+                    } else if prior_pass_alpha == TexAlphaState::Opaque
+                        && matches!(plan.src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..))
+                    {
+                        active_pass.pass_alpha = TexAlphaState::Opaque;
                     } else {
-                        active_pass.pass_opaque_alpha =
-                            active_pass.pass_opaque_alpha && plan.src_opaque_alpha;
+                        active_pass.pass_alpha = TexAlphaState::NonOpaque;
                     }
                     self.quad_blits_bypassed.set(self.quad_blits_bypassed.get() + 1);
                     continue;
@@ -4627,11 +5285,15 @@ impl State {
                 pass.color_attachments[0].load_action = LoadAction::Load;
                 active_pass.scissor = None;
                 active_pass.multi_scissor = false;
+                active_pass.viewport = None;
+                active_pass.multi_viewport = false;
+                active_pass.s0_bufs = [(0, 0); 4];
+                active_pass.s0_inline0 = None;
                 active_pass.cur_rps = 0;
                 self.skip_draws.set(false);
                 for &(rk, rb) in &cmds[pass_idx + 1..k] {
                     if !is_draw_cmd(rk) {
-                        self.render_command(&mut re, rk, &mut Rd::new(rb), active_pass, false)
+                        self.render_command(&mut re, rk, &mut Rd::new(rb), active_pass, dirty_bufs, false)
                             .map_err(|e| format!("render command {rk}: {e}"))?;
                     }
                 }
@@ -4639,7 +5301,7 @@ impl State {
                 pass_opened = true;
             }
             let Enc::Render(re) = &mut enc else { unreachable!() };
-            self.render_command(re, kind, &mut Rd::new(body), active_pass, false)
+            self.render_command(re, kind, &mut Rd::new(body), active_pass, dirty_bufs, false)
                 .map_err(|e| format!("render command {kind}: {e}"))?;
             any_emitted = true;
         }
@@ -4889,7 +5551,7 @@ impl State {
                     let Enc::Render(re) = &mut enc else {
                         return Err(format!("render command {kind} outside a render encoder"));
                     };
-                    self.render_command(re, kind, &mut c, &mut active_pass, render_debug)
+                    self.render_command(re, kind, &mut c, &mut active_pass, &cb_gpu_written_bufs, render_debug)
                         .map_err(|e| format!("render command {kind}: {e}"))?;
                 }
                 C_SIGNAL | C_WAIT => {
@@ -5353,6 +6015,7 @@ impl State {
         kind: u32,
         c: &mut Rd,
         active_pass: &mut ActivePass,
+        dirty_bufs: &IdSet,
         render_debug: bool,
     ) -> Res<()> {
         let e = |e: metal2vulkan_runtime::Error| e.to_string();
@@ -5392,6 +6055,12 @@ impl State {
             }
             C_RE_BUFFER => {
                 let (b, off, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
+                if stage == 0 && (index as usize) < active_pass.s0_bufs.len() {
+                    active_pass.s0_bufs[index as usize] = (b, off);
+                    if index == 0 {
+                        active_pass.s0_inline0 = None;
+                    }
+                }
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
                     if stage < 2 && index < 5 {
                         diag.bufs[(stage as usize) * 5 + (index as usize)] = (b, off);
@@ -5417,6 +6086,12 @@ impl State {
             }
             C_RE_BUFFER_OFFSET => {
                 let (off, stage, index) = (c.u64(), c.u32(), c.u32());
+                if stage == 0 && (index as usize) < active_pass.s0_bufs.len() {
+                    active_pass.s0_bufs[index as usize].1 = off;
+                    if index == 0 {
+                        active_pass.s0_inline0 = None;
+                    }
+                }
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
                     if stage < 2 && index < 5 {
                         diag.bufs[(stage as usize) * 5 + (index as usize)].1 = off;
@@ -5433,6 +6108,12 @@ impl State {
             C_RE_BYTES => {
                 let (stage, index, len, _) = (c.u32(), c.u32(), c.u32(), c.u32());
                 let bytes = c.bytes(len as usize);
+                if stage == 0 && (index as usize) < active_pass.s0_bufs.len() {
+                    active_pass.s0_bufs[index as usize] = (0, 0);
+                    if index == 0 {
+                        active_pass.s0_inline0 = bytes.get(..16).and_then(|s| s.try_into().ok());
+                    }
+                }
                 if render_debug && SAMPLED_MATCH.with(|c| c.get()) {
                     eprintln!("mtlvk:   stage {stage} bytes {index}: {:02x?}", &bytes[..bytes.len().min(64)]);
                 }
@@ -5478,6 +6159,8 @@ impl State {
             }
             C_RE_VIEWPORT => {
                 let v = viewport(c);
+                active_pass.viewport = Some(v);
+                active_pass.multi_viewport = false;
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
                     diag.viewport = Some(v);
                 }
@@ -5497,6 +6180,13 @@ impl State {
                 let n = c.u32() as usize;
                 c.u32();
                 let vs: Vec<Viewport> = (0..n.min(16)).map(|_| viewport(c)).collect();
+                if vs.len() == 1 {
+                    active_pass.viewport = Some(vs[0]);
+                    active_pass.multi_viewport = false;
+                } else {
+                    active_pass.viewport = None;
+                    active_pass.multi_viewport = true;
+                }
                 if let Some(diag) = active_pass.diag.as_deref_mut() {
                     diag.viewport = vs.first().copied();
                 }
@@ -5571,15 +6261,62 @@ impl State {
                 }
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
-                    if active_pass.pass_opaque_alpha
+                    if active_pass.pass_alpha != TexAlphaState::NonOpaque
                         && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
                     {
-                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.multi_scissor {
+                            active_pass.pass_alpha = TexAlphaState::NonOpaque;
+                        } else {
+                            let eff = active_pass.effective_rect();
+                            let tier2_hole = if matches!(p, PrimitiveType::TriangleStrip | PrimitiveType::Triangle)
+                                && (3..=6).contains(&count)
+                                && inst == 1
+                                && base == 0
+                                && !active_pass.multi_viewport
+                            {
+                                self.rps_meta
+                                    .get(&active_pass.cur_rps)
+                                    .and_then(|m| m.skia_quad)
+                                    .and_then(|sq| {
+                                        let rt_bytes: Option<&[u8]> = if let Some(inline) = active_pass.s0_inline0.as_ref() {
+                                            Some(inline.as_slice())
+                                        } else {
+                                            let (bid, boff) = active_pass.s0_bufs[0];
+                                            self.host_buf_bytes(bid, boff, dirty_bufs)
+                                        };
+                                        let (vbid, vboff) = active_pass.s0_bufs[sq.vb_slot as usize];
+                                        let vb_bytes = self.host_buf_bytes(vbid, vboff, dirty_bufs)?;
+                                        let vp = active_pass.viewport.unwrap_or(Viewport {
+                                            origin_x: 0.0,
+                                            origin_y: 0.0,
+                                            width: active_pass.pass_w as f64,
+                                            height: active_pass.pass_h as f64,
+                                            znear: 0.0,
+                                            zfar: 1.0,
+                                        });
+                                        decode_skia_pixel_quad_hole(
+                                            rt_bytes?,
+                                            vb_bytes,
+                                            sq,
+                                            start,
+                                            count,
+                                            vp,
+                                            active_pass.pass_w,
+                                            active_pass.pass_h,
+                                            eff,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+                            let cand = tier2_hole.unwrap_or(eff);
+                            active_pass.record_alpha_hole(cand);
+                        }
                         if active_pass.diag.is_some() {
                             self.quad_diag_log_alpha_flip(
                                 active_pass,
                                 active_pass.cur_rps,
-                                &format!("draw prim={p:?} start={start} count={count} inst={inst} base={base}"),
+                                &format!("draw prim={p:?} start={start} count={count} inst={inst} base={base} alpha={:?}", active_pass.pass_alpha),
                             );
                         }
                     }
@@ -5613,15 +6350,20 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
-                    if active_pass.pass_opaque_alpha
+                    if active_pass.pass_alpha != TexAlphaState::NonOpaque
                         && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
                     {
-                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.multi_scissor {
+                            active_pass.pass_alpha = TexAlphaState::NonOpaque;
+                        } else {
+                            let eff = active_pass.effective_rect();
+                            active_pass.record_alpha_hole(eff);
+                        }
                         if active_pass.diag.is_some() {
                             self.quad_diag_log_alpha_flip(
                                 active_pass,
                                 active_pass.cur_rps,
-                                &format!("draw_indexed prim={p:?} count={count} it={it:?} inst={inst} bv={base_vertex} bi={base_inst}"),
+                                &format!("draw_indexed prim={p:?} count={count} it={it:?} inst={inst} bv={base_vertex} bi={base_inst} alpha={:?}", active_pass.pass_alpha),
                             );
                         }
                     }
@@ -5653,15 +6395,20 @@ impl State {
                 let (p, _pad, ib, off) = (c.u32(), c.u32(), c.u64(), c.u64());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
-                    if active_pass.pass_opaque_alpha
+                    if active_pass.pass_alpha != TexAlphaState::NonOpaque
                         && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
                     {
-                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.multi_scissor {
+                            active_pass.pass_alpha = TexAlphaState::NonOpaque;
+                        } else {
+                            let eff = active_pass.effective_rect();
+                            active_pass.record_alpha_hole(eff);
+                        }
                         if active_pass.diag.is_some() {
                             self.quad_diag_log_alpha_flip(
                                 active_pass,
                                 active_pass.cur_rps,
-                                &format!("draw_indirect prim={p:?} ib={ib:#x}+{off}"),
+                                &format!("draw_indirect prim={p:?} ib={ib:#x}+{off} alpha={:?}", active_pass.pass_alpha),
                             );
                         }
                     }
@@ -5679,15 +6426,20 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
-                    if active_pass.pass_opaque_alpha
+                    if active_pass.pass_alpha != TexAlphaState::NonOpaque
                         && !self.rps_meta.get(&active_pass.cur_rps).is_some_and(|m| m.preserves_opaque_alpha)
                     {
-                        active_pass.pass_opaque_alpha = false;
+                        if active_pass.multi_scissor {
+                            active_pass.pass_alpha = TexAlphaState::NonOpaque;
+                        } else {
+                            let eff = active_pass.effective_rect();
+                            active_pass.record_alpha_hole(eff);
+                        }
                         if active_pass.diag.is_some() {
                             self.quad_diag_log_alpha_flip(
                                 active_pass,
                                 active_pass.cur_rps,
-                                &format!("draw_indexed_indirect prim={p:?} it={it:?}"),
+                                &format!("draw_indexed_indirect prim={p:?} it={it:?} alpha={:?}", active_pass.pass_alpha),
                             );
                         }
                     }
@@ -5796,7 +6548,7 @@ impl State {
         let mut color0_resolve_id = 0u64;
         let mut color0_resolve_writes = false;
         let mut color0_resolve_unorm8 = false;
-        let mut pass_opaque_alpha = false;
+        let mut pass_alpha = TexAlphaState::NonOpaque;
         let mut pass_load0 = 0u32;
         let mut pass_clear0_a = 0.0f64;
         let mut secondary_written_colors = Vec::new();
@@ -5819,13 +6571,13 @@ impl State {
                         && at.plane == 0
                         && is_unorm8_rgba_or_bgra(td.pixel_format)
                         && td.swizzle == TextureSwizzleChannels::DEFAULT;
-                    pass_opaque_alpha = if !unorm8_base {
-                        false
+                    pass_alpha = if !unorm8_base {
+                        TexAlphaState::NonOpaque
                     } else {
                         match at.load {
-                            2 => at.clear[3].is_finite() && at.clear[3] >= 1.0,
-                            1 => self.is_tex_opaque_alpha(at.tex_id),
-                            _ => false,
+                            2 if at.clear[3].is_finite() && at.clear[3] >= 1.0 => TexAlphaState::Opaque,
+                            1 => self.tex_alpha_state(at.tex_id),
+                            _ => TexAlphaState::NonOpaque,
                         }
                     };
                 }
@@ -5904,6 +6656,10 @@ impl State {
             pass_h,
             scissor: None,
             multi_scissor: false,
+            viewport: None,
+            multi_viewport: false,
+            s0_bufs: [(0, 0); 4],
+            s0_inline0: None,
             cur_rps: 0,
             color0_id,
             color0_writes,
@@ -5911,7 +6667,7 @@ impl State {
             color0_resolve_writes,
             color0_resolve_unorm8,
             secondary_written_colors,
-            pass_opaque_alpha,
+            pass_alpha,
             diag,
         };
         Ok((pass, active_pass))
@@ -7908,6 +8664,152 @@ mod tests {
         assert_eq!(find_render_pass_end(&cmds, 0), Some(4));
         assert!(has_remaining_draws(&cmds, 1, 4));
         assert!(!has_remaining_draws(&cmds, 3, 4));
+    }
+
+    #[test]
+    fn stage_b_uniforms_reflection_and_runtime_identity_guards() {
+        let valid_members = [
+            ("image_arg", 0u64, DataType::Array),
+            ("blend_arg", 96, DataType::Array),
+            ("edr_factors", 192, DataType::Array),
+            ("hdr_scale", 200, DataType::Array),
+            ("premultiply", 208, DataType::UChar),
+            ("linear_edr", 209, DataType::UChar),
+            ("clamp_range", 216, DataType::Float2),
+            ("filter_arg", 224, DataType::Array),
+            ("coord_arg", 256, DataType::Float4),
+        ];
+        assert!(verify_ca_uniforms_members(&valid_members).is_ok());
+
+        // Shifted linear_edr offset must be rejected.
+        let mut shifted = valid_members;
+        shifted[5] = ("linear_edr", 210, DataType::UChar);
+        assert!(verify_ca_uniforms_members(&shifted).is_err());
+
+        // Zero-initialized SDR uniforms pass both alpha_is_one=true and false.
+        let mut u = [0u8; 384];
+        assert!(quad_frag_uniforms_identity(&u, false).is_ok());
+        assert!(quad_frag_uniforms_identity(&u, true).is_ok());
+
+        // Unit f32 edr_factors/hdr_scale + [0.0, 1.0] clamp_range + premultiply=1 when alpha_is_one.
+        u[192..196].copy_from_slice(&1.0f32.to_le_bytes());
+        u[196..200].copy_from_slice(&1.0f32.to_le_bytes());
+        u[200..204].copy_from_slice(&1.0f32.to_le_bytes());
+        u[204..208].copy_from_slice(&0.0f32.to_le_bytes());
+        u[208] = 1;
+        u[216..220].copy_from_slice(&0.0f32.to_le_bytes());
+        u[220..224].copy_from_slice(&1.0f32.to_le_bytes());
+        assert!(quad_frag_uniforms_identity(&u, true).is_ok());
+        assert_eq!(quad_frag_uniforms_identity(&u, false), Err("premultiply"));
+
+        // Non-zero linear_edr, tightened clamp_range, and scaled edr_factors must all reject.
+        u[209] = 1;
+        assert_eq!(quad_frag_uniforms_identity(&u, true), Err("linear_edr"));
+        u[209] = 0;
+        u[216..220].copy_from_slice(&0.1f32.to_le_bytes());
+        assert_eq!(quad_frag_uniforms_identity(&u, true), Err("clamp_range"));
+        u[216..220].copy_from_slice(&0.0f32.to_le_bytes());
+        u[192..196].copy_from_slice(&2.0f32.to_le_bytes());
+        assert_eq!(quad_frag_uniforms_identity(&u, true), Err("edr_factors"));
+    }
+
+    #[test]
+    fn stage_c_tex_alpha_state_atomic_round_trip_and_hole_union() {
+        assert_eq!(TexAlphaState::decode_u64(TexAlphaState::NonOpaque.encode_u64()), TexAlphaState::NonOpaque);
+        assert_eq!(TexAlphaState::decode_u64(TexAlphaState::Opaque.encode_u64()), TexAlphaState::Opaque);
+        let hole = TexAlphaState::OpaqueWithHole(12, 340, 70, 373);
+        let raw = hole.encode_u64();
+        assert!(raw >= (1u64 << 48));
+        assert_eq!(TexAlphaState::decode_u64(raw), hole);
+        // Out-of-u16 or empty hole conservatively encodes NonOpaque.
+        assert_eq!(TexAlphaState::OpaqueWithHole(0, 0, 70_000, 10).encode_u64(), 0);
+        assert_eq!(TexAlphaState::OpaqueWithHole(10, 10, 10, 20).encode_u64(), 0);
+
+        let mut ap = ActivePass {
+            pass_w: 402,
+            pass_h: 778,
+            pass_alpha: TexAlphaState::Opaque,
+            ..ActivePass::default()
+        };
+        ap.record_alpha_hole((320, 410, 380, 445));
+        assert_eq!(ap.pass_alpha, TexAlphaState::OpaqueWithHole(320, 410, 380, 445));
+        // Second nearby hole still <= 15% of 402*778 = 312,756 -> unions cleanly.
+        ap.record_alpha_hole((315, 408, 382, 448));
+        assert_eq!(ap.pass_alpha, TexAlphaState::OpaqueWithHole(315, 408, 382, 448));
+        // Huge hole (> 15% area) downgrades to NonOpaque.
+        ap.record_alpha_hole((0, 0, 402, 778));
+        assert_eq!(ap.pass_alpha, TexAlphaState::NonOpaque);
+    }
+
+    #[test]
+    fn stage_c_skia_pixel_quad_decoder_and_opaque_strips_exact_coverage() {
+        let vp = Viewport { origin_x: 0.0, origin_y: 0.0, width: 402.0, height: 778.0, znear: 0.0, zfar: 1.0 };
+        let mut rt = [0u8; 16];
+        rt[0..4].copy_from_slice(&(2.0f32 / 402.0).to_le_bytes());
+        rt[4..8].copy_from_slice(&(-1.0f32).to_le_bytes());
+        rt[8..12].copy_from_slice(&(-2.0f32 / 778.0).to_le_bytes());
+        rt[12..16].copy_from_slice(&(1.0f32).to_le_bytes());
+
+        // Pack a 4-vertex TriangleStrip at start=1734 with stride=28, pos_offset=0 (58x33 switch).
+        let start = 1734u32;
+        let stride = 28usize;
+        let mut vb = vec![0u8; (start as usize + 4) * stride];
+        let corners = [(322.0f32, 412.0f32), (380.0, 412.0), (322.0, 445.0), (380.0, 445.0)];
+        for (i, (x, y)) in corners.iter().enumerate() {
+            let off = (start as usize + i) * stride;
+            vb[off..off + 4].copy_from_slice(&x.to_le_bytes());
+            vb[off + 4..off + 8].copy_from_slice(&y.to_le_bytes());
+        }
+        let layout = SkiaPixelQuadLayout { vb_slot: 1, stride: 28, pos_offset: 0 };
+        let hole = decode_skia_pixel_quad_hole(&rt, &vb, layout, start, 4, vp, 402, 778, (0, 0, 402, 778))
+            .expect("valid sk_RTAdjust TriangleStrip must decode");
+        assert_eq!(hole, (321, 411, 381, 446));
+
+        // Reject mismatched sk_RTAdjust and NaN vertices.
+        let mut bad_rt = rt;
+        bad_rt[0..4].copy_from_slice(&(1.0f32).to_le_bytes());
+        assert!(decode_skia_pixel_quad_hole(&bad_rt, &vb, layout, start, 4, vp, 402, 778, (0, 0, 402, 778)).is_none());
+        let off0 = (start as usize) * stride;
+        vb[off0..off0 + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_skia_pixel_quad_hole(&rt, &vb, layout, start, 4, vp, 402, 778, (0, 0, 402, 778)).is_none());
+
+        // Verify compute_opaque_strips covers 100% of dst with zero gaps and zero overlaps across
+        // interior, corner, edge-touching, and disjoint holes.
+        let dst = (10u32, 20u32, 110u32, 90u32);
+        let cases = [
+            (30u32, 35u32, 60u32, 55u32), // interior
+            (10, 20, 40, 50),             // top-left corner
+            (80, 60, 110, 90),            // bottom-right corner
+            (10, 40, 110, 60),            // full-width middle band
+            (110, 90, 120, 100),          // disjoint outside dst
+        ];
+        for h in cases {
+            let (strips, n) = compute_opaque_strips(dst, h);
+            let hx0 = h.0.clamp(dst.0, dst.2);
+            let hy0 = h.1.clamp(dst.1, dst.3);
+            let hx1 = h.2.clamp(dst.0, dst.2);
+            let hy1 = h.3.clamp(dst.1, dst.3);
+            let has_hole = hx0 < hx1 && hy0 < hy1;
+            let mut rects = Vec::new();
+            if has_hole {
+                rects.push((hx0, hy0, hx1, hy1));
+            }
+            for s in strips.iter().take(n).flatten() {
+                assert!(s.0 < s.2 && s.1 < s.3);
+                rects.push(*s);
+            }
+            let mut total_area = 0u64;
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.0 >= dst.0 && a.1 >= dst.1 && a.2 <= dst.2 && a.3 <= dst.3);
+                total_area += (a.2 - a.0) as u64 * (a.3 - a.1) as u64;
+                for b in &rects[i + 1..] {
+                    let overlap_x = a.0.max(b.0) < a.2.min(b.2);
+                    let overlap_y = a.1.max(b.1) < a.3.min(b.3);
+                    assert!(!(overlap_x && overlap_y), "overlapping strips {a:?} vs {b:?}");
+                }
+            }
+            assert_eq!(total_area, (dst.2 - dst.0) as u64 * (dst.3 - dst.1) as u64);
+        }
     }
 
     #[test]
