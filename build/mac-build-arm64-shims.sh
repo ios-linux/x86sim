@@ -34,7 +34,7 @@ build_exe() { build "$@" && chmod +x "$2"; }
 what=${*:-simshim simfb indigohid}
 for w in $what; do case $w in
 simshim)
-	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c -C "$X/host/simshim/diag" oslogdiag.m diagpath.h |
+	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c -C "$X/host/simshim/diag" oslogdiag.m diagpath.h -C "$X/host/iosurfaced" iosurfaced_shm.h |
 	build a64sh "$X/host/simshim/arm64$SUF/compat/libsimshim.dylib" "
 		cc() { $CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations \"\$@\"; } &&
 		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
@@ -72,7 +72,7 @@ metalhostd)
 		-fno-objc-arc -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.m vkmtl.m" ;;
 iosurfaced)
 	# Foundation + IOKit (IOCFSerialize), not IOSurface.framework.
-	tar cf - -C "$X/host/iosurfaced" iosurfaced.m broker_plane.h surface_memory.h -C "$X/host/metalhostd" vkmtl_proto.h | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "$CC \
+	tar cf - -C "$X/host/iosurfaced" iosurfaced.m broker_plane.h surface_memory.h iosurfaced_shm.h -C "$X/host/metalhostd" vkmtl_proto.h | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
 		-fno-objc-arc -framework Foundation -framework IOKit -lobjc -o iosurfaced iosurfaced.m" ;;
 mtlprobe)

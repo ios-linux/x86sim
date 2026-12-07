@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
+#include "iosurfaced_shm.h"
 
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
@@ -1143,6 +1145,199 @@ static void shim_xpc_connection_enable_sim2host_4sim(xpc_connection_t c)
 	xpc_connection_enable_sim2host_4sim(c);
 }
 DYLD_INTERPOSE(shim_xpc_connection_enable_sim2host_4sim, xpc_connection_enable_sim2host_4sim)
+
+// x86Sim: Shared-memory IOSurface control plane fast-path for "com.apple.IOSurface.Remote".
+// Serves hot Lock/Unlock/GetPlaneState/UseCount/CategoryUseCount/IsInUse/BindAccel/SetPurgeable/
+// SignalEvent/GetYCbCrMatrix calls in-process via C11 atomics + seqlock, bypassing Mach/XPC traps
+// through darlingserver and iosurfaced. Slow lifecycle/metadata calls and GPU-busy sync Locks fall
+// through cleanly to iosurfaced XPC. Set X86SIM_IOSURFACE_SHM=0 (or X86SIM_IOSURFACE_LOG) to disable.
+static _Atomic(IosurfShmTable*) g_iosurf_shm = NULL;
+static _Atomic(uint32_t*) g_iosurf_pending = NULL;
+static _Atomic int g_iosurf_shm_disabled = 0;
+static pthread_mutex_t g_iosurf_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static IosurfShmTable* iosurf_shm_get(void)
+{
+	if (atomic_load_explicit(&g_iosurf_shm_disabled, memory_order_relaxed))
+		return NULL;
+	IosurfShmTable* cur = atomic_load_explicit(&g_iosurf_shm, memory_order_acquire);
+	if (cur)
+		return cur;
+	pthread_mutex_lock(&g_iosurf_shm_lock);
+	cur = atomic_load_explicit(&g_iosurf_shm, memory_order_relaxed);
+	if (!cur && !atomic_load_explicit(&g_iosurf_shm_disabled, memory_order_relaxed)) {
+		const char* env = getenv("X86SIM_IOSURFACE_SHM");
+		if ((env && strcmp(env, "0") == 0) || getenv("X86SIM_IOSURFACE_LOG") != NULL) {
+			atomic_store_explicit(&g_iosurf_shm_disabled, 1, memory_order_relaxed);
+		} else {
+			int fd = open(IOSURF_SHM_PATH, O_RDWR);
+			if (fd >= 0) {
+				struct stat st;
+				if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(IosurfShmTable)) {
+					void* m = mmap(NULL, sizeof(IosurfShmTable), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+					if (m != MAP_FAILED) {
+						IosurfShmTable* tbl = (IosurfShmTable*)m;
+						if (atomic_load_explicit(&tbl->magic, memory_order_acquire) == IOSURF_SHM_MAGIC &&
+						    tbl->version == IOSURF_SHM_VERSION && tbl->slotCount == IOSURF_SHM_SLOTS) {
+							cur = tbl;
+							atomic_store_explicit(&g_iosurf_shm, tbl, memory_order_release);
+						} else {
+							munmap(m, sizeof(IosurfShmTable));
+						}
+					}
+				}
+				close(fd);
+			}
+			if (cur && !atomic_load_explicit(&g_iosurf_pending, memory_order_relaxed)) {
+				int pfd = open(IOSURF_PENDING_PATH, O_RDONLY);
+				if (pfd >= 0) {
+					size_t psz = (size_t)IOSURF_PENDING_N * sizeof(uint32_t);
+					struct stat pst;
+					if (fstat(pfd, &pst) == 0 && (size_t)pst.st_size >= psz) {
+						void* pm = mmap(NULL, psz, PROT_READ, MAP_SHARED, pfd, 0);
+						if (pm != MAP_FAILED)
+							atomic_store_explicit(&g_iosurf_pending, (uint32_t*)pm, memory_order_release);
+					}
+					close(pfd);
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_iosurf_shm_lock);
+	return cur;
+}
+
+static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
+{
+	if (!msg || xpc_get_type(msg) != XPC_TYPE_DICTIONARY)
+		return NULL;
+	uint64_t method = xpc_dictionary_get_uint64(msg, "Method");
+	switch (method) {
+	case 4: case 5: case 6: case 7: case 8: case 13:
+	case 15: case 16: case 17: case 19:
+	case 22: case 23: case 24: case 25: case 26:
+		break;
+	default:
+		return NULL;
+	}
+	IosurfShmTable* tbl = iosurf_shm_get();
+	if (!tbl)
+		return NULL;
+	uint32_t sid = (uint32_t)xpc_dictionary_get_uint64(msg, "SurfaceID");
+	if (!sid)
+		return NULL;
+	if (method == 4) {
+		uint64_t opts = xpc_dictionary_get_uint64(msg, "Options");
+		if (!(opts & kIOSurfaceLockAvoidSync)) {
+			_Atomic uint32_t* pend = (_Atomic uint32_t*)atomic_load_explicit(&g_iosurf_pending, memory_order_acquire);
+			if (!pend || atomic_load_explicit(&pend[sid % IOSURF_PENDING_N], memory_order_acquire) != 0)
+				return NULL;
+		}
+	}
+	int planeIdx = -1;
+	if (method == 6) {
+		uint64_t pi = xpc_dictionary_get_uint64(msg, "PlaneIndex");
+		if (pi >= IOSURF_MAXPLANES)
+			return NULL;
+		planeIdx = (int)pi;
+	}
+	uint64_t cat = 0;
+	if (method >= 22 && method <= 25) {
+		cat = xpc_dictionary_get_uint64(msg, "Category");
+		if (cat >= 16)
+			return NULL;
+	}
+	SurfaceState st;
+	PlaneState pl;
+	uint32_t seq = 0;
+	IosurfShmSlot* slot = iosurf_shm_read_snapshot(tbl, sid, &st, planeIdx, &pl, &seq);
+	if (!slot)
+		return NULL;
+
+	bool boolVal = false;
+	uint64_t u64Val = 0;
+	switch (method) {
+	case 4:  // Lock (GPU idle or AvoidSync)
+	case 7:  // BindAccel
+	case 19: // SignalEvent
+		break;
+	case 5:  // Unlock
+		if (!(xpc_dictionary_get_uint64(msg, "Options") & 1))
+			st.seed = atomic_fetch_add_explicit(&slot->seed, 1u, memory_order_acq_rel) + 1u;
+		break;
+	case 6:  // GetPlaneState
+		break;
+	case 8:  // NeedsBindAccelerator
+		boolVal = false;
+		break;
+	case 13: // SetPurgeable
+		u64Val = 0;
+		break;
+	case 15: // IncrementUseCount
+		atomic_fetch_add_explicit(&slot->useCount, 1u, memory_order_acq_rel);
+		break;
+	case 16: // DecrementUseCount
+		iosurf_shm_dec_sat(&slot->useCount);
+		break;
+	case 17: // IsInUse
+		boolVal = atomic_load_explicit(&slot->useCount, memory_order_acquire) > 0;
+		break;
+	case 22: // IncrementCategoryUseCount
+		atomic_fetch_add_explicit(&slot->catUse[cat], 1u, memory_order_acq_rel);
+		atomic_fetch_add_explicit(&slot->useCount, 1u, memory_order_acq_rel);
+		break;
+	case 23: // DecrementCategoryUseCount
+		if (iosurf_shm_dec_sat(&slot->catUse[cat]))
+			iosurf_shm_dec_sat(&slot->useCount);
+		break;
+	case 24: // IsInUseForCategory
+		boolVal = atomic_load_explicit(&slot->catUse[cat], memory_order_acquire) > 0;
+		break;
+	case 25: { // IsInUseForOtherCategories
+		uint32_t u = atomic_load_explicit(&slot->useCount, memory_order_acquire);
+		uint32_t cu = atomic_load_explicit(&slot->catUse[cat], memory_order_acquire);
+		boolVal = u > cu;
+		break;
+	}
+	case 26: // GetYCbCrMatrix
+		u64Val = atomic_load_explicit(&slot->yuvMatrix, memory_order_acquire);
+		break;
+	default:
+		return NULL;
+	}
+	if (atomic_load_explicit(&slot->seq, memory_order_acquire) != seq ||
+	    atomic_load_explicit(&slot->alive, memory_order_acquire) == 0)
+		return NULL;
+
+	xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+	if (!reply)
+		return NULL;
+	if (method == 6)
+		xpc_dictionary_set_data(reply, "PlaneState", &pl, sizeof pl);
+	else if (method == 8)
+		xpc_dictionary_set_bool(reply, "NeedsBindAccelerator", boolVal);
+	else if (method == 13)
+		xpc_dictionary_set_uint64(reply, "OldState", u64Val);
+	else if (method == 17 || method == 24 || method == 25)
+		xpc_dictionary_set_bool(reply, "IsInUse", boolVal);
+	else if (method == 26)
+		xpc_dictionary_set_uint64(reply, "YCbCrMatrixIndex", u64Val);
+	xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+	xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+	return reply;
+}
+
+static xpc_object_t shim_xpc_send_sync(xpc_connection_t c, xpc_object_t msg)
+{
+	const char* name = c ? xpc_connection_get_name(c) : NULL;
+	if (name && name[0] == 'c' && strcmp(name, "com.apple.IOSurface.Remote") == 0) {
+		xpc_object_t fast = iosurf_shm_fast_reply(msg);
+		if (fast)
+			return fast;
+	}
+	return xpc_connection_send_message_with_reply_sync(c, msg);
+}
+DYLD_INTERPOSE(shim_xpc_send_sync, xpc_connection_send_message_with_reply_sync)
 
 // x86Sim: diagnostics, opt-in. Apps get no log file from launchd here; if the Darling file
 // /private/var/tmp/x86sim-stderr-progs (~/.darling/private/var/tmp/) lists a process name (comma-separated, e.g.

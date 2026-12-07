@@ -2884,7 +2884,7 @@ static void vk_put_stage_input(wbuf* b, MTLStageInputOutputDescriptor* sd) {
 	free(r);
 	return (id<MTLSamplerState>)s;
 }
-enum { VK_IOSURF_CACHE_MAX = 16, VK_IOSURF_TEX_CACHE_MAX = 4 };
+enum { VK_IOSURF_CACHE_MAX = 64, VK_IOSURF_TEX_CACHE_MAX = 8 };
 typedef struct {
 	uint32_t sid;
 	uint64_t lru;
