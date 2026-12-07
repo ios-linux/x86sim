@@ -247,6 +247,9 @@ fn main(argv: Vec<String>) -> Result<i32> {
         return Ok(0);
     }
     let actions = if a.actions.is_empty() { vec!["build".to_string()] } else { a.actions.clone() };
+    if let (Some(target), None) = (a.opt("-target"), a.opt("-scheme")) {
+        return die(&format!("-target '{target}' is not supported for builds by Swift Build's Linux CLI; pass -scheme <name> instead (run 'xcodebuild -list' to list available schemes)"), 64);
+    }
     if !a.quiet() {
         // xcodebuild's first lines (CI log parsers start a run there)
         out(&invocation(&argv));

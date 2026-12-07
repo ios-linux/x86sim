@@ -138,8 +138,7 @@ impl Archive {
         Ok(out)
     }
 
-    /// Reads a NIBArchive (the golden corpus' round trip and key-order checks)
-    #[cfg(test)]
+    /// Reads a NIBArchive (golden corpus checks and top-level barButtonItem injection)
     pub fn parse(buf: &[u8]) -> Result<Archive, String> {
         if buf.len() < 50 || &buf[..10] != MAGIC {
             return Err("not a NIBArchive".into());

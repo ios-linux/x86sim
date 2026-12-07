@@ -165,3 +165,80 @@ fn refusals() {
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn ipad_landscape_and_plain_table_view_storyboards() {
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-ipad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" initialViewController="vc-1">
+    <device id="ipad9_7" orientation="landscape" appearance="light"/>
+    <scenes>
+        <scene sceneID="s-1">
+            <objects>
+                <tableViewController id="vc-1" sceneMemberID="viewController">
+                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="prototypes" style="plain" separatorStyle="none" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="-1" sectionFooterHeight="-1" id="tv-1">
+                        <rect key="frame" x="0.0" y="0.0" width="1024" height="768"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                    </tableView>
+                </tableViewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fr-1" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+    </scenes>
+</document>"#;
+    let p = tmp.join("LaunchScreen.storyboard");
+    std::fs::write(&p, sb).unwrap();
+    let sbc = compile_storyboard(&Ctx::default(), p.to_str().unwrap(), tmp.to_str().unwrap()).unwrap();
+    let nib_bytes = std::fs::read(Path::new(&sbc).join("vc-1-view-tv-1.nib")).unwrap();
+    let arch = Archive::parse(&nib_bytes).unwrap();
+    let tv_obj = arch.objects.iter().find(|o| arch.class_of(arch.objects.iter().position(|x| std::ptr::eq(x, o)).unwrap()) == "UITableView").unwrap();
+    let lookup = |key: &str| {
+        tv_obj.values.clone().find(|&vi| arch.keys[arch.values[vi].key] == key).map(|vi| arch.values[vi].val.clone())
+    };
+    assert_eq!(lookup("UITableViewStyle"), Some(nib::Val::I8(0)));
+    assert_eq!(lookup("UIStyle"), Some(nib::Val::I8(0)));
+    assert_eq!(lookup("UISeparatorStyle"), Some(nib::Val::I8(0)));
+    assert_eq!(lookup("UISeparatorStyleIOS5AndLater"), Some(nib::Val::I8(0)));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn top_level_bar_button_item_strip_and_inject() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1">
+            <connections>
+                <outlet property="photosButton" destination="spQ-SO-lth" id="Vy3-rM-vY9"/>
+            </connections>
+        </placeholder>
+        <barButtonItem title="photo" id="spQ-SO-lth">
+            <imageReference key="image" image="photo" catalog="system" symbolScale="small"/>
+            <connections>
+                <action selector="limitButtonTap" destination="-1" id="VRo-CG-wO6"/>
+            </connections>
+        </barButtonItem>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="375" height="667"/>
+        </view>
+    </objects>
+</document>"#;
+    let (stripped, items, outlets) = strip_top_level_bar_button_items(xib).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "spQ-SO-lth");
+    assert_eq!(items[0].title.as_deref(), Some("photo"));
+    assert_eq!(items[0].image, Some(("photo".to_string(), true)));
+    assert_eq!(items[0].actions, vec![("limitButtonTap".to_string(), "-1".to_string())]);
+    assert_eq!(outlets, vec![("photosButton".to_string(), "spQ-SO-lth".to_string())]);
+    assert!(!stripped.contains("spQ-SO-lth"));
+
+    let base_nib = std::fs::read(fixtures().join("golden/TinyView.nib")).unwrap();
+    let patched = inject_top_level_bar_button_items(&base_nib, &items, &outlets).unwrap();
+    let arch = Archive::parse(&patched).unwrap();
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIBarButtonItem"));
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIRuntimeOutletConnection"));
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIRuntimeEventConnection"));
+}
