@@ -409,3 +409,52 @@ fn custom_class_view_xib_with_tag_margins_safe_area_and_outlets() {
     assert!(arch.keys.iter().any(|k| k == "UITag"));
     assert!(arch.keys.iter().any(|k| k == "UIViewPreservesSuperviewMargins"));
 }
+
+#[test]
+fn prototype_cell_outlet_targets_nested_constraint() {
+    let base = std::fs::read_to_string(fixtures().join("src/NetNewsWire/Base.lproj/Main.storyboard")).unwrap();
+    let needle = r#"<outlet property="faviconView" destination="Ea0-VT-Gvl" id="OMb-Ty-3cf"/>"#;
+    assert!(base.contains(needle));
+    let sb = base.replacen(
+        needle,
+        &format!(
+            "{needle}\n                                    <outlet property=\"faviconWidthConstraint\" destination=\"WjF-Bc-GuF\" id=\"kkW-Bz-xKK\"/>"
+        ),
+        1,
+    );
+    let dir = std::env::temp_dir().join(format!("x86sim-ibtool-sb-outlet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sb_path = dir.join("Main.storyboard");
+    std::fs::write(&sb_path, sb).unwrap();
+    let res = compile_storyboard(&ctx(Some("NetNewsWire")), sb_path.to_str().unwrap(), dir.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    res.expect("prototype cell outlet targeting nested child view constraint should compile");
+}
+
+#[test]
+fn display_p3_xib_color_compiles_and_sweetpad_normalizer_rewrites() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="100"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <color key="backgroundColor" red="0.9607843137" green="0.5058823529" blue="0.1215686275" alpha="1" colorSpace="custom" customColorSpace="displayP3"/>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-p3-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let out = compile_xib(&ctx(None), tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    let raw = out.expect("displayP3 color xib should compile natively");
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIColor"));
+
+    let norm = normalize_unsupported_sweetpad_color_space(xib, "displayP3");
+    assert!(norm.contains(r#"customColorSpace="sRGB""#));
+    assert!(!norm.contains(r#"customColorSpace="displayP3""#));
+}
