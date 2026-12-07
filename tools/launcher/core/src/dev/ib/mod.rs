@@ -929,25 +929,47 @@ pub(crate) fn inject_bar_and_nav_items(
     a.encode(trailer)
 }
 
-/// Retries a failed sweetpad xib compile after stripping top-level `<barButtonItem>` objects and
-/// unresolved bar/nav/sub-element connection sources & destinations, then re-injects real
-/// `UIBarButtonItem` / `UINavigationItem` objects (with outlets/actions) into the output nib.
+pub(crate) fn normalize_unsupported_sweetpad_color_space(xml: &str, cs: &str) -> String {
+    let out = xml.replace(&format!("customColorSpace=\"{cs}\""), "customColorSpace=\"sRGB\"");
+    out.replace(&format!("colorSpace=\"{cs}\""), "colorSpace=\"custom\" customColorSpace=\"sRGB\"")
+}
+
+/// Retries a failed sweetpad xib/storyboard compile after stripping top-level `<barButtonItem>` objects,
+/// unresolved bar/nav/sub-element connection sources & destinations, and unsupported color spaces (e.g.
+/// `displayP3`), then re-injects real `UIBarButtonItem` / `UINavigationItem` objects into the output nib.
 fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String]) -> Option<i32> {
     use std::os::unix::process::CommandExt;
-    let pos = argv.iter().position(|a| a == "--compile")?;
-    let out_path = argv.get(pos + 1)?;
-    let in_path = argv.get(pos + 2)?;
-    if !in_path.ends_with(".xib") {
+    let (in_idx, out_path) = if let Some(pos) = argv.iter().position(|a| a == "--compile") {
+        let out = argv.get(pos + 1)?;
+        let _in = argv.get(pos + 2)?;
+        (pos + 2, Some(out.as_str()))
+    } else if argv.iter().any(|a| a == "--compilation-directory") {
+        let idx = argv.iter().rposition(|a| a.ends_with(".xib") || a.ends_with(".storyboard"))?;
+        (idx, None)
+    } else {
+        return None;
+    };
+    let in_path = argv.get(in_idx)?;
+    let is_xib = in_path.ends_with(".xib");
+    if !is_xib && !in_path.ends_with(".storyboard") {
         return None;
     }
     let xml = std::fs::read_to_string(in_path).ok()?;
-    let (mut stripped, items, navs, outlets) = strip_unsupported_xib_bar_and_nav_items(&xml)
-        .unwrap_or_else(|| (xml.clone(), vec![], vec![], vec![]));
+    let (mut stripped, items, navs, outlets) = if is_xib && out_path.is_some() {
+        strip_unsupported_xib_bar_and_nav_items(&xml).unwrap_or_else(|| (xml.clone(), vec![], vec![], vec![]))
+    } else {
+        (xml.clone(), vec![], vec![], vec![])
+    };
     let mut changed = stripped != xml;
-    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-strip-{}.xib", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("x86sim-ibtool-strip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).ok()?;
+    let file_name = Path::new(in_path).file_name()?;
+    let tmp = tmp_dir.join(file_name);
     let mut retry_argv = argv.to_vec();
-    retry_argv[pos + 2] = tmp.to_string_lossy().into_owned();
+    retry_argv[in_idx] = tmp.to_string_lossy().into_owned();
     let missing_re = regex_lite::Regex::new(r"the connection (destination|source) ([A-Za-z0-9_-]+) isn't in this nib").ok()?;
+    let color_space_re = regex_lite::Regex::new(r"the color space ([A-Za-z0-9_]+) isn't one SweetPad's ibtool encodes yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -964,6 +986,14 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
                 found_any = true;
             }
         }
+        for cap in color_space_re.captures_iter(combined) {
+            let cs = &cap[1];
+            let next = normalize_unsupported_sweetpad_color_space(cur, cs);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
         found_any
     };
 
@@ -971,10 +1001,11 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let mut last_err = String::new();
     for _attempt in 0..32 {
         if !changed {
-            // Probe once on original XML only if needed to discover missing connection IDs.
+            // Probe once on original XML only if needed to discover missing connection IDs or unsupported color spaces.
             let out = std::process::Command::new(real).arg0("ibtool").args(argv).output().ok()?;
             let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             if !strip_from_err(&mut stripped, &combined) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
                 return None;
             }
             changed = true;
@@ -988,38 +1019,42 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         last_err = combined.trim().to_string();
         if !strip_from_err(&mut stripped, &combined) {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
             if !last_err.is_empty() {
                 eprintln!("warning: ibtool: retry on {in_path} failed: {last_err}");
             }
             return None;
         }
     }
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     if !succeeded {
         if !last_err.is_empty() {
             eprintln!("warning: ibtool: retry on {in_path} exhausted attempts: {last_err}");
         }
         return None;
     }
-    if !items.is_empty() || !navs.is_empty() {
-        let raw = std::fs::read(out_path).ok()?;
-        let patched = match inject_bar_and_nav_items(&raw, &items, &navs, &outlets) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("warning: ibtool: nib injection failed for {out_path}: {e}");
-                return None;
-            }
-        };
-        std::fs::write(out_path, patched).ok()?;
-        eprintln!(
-            "warning: ibtool: injected {} <barButtonItem> and {} <navigationItem> object(s) into {}",
-            items.len(),
-            navs.len(),
-            out_path
-        );
+    if let Some(out_path) = out_path {
+        if !items.is_empty() || !navs.is_empty() {
+            let raw = std::fs::read(out_path).ok()?;
+            let patched = match inject_bar_and_nav_items(&raw, &items, &navs, &outlets) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("warning: ibtool: nib injection failed for {out_path}: {e}");
+                    return None;
+                }
+            };
+            std::fs::write(out_path, patched).ok()?;
+            eprintln!(
+                "warning: ibtool: injected {} <barButtonItem> and {} <navigationItem> object(s) into {}",
+                items.len(),
+                navs.len(),
+                out_path
+            );
+        } else {
+            eprintln!("warning: ibtool: retried sweetpad compile with normalized xib for {}", out_path);
+        }
     } else {
-        eprintln!("warning: ibtool: stripped unresolved xib connection(s) for {}", out_path);
+        eprintln!("warning: ibtool: retried sweetpad compile with normalized input for {}", in_path);
     }
     Some(0)
 }

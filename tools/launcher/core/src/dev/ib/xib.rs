@@ -50,7 +50,7 @@ const FONT_STYLES: [(&str, &str, i64, f64); 5] = [
 pub const EVENT_MASKS: [(&str, i64); 2] = [("touchUpInside", 64), ("valueChanged", 4096)];
 const LINE_BREAK_MODES: [(&str, i64); 6] = [("wordWrap", 0), ("characterWrap", 1), ("clip", 2), ("headTruncation", 3), ("tailTruncation", 4), ("middleTruncation", 5)];
 pub const RESIZE_FLAGS: [(&str, i64); 6] = [("widthSizable", 2), ("heightSizable", 16), ("flexibleMinX", 1), ("flexibleMaxX", 4), ("flexibleMinY", 8), ("flexibleMaxY", 32)];
-const BUTTON_STATES: [(&str, i64); 2] = [("normal", 0), ("highlighted", 1)];
+const BUTTON_STATES: [(&str, i64); 4] = [("normal", 0), ("highlighted", 1), ("disabled", 2), ("selected", 4)];
 pub const CONTENT_MODES: [(&str, i64); 8] = [("scaleToFill", 0), ("center", 4), ("left", 7), ("scaleAspectFit", 1), ("redraw", 3), ("top", 5), ("bottom", 6), ("right", 8)];
 /// NSLayoutAttribute as Apple encodes it (standard order shifted by one)
 pub const ATTRIBUTES: &str = "left=1,right=2,top=3,bottom=4,leading=5,trailing=6,width=7,height=8,centerX=9,centerY=10,baseline=11,firstBaseline=12,lastBaseline=11";
@@ -272,9 +272,13 @@ fn calibrated_white(b: &mut B, el: &El, where_: &str) -> R<usize> {
     Ok(components(b, c, Spec::Rgba(w, w, w, al)))
 }
 
-/// An inline sRGB color: float32 components, each followed by its document double when the float32 loses precision
+/// An inline RGB color (sRGB, Display P3, calibrated/generic/device RGB): float32 components, each followed by its
+/// document double when the float32 loses precision
 fn rgb_color(b: &mut B, el: &El, where_: &str) -> R<usize> {
-    if el.get("colorSpace") != Some("custom") || el.get("customColorSpace") != Some("sRGB") {
+    let custom_ok = el.get("colorSpace") == Some("custom")
+        && matches!(el.get("customColorSpace"), Some("sRGB" | "displayP3" | "calibratedRGB" | "genericRGB"));
+    let legacy_ok = matches!(el.get("colorSpace"), Some("calibratedRGB" | "deviceRGB")) && el.get("customColorSpace").is_none();
+    if !custom_ok && !legacy_ok {
         refuse!("<color> {} is not an sRGB color ({where_})", repr_dict(&el.attrs));
     }
     let mut comps = [0.0; 4];
@@ -369,7 +373,7 @@ fn allowed_attrs(shape: &str) -> Option<Vec<&'static str>> {
         "cell-label" => "opaque multipleTouchEnabled contentMode insetsLayoutMarginsFromSafeArea text textAlignment lineBreakMode baselineAdjustment adjustsFontForContentSizeCategory adjustsFontSizeToFit ambiguous id",
         "stackView" => "opaque contentMode id axis distribution alignment spacing translatesAutoresizingMaskIntoConstraints",
         "textField" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment placeholder textAlignment adjustsFontForContentSizeCategory minimumFontSize translatesAutoresizingMaskIntoConstraints",
-        "button" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment buttonType lineBreakMode translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider",
+        "button" => "opaque contentMode id contentHorizontalAlignment contentVerticalAlignment buttonType lineBreakMode translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider enabled selected highlighted userLabel hidden horizontalHuggingPriority verticalHuggingPriority horizontalCompressionResistancePriority verticalCompressionResistancePriority",
         "imageView" => "contentMode id opaque clipsSubviews userInteractionEnabled image catalog horizontalHuggingPriority verticalHuggingPriority translatesAutoresizingMaskIntoConstraints",
         "switch" => "opaque contentMode id userLabel ambiguous horizontalHuggingPriority verticalHuggingPriority contentHorizontalAlignment contentVerticalAlignment translatesAutoresizingMaskIntoConstraints on customClass customModule customModuleProvider",
         "slider" => "opaque contentMode id userLabel contentHorizontalAlignment contentVerticalAlignment value minValue maxValue translatesAutoresizingMaskIntoConstraints customClass customModule customModuleProvider",
@@ -402,7 +406,7 @@ fn allowed_subs(shape: &str) -> &'static [&'static str] {
         "cell-label" => &["frame", "autoresizingMask", "fontDescription", "textColor", "highlightedColor"],
         "stackView" => &["frame", "subviews", "autoresizingMask", "constraints", "userDefinedRuntimeAttributes"],
         "textField" => &["frame", "autoresizingMask", "fontDescription", "textInputTraits", "constraints", "userDefinedRuntimeAttributes"],
-        "button" => &["frame", "autoresizingMask", "constraints", "fontDescription", "imageEdgeInsets", "normal", "highlighted", "userDefinedRuntimeAttributes", "connections"],
+        "button" => &["frame", "autoresizingMask", "constraints", "fontDescription", "imageEdgeInsets", "contentEdgeInsets", "titleEdgeInsets", "tintColor", "normal", "highlighted", "disabled", "selected", "userDefinedRuntimeAttributes", "connections"],
         _ => &[],
     }
 }
@@ -604,7 +608,7 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
     let in_cons = cid.is_some_and(|c| referenced.contains(&c));
     let mut k = Kid { obj: 0, groups: vec![], outlets: vec![], events: vec![], pairs: vec![], deferred: vec![] };
     match el.tag.as_str() {
-        "label" => k.obj = build_label(b, el, where_, None)?.0,
+        "label" => k.obj = build_label(b, el, where_, None, id_map)?.0,
         "imageView" => (k.obj, k.groups) = build_image_view(b, el, where_, id_map, res, in_cons)?,
         "stackView" => k = build_stack_view(b, el, where_, res, id_map)?,
         "textField" => {
@@ -613,7 +617,7 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
             }
             k.obj = build_text_field(b, el, where_, in_cons)?;
         }
-        "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, in_cons)?,
+        "button" => (k.obj, k.groups, k.events) = build_button(b, el, where_, res, id_map, in_cons)?,
         "view" => {
             let (o, decode, outlets, events, pairs) = build_view(b, el, where_, res, false, id_map)?;
             // its decode list (grandkids, its constraints...) lands after this view's own group
@@ -629,11 +633,12 @@ pub fn build_subview<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'
     Ok(k)
 }
 
-pub fn build_label<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>) -> R<(usize, Vec<Vec<usize>>)> {
+pub fn build_label<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res>, id_map: &mut Ids<'a>) -> R<(usize, Vec<Vec<usize>>)> {
     check_shape(el, where_, None)?;
     let cls = swift_class(&b.ctx, el);
     // custom-class labels decode as UIClassSwapper
     let o = b.new_obj(if cls.is_some() { "UIClassSwapper" } else { "UILabel" });
+    set_id(id_map, el, o);
     add_frame(b, o, el)?;
     b.add_bool(o, "UIDeepDrawRect", false);
     b.add_bool(o, "UIUserInteractionDisabled", attr(el, "userInteractionEnabled", where_)? != "NO");
@@ -649,11 +654,7 @@ pub fn build_label<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a 
     b.add_bool(o, "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints", tr != "NO");
     let mut group = vec![];
     if el.find("constraints").is_some() {
-        let mut m = HashMap::new();
-        if let Some(id) = el.get("id") {
-            m.insert(id.to_string(), o);
-        }
-        let (arr, cons) = constraints_block(b, el, o, &m, where_, None, None, None)?;
+        let (arr, cons) = constraints_block(b, el, o, id_map, where_, None, None, None)?;
         b.add_ref(o, "UIViewAutolayoutConstraints", arr);
         group.push(cons);
     }
@@ -792,7 +793,7 @@ fn content_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a Res
                 let role = roles.iter().find(|(id, _)| Some(*id) == cid).map(|(_, r)| *r);
                 kids.push(match role {
                     Some(r) => cell_label(b, child, where_, res, r)?,
-                    None => build_label(b, child, where_, None)?.0,
+                    None => build_label(b, child, where_, None, id_map)?.0,
                 });
                 if child.find("constraints").is_some() {
                     refuse!("<label> with constraints not supported ({where_})");
@@ -1265,7 +1266,7 @@ pub fn constraint_order<'e>(view: &'e El, cons: Vec<&'e El>, where_: &str) -> R<
 }
 
 /// A view's own <constraints> as its UIViewAutolayoutConstraints: its constraint group (none without constraints)
-pub fn own_constraints(b: &mut B, el: &El, o: usize, id_map: &Ids, where_: &str) -> R<Vec<Vec<usize>>> {
+pub fn own_constraints(b: &mut B, el: &El, o: usize, id_map: &mut Ids, where_: &str) -> R<Vec<Vec<usize>>> {
     if el.find("constraints").is_none() {
         return Ok(vec![]);
     }
@@ -1279,13 +1280,14 @@ pub type Guides = Vec<(Option<String>, usize)>;
 
 /// A view's <constraints>: (NSMutableArray shell, constraint objects) in Apple's order. `guides` maps safe-area guide
 /// ids to their owning view (storyboard scenes); `rel_int` overrides NSRelation's width; `cell_const` (prototype
-/// archives) puts NSShouldBeArchived between NSConstantV2 and NSConstant.
+/// archives) puts NSShouldBeArchived between NSConstantV2 and NSConstant. Every constraint with an XML `id` is
+/// registered in `id_map` so outlets on enclosing views or prototype cells can target nested constraints.
 #[allow(clippy::too_many_arguments)]
 pub fn constraints_block(
     b: &mut B,
     view: &El,
     owner: usize,
-    id_map: &Ids,
+    id_map: &mut Ids,
     where_: &str,
     guides: Option<&mut (Guides, Option<usize>)>,
     rel_int: Option<bool>,
@@ -1300,7 +1302,9 @@ pub fn constraints_block(
     let plain = guides.is_none() && rel_int.is_none() && !cell_const;
     for c in els {
         if plain {
-            cons.push(build_constraint(b, c, owner, id_map, where_)?);
+            let o = build_constraint(b, c, owner, id_map, where_)?;
+            set_id(id_map, c, o);
+            cons.push(o);
             continue;
         }
         let o = b.new_obj("NSLayoutConstraint");
@@ -1347,6 +1351,7 @@ pub fn constraints_block(
         } else {
             b.add_bool(o, "NSShouldBeArchived", false);
         }
+        set_id(id_map, c, o);
         cons.push(o);
     }
     cons.iter().for_each(|c| b.push(arr, *c));
@@ -1495,17 +1500,35 @@ fn build_text_field(b: &mut B, el: &El, where_: &str, in_cons: bool) -> R<usize>
 }
 
 /// <button>: UIButton, or UIClassSwapper for a custom class. Returns (obj, constraint groups, events).
-fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, in_cons: bool) -> R<(usize, Vec<Vec<usize>>, Vec<Ev>)> {
+fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, id_map: &mut Ids, in_cons: bool) -> R<(usize, Vec<Vec<usize>>, Vec<Ev>)> {
     check_shape(el, where_, None)?;
     let custom = el.get("customClass").is_some_and(|c| !c.is_empty());
     let o = b.new_obj(if custom { "UIClassSwapper" } else { "UIButton" });
+    set_id(id_map, el, o);
     add_frame(b, o, el)?;
     b.add_bool(o, "UIDeepDrawRect", false);
+    if let Some(h) = el.get("hidden") {
+        b.add_bool(o, "UIHidden", h != "YES");
+    }
     b.add_bool(o, "UIAutoresizeSubviews", false);
     b.add_i8(o, "UIAutoresizingMask", autoresizing_mask(el, where_, 36)?);
+    if let Some(t) = el.find("color[@key='tintColor']") {
+        let c = color_el(b, Some(t), where_, res)?;
+        b.add_ref(o, "UITintColor", c);
+    }
     does_not_translate(b, o, el, in_cons);
-    let group = own_constraints(b, el, o, &HashMap::new(), where_)?;
+    let group = own_constraints(b, el, o, id_map, where_)?;
+    hugging(b, o, el, where_)?;
     view_tail(b, o);
+    if el.get("enabled") == Some("NO") {
+        b.add_bool(o, "UIDisabled", false);
+    }
+    if el.get("selected") == Some("YES") {
+        b.add_bool(o, "UISelected", false);
+    }
+    if el.get("highlighted") == Some("YES") {
+        b.add_bool(o, "UIHighlighted", false);
+    }
     let stateful = b.array("NSMutableDictionary", &[]);
     for st in el.findall("state") {
         let skey = attr(st, "key", where_)?;
@@ -1541,13 +1564,19 @@ fn build_button(b: &mut B, el: &El, where_: &str, res: Option<&Res>, in_cons: bo
     let default = El { tag: "fontDescription".into(), attrs: vec![("type".into(), "system".into()), ("pointSize".into(), "18".into())], ..Default::default() };
     let font = build_font(b, fd.unwrap_or(&default), where_)?;
     b.add_ref(o, "UIFont", font);
-    if let Some(inset) = el.find("inset[@key='imageEdgeInsets']") {
-        if custom {
-            refuse!("<button> imageEdgeInsets on customClass button not supported ({where_})");
+    for (xml_key, nib_key) in [
+        ("contentEdgeInsets", "UIContentEdgeInsets"),
+        ("titleEdgeInsets", "UITitleEdgeInsets"),
+        ("imageEdgeInsets", "UIImageEdgeInsets"),
+    ] {
+        if let Some(inset) = el.find(&format!("inset[@key='{xml_key}']")) {
+            if custom && xml_key == "imageEdgeInsets" {
+                refuse!("<button> imageEdgeInsets on customClass button not supported ({where_})");
+            }
+            let f = |k: &str| pf(Some(inset.get(k).unwrap_or("0.0")));
+            // UIEdgeInsets (top, left, bottom, right)
+            b.add_geom(o, nib_key, &[f("minY")?, f("minX")?, f("maxY")?, f("maxX")?]);
         }
-        let f = |k: &str| pf(Some(inset.get(k).unwrap_or("0.0")));
-        // UIEdgeInsets (top, left, bottom, right)
-        b.add_geom(o, "UIImageEdgeInsets", &[f("minY")?, f("minX")?, f("maxY")?, f("maxX")?]);
     }
     b.add_nil(o, "UIButtonConfiguration");
     if custom {
@@ -1635,7 +1664,7 @@ fn build_stack_view<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: Option<&'a
     for (k, v) in allmap {
         id_map.insert(k, v);
     }
-    let group = own_constraints(b, el, o, &HashMap::new(), where_)?;
+    let group = own_constraints(b, el, o, id_map, where_)?;
     // arranged kids decode after this stack's constraint group
     if !kids.is_empty() {
         groups.push(kids);
@@ -1673,11 +1702,7 @@ fn build_image_view(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, res: Opt
     }
     let mut group = vec![];
     if has_cons {
-        let mut m = HashMap::new();
-        if let Some(id) = el.get("id").filter(|i| !i.is_empty()) {
-            m.insert(id.to_string(), o);
-        }
-        let (arr, cons) = constraints_block(b, el, o, &m, where_, None, None, None)?;
+        let (arr, cons) = constraints_block(b, el, o, id_map, where_, None, None, None)?;
         b.add_ref(o, "UIViewAutolayoutConstraints", arr);
         group.push(cons);
     }
@@ -1848,7 +1873,7 @@ pub fn compile(ctx: &Ctx, doc: &El, path: &str) -> R<Vec<u8>> {
                 pairs = pr;
             }
             "label" => {
-                let o = build_label(&mut b, el, &w, None)?.0;
+                let o = build_label(&mut b, el, &w, None, &mut HashMap::new())?.0;
                 main = Some((o, vec![o]));
             }
             "tableViewCell" => {

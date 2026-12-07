@@ -3,8 +3,8 @@
 //! .storyboardc's Info.plist, each in the object order of Apple's goldens
 use super::nib::Val;
 use super::xib::{
-    self, add_frame, attr, autoresizing_mask, bounds_center, build_color, build_label, build_slider, check_shape, color_el, constraint_order, constraints_block, frame, get, image_ref, localizable,
-    own_constraints, set_id, symbol_config, uda_build, view_tail, Cell, Guides, Ids, Res, ATTRIBUTES, CONTENT_MODES, EVENT_MASKS, FRAMELESS_TAGS,
+    self, add_frame, attr, autoresizing_mask, bounds_center, build_color, build_label, build_slider, check_shape, color_el, constraints_block, frame, get, image_ref, localizable, own_constraints,
+    set_id, symbol_config, uda_build, view_tail, Cell, Guides, Ids, Res, ATTRIBUTES, CONTENT_MODES, EVENT_MASKS, FRAMELESS_TAGS,
 };
 use super::{crash, keyorder, pf, refuse, swift_class, Ctx, Fail, Kv, B, P, R};
 use crate::dev::py::{repr_dict, repr_list, repr_opt, repr_str};
@@ -27,8 +27,6 @@ enum D {
 /// Where a scene's subtree reports what its nib needs
 #[derive(Default)]
 struct State<'a> {
-    /// the scene view nib's id map is this state's (prototypes keep theirs apart)
-    shared: bool,
     kid_decode: Vec<(usize, Vec<Vec<usize>>)>,
     vev: Vec<usize>,
     scroll_guides: Vec<&'a El>,
@@ -167,7 +165,7 @@ fn scene_element<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: &'a Res, id_m
     let cls = el.get("customClass").filter(|c| !c.is_empty());
     match el.tag.as_str() {
         "label" => {
-            let (kid, g) = build_label(b, el, where_, Some(res))?;
+            let (kid, g) = build_label(b, el, where_, Some(res), id_map)?;
             set_id(id_map, el, kid);
             Ok((kid, g))
         }
@@ -183,7 +181,7 @@ fn scene_element<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: &'a Res, id_m
         "collectionView" => Ok((collection_view(b, el, where_, res, id_map, st)?, vec![])),
         "view" => {
             let (o, legacy) = view_obj(b, el, where_, res, id_map, st, cls)?;
-            let g = view_tails(b, el, o, id_map, where_, st, cls, &legacy)?;
+            let g = view_tails(b, el, o, id_map, where_, cls, &legacy)?;
             Ok((o, g))
         }
         t => refuse!("unsupported subview <{t}> ({where_})"),
@@ -247,7 +245,7 @@ fn view_obj<'a>(b: &mut B<'a>, el: &'a El, where_: &str, res: &'a Res, id_map: &
 
 /// Autolayout constraints, layout guides and the trailing view keys: the view's own constraint group
 #[allow(clippy::too_many_arguments)]
-fn view_tails<'a>(b: &mut B<'a>, el: &'a El, o: usize, id_map: &mut Ids<'a>, where_: &str, st: &State<'a>, cls: Option<&str>, legacy: &[usize]) -> R<Vec<Vec<usize>>> {
+fn view_tails<'a>(b: &mut B<'a>, el: &'a El, o: usize, id_map: &mut Ids<'a>, where_: &str, cls: Option<&str>, legacy: &[usize]) -> R<Vec<Vec<usize>>> {
     let mut group = vec![];
     let mut guides: (Guides, Option<usize>) = (vec![], None);
     if let Some(g) = el.find("viewLayoutGuide[@key='safeArea']") {
@@ -258,19 +256,14 @@ fn view_tails<'a>(b: &mut B<'a>, el: &'a El, o: usize, id_map: &mut Ids<'a>, whe
             guides.0.push((gid.map(String::from), o));
         }
     }
-    if let Some(cel) = el.find("constraints") {
+    if el.find("constraints").is_some() {
         let (arr, cons) = constraints_block(b, el, o, id_map, where_, Some(&mut guides), None, None)?;
         // the guides' constraints come first in the view's list
         for (i, c) in legacy.iter().enumerate() {
             b.insert(arr, 1 + i, "UINibEncoderEmptyKey", Val::Ref(*c));
         }
         b.add_ref(o, "UIViewAutolayoutConstraints", arr);
-        group.push(cons.clone());
-        if st.shared {
-            for (c_el, c_obj) in constraint_order(el, cel.findall("constraint"), where_)?.into_iter().zip(cons) {
-                set_id(id_map, c_el, c_obj);
-            }
-        }
+        group.push(cons);
     } else if !legacy.is_empty() {
         let arr = b.array("NSMutableArray", legacy);
         b.add_ref(o, "UIViewAutolayoutConstraints", arr);
@@ -709,7 +702,7 @@ fn prototype_view_keys(b: &mut B, cell: usize, el: &El, where_: &str, res: &Res)
 }
 
 /// A prototype view's own constraints and its layout guide array: (constraints, whether it has a guide)
-fn prototype_constraints(b: &mut B, view_el: &El, view: usize, id_map: &Ids, where_: &str, rel_int: Option<bool>) -> R<(Vec<usize>, bool)> {
+fn prototype_constraints(b: &mut B, view_el: &El, view: usize, id_map: &mut Ids, where_: &str, rel_int: Option<bool>) -> R<(Vec<usize>, bool)> {
     let gid = view_el.find("viewLayoutGuide");
     let mut guides: (Guides, Option<usize>) = (gid.map(|g| vec![(g.get("id").map(String::from), view)]).unwrap_or_default(), None);
     let mut own = vec![];
@@ -779,7 +772,7 @@ fn prototype_archive(ctx: &Ctx, el: &El, where_: &str, res: &Res) -> R<Vec<u8>> 
         }
         b.add_bool(cv, "UIClipsToBounds", content.get("clipsSubviews") != Some("YES"));
         b.add_bool(cv, "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints", content.get("translatesAutoresizingMaskIntoConstraints") == Some("YES"));
-        let (own, has_guide) = prototype_constraints(&mut b, content, cv, &id_map, where_, Some(true))?;
+        let (own, has_guide) = prototype_constraints(&mut b, content, cv, &mut id_map, where_, Some(true))?;
         if content.has("insetsLayoutMarginsFromSafeArea") {
             b.add_i8(cv, "UIViewInsetsLayoutMarginsFromSafeArea", 0);
         }
@@ -820,7 +813,7 @@ fn prototype_archive(ctx: &Ctx, el: &El, where_: &str, res: &Res) -> R<Vec<u8>> 
         let (kids, groups) = build_kids(&mut b, el, where_, res, &mut id_map, &mut st)?;
         kids.iter().for_each(|k| b.push(subs, *k));
         prototype_view_keys(&mut b, cell, el, where_, res)?;
-        let (own, has_guide) = prototype_constraints(&mut b, el, cell, &id_map, where_, None)?;
+        let (own, has_guide) = prototype_constraints(&mut b, el, cell, &mut id_map, where_, None)?;
         view_tail(&mut b, cell);
         b.add_str(cell, "UIReuseIdentifier", attr(el, "reuseIdentifier", where_)?);
         b.add_str(cell, "UIClassName", &swift_class(&b.ctx, el).unwrap());
@@ -899,7 +892,7 @@ fn scene_view_nib(ctx: &Ctx, vc: &El, root_el: &El, where_: &str, res: &Res, dev
     let fr = b.proxy("IBFirstResponder");
     let vc_id = vc.get("id");
     let up = has_upstream(vc).then(|| b.proxy("UpstreamPlaceholder-1"));
-    let mut st = State { shared: true, ..Default::default() };
+    let mut st = State::default();
     let mut ids: Ids = HashMap::new();
     // <layoutGuides> become legacy top/bottom guides on the root view
     if let Some(g) = vc.find("layoutGuides") {
