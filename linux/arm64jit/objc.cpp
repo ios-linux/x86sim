@@ -12,6 +12,7 @@
 //   bucket = {imp^class, sel}; scan decrements; no SEL_HASH_SHIFT_XOR on this build.
 #include "a64.h"
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
@@ -111,11 +112,29 @@ void h_objc_msgSend(GuestThread &t, u32) {
 
 static u64 g_bks_text, g_bks_hi;  // BackBoardServices' __TEXT in this runtime's cache (sim_service_patches)
 static u64 g_objc_text_lo, g_objc_text_hi;  // libobjc's __TEXT (objc_cache_gc_guard)
+static std::vector<std::pair<std::string, u64>> g_arc_dump_syms;
 
 void native_objc_prepare(const std::string &cache_path) {
     cache_exports(cache_path, "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", nullptr,
                   &g_bks_text, &g_bks_hi);
-    cache_exports(cache_path, "/usr/lib/libobjc.A.dylib", nullptr, &g_objc_text_lo, &g_objc_text_hi);
+    std::vector<u64> objc_addrs;
+    auto objc_names = cache_exports(cache_path, "/usr/lib/libobjc.A.dylib", &objc_addrs, &g_objc_text_lo, &g_objc_text_hi);
+    if (getenv("X86SIM_A64_DUMP_ARC_PROLOGUE") && atoi(getenv("X86SIM_A64_DUMP_ARC_PROLOGUE")) == 1) {
+        static const char *const kWantObjc[] = {
+            "_objc_autoreleaseReturnValue", "_objc_claimAutoreleasedReturnValue",
+            "_objc_retainAutoreleaseReturnValue", "_objc_retain_x0", "_objc_release_x0",
+        };
+        for (size_t i = 0; i < objc_names.size(); i++) {
+            if (objc_addrs[i] == ~0ull) continue;
+            for (const char *w : kWantObjc)
+                if (objc_names[i] == w) g_arc_dump_syms.push_back({w, objc_addrs[i]});
+        }
+        std::vector<u64> dyld_addrs;
+        auto dyld_names = cache_exports(cache_path, "/usr/lib/system/libdyld.dylib", &dyld_addrs);
+        for (size_t i = 0; i < dyld_names.size(); i++)
+            if (dyld_addrs[i] != ~0ull && dyld_names[i] == "__tlv_get_addr")
+                g_arc_dump_syms.push_back({"__tlv_get_addr", dyld_addrs[i]});
+    }
     // X86SIM_A64_GUEST_OBJC=1: leave guest A64 msgSend alone (baseline).
     const char *guest = getenv("X86SIM_A64_GUEST_OBJC");
     if (guest && *guest == '1') return;
@@ -153,6 +172,25 @@ void native_objc_prepare(const std::string &cache_path) {
 }
 
 void native_objc_install() {
+    if (!g_arc_dump_syms.empty()) {
+        static bool dumped;
+        if (!dumped) {
+            dumped = true;
+            for (const auto &[sym, addr] : g_arc_dump_syms) {
+                char buf[512];
+                int n = snprintf(buf, sizeof buf, "arc_prologue %s @ %#lx:", sym.c_str(), (unsigned long)addr);
+                const auto *w = (const uint32_t *)addr;
+                for (int k = 0; k < 48 && n < (int)sizeof(buf) - 12; k++) {
+                    n += snprintf(buf + n, sizeof(buf) - n, " %08x", w[k]);
+                    if ((k & 15) == 15 && k < 47) {
+                        logf("%s", buf);
+                        n = snprintf(buf, sizeof buf, "arc_prologue %s+%#x:", sym.c_str(), (k + 1) * 4);
+                    }
+                }
+                logf("%s", buf);
+            }
+        }
+    }
     if (g_svc_native) {
         static bool done;
         if (done) return;

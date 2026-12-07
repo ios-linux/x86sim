@@ -292,7 +292,7 @@ void native_malloc_prepare(const std::string &cache) {
     g_native_malloc = true;
 }
 
-void native_malloc_install() {
+void native_malloc_install(GuestThread &t) {
     if (!g_native_malloc) return;
     static bool done;
     if (done) return;
@@ -323,7 +323,7 @@ void native_malloc_install() {
     static const uint32_t kFastFree[] = {0xb4000540u, 0xd53bd069u, 0xf94bfd29u, 0xb4000509u, 0xd2c0006au, 0xeb0a000bu,
         0x540004a3u, 0xd354fd6bu, 0xd2998010u, 0xeb10017fu, 0x54000422u, 0xf940f52cu, 0x386b698du, 0x340003cdu, 0x510005adu,
         0xd289ec6fu, 0xf2a14f6fu, 0xf2d1c3afu, 0xf2ebe58fu, 0xf940040eu, 0xeb0f01dfu, 0x540002c0u, 0xf940fd30u, 0xb86d7a10u,
-        0x91050131u, 0xb86d7a28u, 0x6b10011fu, 0x54000202u, 0xf940f930u, 0xb86d7a10u, 0x7104021fu, 0x54000188u, 0xaa0003eeu,
+        0x91050131u, 0xb86d7a28u, 0x6b10011fu, 0x54000202u, 0xf940f930u, 0xb86d7a10u, 0x7110021fu, 0x54000188u, 0xaa0003eeu,
         0xa8817ddfu, 0x71004210u, 0x54ffffc1u, 0xf900040fu, 0xf86d792eu, 0xf900000eu, 0xf82d7920u, 0x11000508u, 0xb82d7a28u,
         0xd65f03c0u, 0xd4000001u, 0xd65f03c0u};
     // Perf 17: the zone API for the default zone, malloc_default_zone and malloc_good_size (tests/arm64/guestmalloc)
@@ -335,7 +335,7 @@ void native_malloc_install() {
 };
     static const uint32_t kFastMallocSize[] = {0xd53bd069u, 0xf94bfd29u, 0xb40001e9u, 0xd2c0006au, 0xeb0a000bu, 0x54000183u, 0xd354fd6bu, 0xd2998010u, 0xeb10017fu, 0x54000102u, 0xf940f52cu, 0x386b698du, 0x340000adu, 0x510005adu, 0xf940f930u, 0xb86d7a00u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u
 };  // Perf 22
-    static const uint32_t kFastZoneFree[] = {0xd53bd069u, 0xf94bfd29u, 0xb4000649u, 0xf941012au, 0xf940014au, 0xeb0a001fu, 0x540000c0u, 0xb40005a0u, 0xf9400c0bu, 0xf9400d4au, 0xeb0a017fu, 0x54000521u, 0xb40004e1u, 0xd2c0006au, 0xeb0a002bu, 0x540004a3u, 0xd354fd6bu, 0xd2998010u, 0xeb10017fu, 0x54000422u, 0xf940f52cu, 0x386b698du, 0x340003cdu, 0x510005adu, 0xd289ec6fu, 0xf2a14f6fu, 0xf2d1c3afu, 0xf2ebe58fu, 0xf940042eu, 0xeb0f01dfu, 0x540002c0u, 0xf940fd30u, 0xb86d7a10u, 0x91050131u, 0xb86d7a28u, 0x6b10011fu, 0x54000202u, 0xf940f930u, 0xb86d7a10u, 0x7104021fu, 0x54000188u, 0xaa0103eeu, 0xa8817ddfu, 0x71004210u, 0x54ffffc1u, 0xf900042fu, 0xf86d792eu, 0xf900002eu, 0xf82d7921u, 0x11000508u, 0xb82d7a28u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u
+    static const uint32_t kFastZoneFree[] = {0xd53bd069u, 0xf94bfd29u, 0xb4000649u, 0xf941012au, 0xf940014au, 0xeb0a001fu, 0x540000c0u, 0xb40005a0u, 0xf9400c0bu, 0xf9400d4au, 0xeb0a017fu, 0x54000521u, 0xb40004e1u, 0xd2c0006au, 0xeb0a002bu, 0x540004a3u, 0xd354fd6bu, 0xd2998010u, 0xeb10017fu, 0x54000422u, 0xf940f52cu, 0x386b698du, 0x340003cdu, 0x510005adu, 0xd289ec6fu, 0xf2a14f6fu, 0xf2d1c3afu, 0xf2ebe58fu, 0xf940042eu, 0xeb0f01dfu, 0x540002c0u, 0xf940fd30u, 0xb86d7a10u, 0x91050131u, 0xb86d7a28u, 0x6b10011fu, 0x54000202u, 0xf940f930u, 0xb86d7a10u, 0x7110021fu, 0x54000188u, 0xaa0103eeu, 0xa8817ddfu, 0x71004210u, 0x54ffffc1u, 0xf900042fu, 0xf86d792eu, 0xf900002eu, 0xf82d7921u, 0x11000508u, 0xb82d7a28u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u
 };
     g_fast_malloc = gheap_zeroes() && n.malloc == gh_malloc && !(getenv("X86SIM_A64_GUEST_MALLOC") && atoi(getenv("X86SIM_A64_GUEST_MALLOC")) == 0);
     std::vector<u64> starts;  // libsystem_malloc's function starts (LC_FUNCTION_STARTS of the image in the cache)
@@ -414,32 +414,41 @@ void native_malloc_install() {
         }
         if (branch_only && (!fc || at == addr)) return false;
         if (fc && at != addr) {  // the fast path in dead space, a branch to it here
-            u64 page = at & ~0xfffull, len = ((at + fn * 4 + 0xfff) & ~0xfffull) - page;
-            std::lock_guard g(g_text_patch_mu);
-            if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page);
-            const u32 idx = add_thunk(name, h);
-            for (size_t k = 0; k < fn; k++) ((uint32_t *)at)[k] = fc[k] == 0xd4000001u ? 0xd4000001u | idx << 5 : fc[k];
-            mprotect((void *)page, len, PROT_READ | PROT_EXEC);
-            u64 page2 = addr & ~0xfffull, len2 = ((addr + 4 + 0xfff) & ~0xfffull) - page2;
-            if (mprotect((void *)page2, len2, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page2);
-            *(uint32_t *)addr = 0x14000000u | (uint32_t)(((int64_t)(at - addr) >> 2) & 0x3ffffff);  // b at
-            mprotect((void *)page2, len2, PROT_READ | PROT_EXEC);
+            {
+                u64 page = at & ~0xfffull, len = ((at + fn * 4 + 0xfff) & ~0xfffull) - page;
+                std::lock_guard g(g_text_patch_mu);
+                if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page);
+                const u32 idx = add_thunk(name, h);
+                for (size_t k = 0; k < fn; k++) ((uint32_t *)at)[k] = fc[k] == 0xd4000001u ? 0xd4000001u | idx << 5 : fc[k];
+                mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+                u64 page2 = addr & ~0xfffull, len2 = ((addr + 4 + 0xfff) & ~0xfffull) - page2;
+                if (mprotect((void *)page2, len2, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page2);
+                *(uint32_t *)addr = 0x14000000u | (uint32_t)(((int64_t)(at - addr) >> 2) & 0x3ffffff);  // b at
+                mprotect((void *)page2, len2, PROT_READ | PROT_EXEC);
+            }
+            if (t.jit) {
+                t.jit->InvalidateCacheRange(at, fn * 4);
+                t.jit->InvalidateCacheRange(addr, 4);
+            }
             fast++;
             patched++;
             return true;
         }
         const size_t bytes = fc ? fn * 4 : 8;
-        u64 page = addr & ~0xfffull, len = ((addr + bytes + 0xfff) & ~0xfffull) - page;
-        std::lock_guard g(g_text_patch_mu);
-        if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page);
-        const u32 idx = add_thunk(name, h);
-        if (fc) {
-            for (size_t k = 0; k < fn; k++) ((uint32_t *)addr)[k] = fc[k] == 0xd4000001u ? 0xd4000001u | idx << 5 : fc[k];
-            fast++;
-        } else {
-            emit_stub((uint32_t *)addr, idx);
+        {
+            u64 page = addr & ~0xfffull, len = ((addr + bytes + 0xfff) & ~0xfffull) - page;
+            std::lock_guard g(g_text_patch_mu);
+            if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC)) die("native malloc: mprotect %#lx", (unsigned long)page);
+            const u32 idx = add_thunk(name, h);
+            if (fc) {
+                for (size_t k = 0; k < fn; k++) ((uint32_t *)addr)[k] = fc[k] == 0xd4000001u ? 0xd4000001u | idx << 5 : fc[k];
+                fast++;
+            } else {
+                emit_stub((uint32_t *)addr, idx);
+            }
+            mprotect((void *)page, len, PROT_READ | PROT_EXEC);
         }
-        mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+        if (t.jit) t.jit->InvalidateCacheRange(addr, bytes);
         patched++;
         return true;
     };
