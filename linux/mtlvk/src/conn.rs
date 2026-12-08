@@ -14484,16 +14484,16 @@ mod tests {
 
         // Overlapping / adjacent compositor layers coalesce cleanly.
         assert_eq!(
-            Conn::rect_union_within_budget([0, 0, 804, 1748], [100, 200, 400, 500]),
+            State::rect_union_within_budget([0, 0, 804, 1748], [100, 200, 400, 500]),
             Some([0, 0, 804, 1748])
         );
         assert_eq!(
-            Conn::rect_union_within_budget([100, 100, 200, 200], [150, 150, 200, 200]),
+            State::rect_union_within_budget([100, 100, 200, 200], [150, 150, 200, 200]),
             Some([100, 100, 250, 250])
         );
         // Tiny distant strips (status bar at top + home indicator at bottom) do NOT coalesce into full screen.
         assert_eq!(
-            Conn::rect_union_within_budget([0, 0, 804, 40], [250, 1700, 300, 20]),
+            State::rect_union_within_budget([0, 0, 804, 40], [250, 1700, 300, 20]),
             None
         );
 
@@ -14526,12 +14526,12 @@ mod tests {
 
         // Valid same-target LoadAction::Load + StoreAction::Store.
         let ok = build_rp_body(0x42, 1, 1, 0, 0, 804, 1748);
-        assert!(Conn::peek_coalescible_load_pass(&ok, 0x42, 804, 1748));
+        assert!(State::peek_coalescible_load_pass(&ok, 0x42, 804, 1748));
         // Reject LoadAction::Clear (2), different target, secondary color, depth, or different dims.
-        assert!(!Conn::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!Conn::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!Conn::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!Conn::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748));
-        assert!(!Conn::peek_coalescible_load_pass(&ok, 0x42, 402, 874));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&ok, 0x42, 402, 874));
     }
 }
