@@ -877,4 +877,12 @@ fn generic_gamma22_gray_and_variation_attr_normalizer() {
     assert!(!stripped.contains(r#"image="ipad_icon""#));
     assert!(stripped.contains(r#"hidden="NO""#));
     assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
+
+    let date_picker = r#"<view id="v0"><subviews><datePicker contentMode="scaleToFill" datePickerMode="time" id="dp-1"><rect key="frame" x="0" y="0" width="320" height="216"/><date key="date" timeIntervalSinceReferenceDate="484416000"/><locale key="locale" localeIdentifier="en_US"/></datePicker></subviews></view>"#;
+    let dp_norm = replace_unsupported_sweetpad_view(date_picker, "datePicker");
+    assert!(dp_norm.contains(r#"<view contentMode="scaleToFill" id="dp-1" customClass="UIDatePicker">"#));
+    assert!(!dp_norm.contains("<datePicker"));
+    assert!(!dp_norm.contains("<locale"));
+    assert!(!dp_norm.contains("<date "));
+    assert!(super::super::xmltree::parse(dp_norm.as_bytes()).is_ok());
 }
