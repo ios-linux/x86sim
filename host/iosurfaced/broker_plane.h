@@ -16,10 +16,10 @@
 // page-rounding mapped tail strictly under 64 KiB while allowing up to 1 MiB of logical tail.
 #define BROKER_MAX_LOGICAL_TAIL (1024ull * 1024ull)
 #define BROKER_MAX_MAPPED_TAIL 65536ull
-#define BROKER_POOL_MAX 16u
-#define BROKER_POOL_MAX_BYTES (64ull * 1024ull * 1024ull)
+#define BROKER_POOL_MAX 32u
+#define BROKER_POOL_MAX_BYTES (128ull * 1024ull * 1024ull)
 #define BROKER_POOL_MAX_ENTRY_BYTES (16ull * 1024ull * 1024ull)
-#define BROKER_POOL_IDLE_SEC 15
+#define BROKER_POOL_IDLE_SEC 30
 
 static int gpuSocket = -1;
 static uint64_t nextGPUObject = 1;

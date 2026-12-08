@@ -263,7 +263,7 @@ void native_objc_prepare(const std::string &cache_path) {
             enum Kind {
                 RetainX, ReleaseX, Retain0, Release0,
                 AutoRV, ClaimRV, RetAutoRV,
-                Autorelease, OptClass, OptIsKindOfClass
+                Autorelease, OptClass, OptIsKindOfClass, OptSelf
             } kind;
             int reg;
             u64 addr;
@@ -294,6 +294,8 @@ void native_objc_prepare(const std::string &cache_path) {
                 cands.push_back({Cand::OptClass, 0, a, "_objc_opt_class"});
             } else if (objc_names[i] == "_objc_opt_isKindOfClass") {
                 cands.push_back({Cand::OptIsKindOfClass, 0, a, "_objc_opt_isKindOfClass"});
+            } else if (objc_names[i] == "_objc_opt_self") {
+                cands.push_back({Cand::OptSelf, 0, a, "_objc_opt_self"});
             }
         }
         std::vector<u64> req;
@@ -371,6 +373,15 @@ void native_objc_prepare(const std::string &cache_path) {
                     w[15] == 0xd65f03c0u;
                 if (opt_ikoc_ok) {
                     inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptIsKindOfClass);
+                    g_arc_armed_opt++;
+                }
+            } else if (c.kind == Cand::OptSelf) {
+                const bool opt_self_ok =
+                    w[0] == 0xf100041fu && w[1] == 0x540000abu && w[2] == 0xf9400008u &&
+                    w[3] == 0x927dcd08u && w[4] == 0x79c03d08u && w[5] == 0x36f80048u &&
+                    w[6] == 0xd65f03c0u;
+                if (opt_self_ok) {
+                    inline_hook_register(c.addr, c.addr + 28, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptSelf);
                     g_arc_armed_opt++;
                 }
             }

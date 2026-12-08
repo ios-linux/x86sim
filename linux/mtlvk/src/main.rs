@@ -60,7 +60,7 @@ fn disable_timestamps_for(gpu_kind: &str, env_val: Option<&str>) -> bool {
 }
 
 fn texture_pool_bytes_for(env_val: Option<&str>) -> u64 {
-    env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1 << 20)
+    env_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).saturating_mul(1 << 20)
 }
 
 fn group_run_nanos_for(_gpu_kind: &str, env_val: Option<&str>) -> u64 {
@@ -472,10 +472,10 @@ mod main_tests {
 
     #[test]
     fn texture_pool_bytes_defaults_to_64_mib_and_honors_env_override() {
-        assert_eq!(texture_pool_bytes_for(None), 64 << 20);
+        assert_eq!(texture_pool_bytes_for(None), 128 << 20);
         assert_eq!(texture_pool_bytes_for(Some("0")), 0);
-        assert_eq!(texture_pool_bytes_for(Some("128")), 128 << 20);
-        assert_eq!(texture_pool_bytes_for(Some("bad")), 64 << 20);
+        assert_eq!(texture_pool_bytes_for(Some("64")), 64 << 20);
+        assert_eq!(texture_pool_bytes_for(Some("bad")), 128 << 20);
     }
 
     #[test]
