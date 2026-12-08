@@ -1797,6 +1797,7 @@ struct SpirvView<'a> {
     locations: HashMap<u32, u32>,
     vars: HashMap<u32, u32>, // var_id -> storage_class
     struct_types: HashSet<u32>,
+    vec_len: HashMap<u32, u32>, // OpTypeVector result_id -> component_count
     defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
     stores: Vec<(u32, u32)>, // (ptr_id, val_id)
     fn_var_stores: HashMap<u32, Vec<u32>>,
@@ -1811,6 +1812,7 @@ impl<'a> SpirvView<'a> {
     const MAGIC: u32 = 0x0723_0203;
     const OP_EXT_INST_IMPORT: u16 = 11;
     const OP_EXT_INST: u16 = 12;
+    const OP_TYPE_VECTOR: u16 = 23;
     const OP_TYPE_STRUCT: u16 = 30;
     const OP_FUNCTION: u16 = 54;
     const OP_FUNCTION_END: u16 = 56;
@@ -1867,6 +1869,7 @@ impl<'a> SpirvView<'a> {
             locations: HashMap::new(),
             vars: HashMap::new(),
             struct_types: HashSet::new(),
+            vec_len: HashMap::new(),
             defs: HashMap::new(),
             stores: Vec::new(),
             fn_var_stores: HashMap::new(),
@@ -1893,6 +1896,9 @@ impl<'a> SpirvView<'a> {
                     if Self::decode_literal_str(&inst[2..]) == "GLSL.std.450" {
                         view.ext_inst_glsl = Some(inst[1]);
                     }
+                }
+                Self::OP_TYPE_VECTOR if wc >= 4 => {
+                    view.vec_len.insert(inst[1], inst[3]);
                 }
                 Self::OP_TYPE_STRUCT if wc >= 2 => {
                     view.struct_types.insert(inst[1]);
@@ -1982,6 +1988,11 @@ impl<'a> SpirvView<'a> {
         Some(view)
     }
 
+    fn id_vec_len(&self, id: u32) -> Option<u32> {
+        let &(_, inst) = self.defs.get(&id)?;
+        self.vec_len.get(&inst[1]).copied()
+    }
+
     fn untainted_fn_stores(&self, ptr: u32) -> Option<&[u32]> {
         if self.vars.get(&ptr) != Some(&Self::SC_FUNCTION) || self.tainted_fn_vars.contains(&ptr) {
             return None;
@@ -2018,8 +2029,20 @@ impl<'a> SpirvView<'a> {
                                 .map(|&sv| {
                                     let p = self.peel_identity(sv);
                                     match self.defs.get(&p) {
+                                        Some(&(Self::OP_VECTOR_SHUFFLE, sinst)) if sinst.len() >= 5 => {
+                                            let v1 = sinst[3];
+                                            let v2 = sinst[4];
+                                            let v1_op = self.defs.get(&v1).map(|(o, _)| *o);
+                                            let v2_op = self.defs.get(&v2).map(|(o, _)| *o);
+                                            format!(
+                                                "id={p} op=79 words={:?} v1=(op={v1_op:?},n={:?}) v2=(op={v2_op:?},n={:?})",
+                                                &sinst[1..sinst.len().min(10)],
+                                                self.id_vec_len(v1),
+                                                self.id_vec_len(v2),
+                                            )
+                                        }
                                         Some(&(sop, sinst)) => {
-                                            format!("id={p} op={sop} words={:?}", &sinst[1..sinst.len().min(6)])
+                                            format!("id={p} op={sop} words={:?}", &sinst[1..sinst.len().min(10)])
                                         }
                                         None => format!("id={p} op=<unrecorded>"),
                                     }
@@ -2109,10 +2132,21 @@ impl<'a> SpirvView<'a> {
                         break;
                     }
                 }
-                Self::OP_VECTOR_SHUFFLE
-                    if inst.len() == 9 && inst[3] == inst[4] && inst[5..9] == [0, 1, 2, 3] =>
-                {
-                    id = inst[3];
+                Self::OP_VECTOR_SHUFFLE if inst.len() == 9 => {
+                    let n1 = self.id_vec_len(inst[3]);
+                    let n2 = self.id_vec_len(inst[4]);
+                    if n1 == Some(4) && inst[5..9] == [0, 1, 2, 3] {
+                        id = inst[3];
+                    } else if n1 == Some(4) && n2 == Some(4) && inst[5..9] == [4, 5, 6, 7] {
+                        id = inst[4];
+                    } else if n1 == Some(4)
+                        && inst[3] == inst[4]
+                        && (0..4).all(|k| inst[5 + k] == k as u32 || inst[5 + k] == (k + 4) as u32)
+                    {
+                        id = inst[3];
+                    } else {
+                        break;
+                    }
                 }
                 Self::OP_EXT_INST
                     if inst.len() == 6
@@ -4180,6 +4214,9 @@ pub struct State {
     pending_gpu_written_bufs: IdSet,
     unchanged_subpasses_elided: Cell<u64>,
     pass_content_shadows: Vec<PassContentShadow>,
+    /// Inv 157: 4-entry hash-only repeat detector so animated streams never waste `vkCmdCopyImage`
+    /// or shadow texture RSS on single-occurrence frames; capture occurs only on the 2nd identical key.
+    seen_shadow_keys: Vec<PassShadowKey>,
     scratch_stencils_stripped: Cell<u64>,
     scratch_stencil_clears_elided: Cell<u64>,
     shadow_passes_copied: Cell<u64>,
@@ -4216,6 +4253,7 @@ const MAX_TEX_POOL_TOTAL_BYTES: u64 = 96 << 20;
 const MAX_TEX_POOL_ENTRIES: usize = 384;
 
 const MAX_PASS_SHADOW_SLOTS: usize = 2;
+const MAX_SEEN_SHADOW_KEYS: usize = 4;
 const MIN_PASS_SHADOW_DIM: u32 = 64;
 const MAX_PASS_SHADOW_BYTES: u64 = 16 << 20;
 
@@ -4635,6 +4673,7 @@ impl State {
             pending_gpu_written_bufs: IdSet::default(),
             unchanged_subpasses_elided: Cell::new(0),
             pass_content_shadows: Vec::new(),
+            seen_shadow_keys: Vec::new(),
             scratch_stencils_stripped: Cell::new(0),
             scratch_stencil_clears_elided: Cell::new(0),
             shadow_passes_copied: Cell::new(0),
@@ -8801,7 +8840,17 @@ impl State {
                                         cmd_idx = end_idx + 1;
                                         continue;
                                     }
-                                    ap.pending_shadow_capture = Some((key, dst_id));
+                                    if let Some(seen_pos) =
+                                        self.seen_shadow_keys.iter().position(|k| *k == key)
+                                    {
+                                        self.seen_shadow_keys.remove(seen_pos);
+                                        ap.pending_shadow_capture = Some((key, dst_id));
+                                    } else {
+                                        if self.seen_shadow_keys.len() >= MAX_SEEN_SHADOW_KEYS {
+                                            self.seen_shadow_keys.pop();
+                                        }
+                                        self.seen_shadow_keys.insert(0, key);
+                                    }
                                 }
                             }
                         }
@@ -13060,29 +13109,42 @@ mod tests {
             cb
         };
 
-        // 1. First pass on external drawable 300 with scratch stencil 302: strips unused stencil and captures shadow.
+        // 0. Animated stream of distinct frames must NOT allocate or capture any shadow texture (2-strike guard).
+        s.cb_commit(1, 98, &mut Rd::new(&build_clear_cb(300, 302, 0.1).0)).unwrap();
+        s.cb_commit(1, 99, &mut Rd::new(&build_clear_cb(301, 302, 0.2).0)).unwrap();
+        assert!(s.pass_content_shadows.is_empty());
+        assert_eq!(s.shadow_passes_copied.get(), 0);
+
+        // 1. First pass of 0.5 on external drawable 300 with scratch stencil 302: strips unused stencil and records key only.
         s.cb_commit(1, 100, &mut Rd::new(&build_clear_cb(300, 302, 0.5).0)).unwrap();
-        assert_eq!(s.scratch_stencils_stripped.get(), 1);
+        assert_eq!(s.scratch_stencils_stripped.get(), 3);
+        assert!(s.pass_content_shadows.is_empty());
         assert_eq!(s.shadow_passes_copied.get(), 0);
         assert_eq!(s.unchanged_subpasses_elided.get(), 0);
 
-        // 2. Identical pass targeting sibling swapchain drawable 301 on same queue 1 -> SHADOW COPY HIT!
+        // 2. Second identical 0.5 pass (repeat confirmed!) captures shadow into slot 0; third hits SHADOW COPY!
         s.cb_commit(1, 101, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
+        assert_eq!(s.pass_content_shadows.len(), 1);
+        assert_eq!(s.shadow_passes_copied.get(), 0);
+        s.cb_commit(1, 102, &mut Rd::new(&build_clear_cb(300, 302, 0.5).0)).unwrap();
         assert_eq!(s.shadow_passes_copied.get(), 1);
         assert_eq!(s.unchanged_subpasses_elided.get(), 0);
 
-        // 3. Mutating clear_color to 0.25 misses and populates slot 2 of the 2-entry private shadow LRU.
-        s.cb_commit(1, 102, &mut Rd::new(&build_clear_cb(300, 302, 0.25).0)).unwrap();
+        // 3. Mutating clear_color to 0.25: 1st occurrence records key only, 2nd captures slot 2, 3rd hits slot 0,
+        //    and returning to 0.5 on drawable 300 still hits slot 1!
+        s.cb_commit(1, 103, &mut Rd::new(&build_clear_cb(300, 302, 0.25).0)).unwrap();
+        assert_eq!(s.pass_content_shadows.len(), 1);
         assert_eq!(s.shadow_passes_copied.get(), 1);
-
-        // 4. Repeating 0.25 on drawable 301 hits slot 0, and returning to 0.5 on drawable 300 hits slot 1!
-        s.cb_commit(1, 103, &mut Rd::new(&build_clear_cb(301, 302, 0.25).0)).unwrap();
+        s.cb_commit(1, 104, &mut Rd::new(&build_clear_cb(301, 302, 0.25).0)).unwrap();
+        assert_eq!(s.pass_content_shadows.len(), 2);
+        assert_eq!(s.shadow_passes_copied.get(), 1);
+        s.cb_commit(1, 105, &mut Rd::new(&build_clear_cb(300, 302, 0.25).0)).unwrap();
         assert_eq!(s.shadow_passes_copied.get(), 2);
-        s.cb_commit(1, 104, &mut Rd::new(&build_clear_cb(300, 302, 0.5).0)).unwrap();
+        s.cb_commit(1, 106, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
         assert_eq!(s.shadow_passes_copied.get(), 3);
 
-        // 5. Different queue (queue 2) must NEVER alias queue 1's shadow texture (fail-closed miss).
-        s.cb_commit(2, 105, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
+        // 4. Different queue (queue 2) must NEVER alias queue 1's shadow texture (fail-closed miss).
+        s.cb_commit(2, 107, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
         assert_eq!(s.shadow_passes_copied.get(), 3);
 
         // 6. Verify optimize_scratch_depth_stencil: RPS with stencil format downgrades Clear->DontCare instead of stripping,
@@ -13296,6 +13358,7 @@ mod tests {
             inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
             inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
             inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[6, 99, 4]),
             inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
             inst(SpirvView::OP_LABEL, &[5]),
             inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
@@ -13604,6 +13667,76 @@ mod tests {
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
         assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_accum, None).is_err());
+
+        // 13. Inv 157: vec_len-checked OpVectorShuffle identity peels (vec1 != vec2 with [0,1,2,3],
+        //     [4,5,6,7], or vec1 == vec2 with [0|4, 1|5, 2|6, 3|7]) pass; vec2+vec2 and [0,1,2,7] fail closed.
+        let frag_shuffle_two_ops_ok = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[6, 99, 4]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 115, 50, 51]),
+            inst(SpirvView::OP_VECTOR_SHUFFLE, &[6, 116, 115, 115, 0, 5, 2, 7]),
+            inst(SpirvView::OP_STORE, &[65, 116]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 138, 50, 51]),
+            inst(SpirvView::OP_VECTOR_SHUFFLE, &[6, 139, 138, 116, 0, 1, 2, 3]),
+            inst(SpirvView::OP_STORE, &[65, 139]),
+            inst(SpirvView::OP_LOAD, &[6, 144, 65]),
+            inst(SpirvView::OP_STORE, &[11, 144]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_two_ops_ok, None).is_ok());
+
+        let frag_shuffle_v2_ok = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[6, 99, 4]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 115, 50, 51]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 116, 50, 51]),
+            inst(SpirvView::OP_VECTOR_SHUFFLE, &[6, 139, 115, 116, 4, 5, 6, 7]),
+            inst(SpirvView::OP_STORE, &[11, 139]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_v2_ok, None).is_ok());
+
+        // Reject vec2+vec2 shuffle even with lanes [0, 1, 2, 3] (not identity!).
+        let frag_shuffle_vec2_reject = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[6, 99, 4]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[7, 99, 2]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[7, 115, 50, 51]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[7, 116, 50, 51]),
+            inst(SpirvView::OP_VECTOR_SHUFFLE, &[6, 139, 115, 116, 0, 1, 2, 3]),
+            inst(SpirvView::OP_STORE, &[11, 139]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_vec2_reject, None).is_err());
+
+        // Reject rgb+a mix [0, 1, 2, 7] between two distinct vec4 values.
+        let frag_shuffle_rgba_mix_reject = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_VECTOR, &[6, 99, 4]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 115, 50, 51]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 116, 50, 51]),
+            inst(SpirvView::OP_VECTOR_SHUFFLE, &[6, 139, 115, 116, 0, 1, 2, 7]),
+            inst(SpirvView::OP_STORE, &[11, 139]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_rgba_mix_reject, None).is_err());
     }
 
     #[test]
