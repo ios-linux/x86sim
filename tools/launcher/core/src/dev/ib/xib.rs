@@ -1510,8 +1510,7 @@ pub fn uda_build(b: &mut B, el: &El, target: usize, res: Option<&Res>) -> R<Vec<
         let (t, kp) = (a.get("type"), a.get("keyPath"));
         let w = format!("userDefinedRuntimeAttribute {}", repr_opt(kp));
         let unsupported = match t {
-            Some("color") | Some("number") | Some("boolean") | Some("string") => false,
-            Some("image") => a.get("catalog") != Some("system"),
+            Some("color") | Some("number") | Some("boolean") | Some("string") | Some("image") => false,
             _ => true,
         };
         if unsupported && super::lenient_shape() {
@@ -1521,10 +1520,12 @@ pub fn uda_build(b: &mut B, el: &El, target: usize, res: Option<&Res>) -> R<Vec<
         let v = match t {
             Some("color") => color_el(b, a.find("color[@key='value']"), &w, res)?,
             Some("image") => {
-                if a.get("catalog") != Some("system") {
-                    refuse!("{w}: image needs catalog=system");
+                let name = attr(a, "value", &w)?;
+                if a.get("catalog") == Some("system") {
+                    b.image_placeholder(name)
+                } else {
+                    b.image_nib(name, false)
                 }
-                b.image_placeholder(attr(a, "value", &w)?)
             }
             Some("number") => {
                 let v = b.new_obj("NSNumber");
@@ -1874,10 +1875,11 @@ fn build_image_view(b: &mut B, el: &El, where_: &str, id_map: &mut Ids, res: Opt
     hugging(b, o, el, where_)?;
     view_tail(b, o);
     if let Some(img) = el.get("image") {
-        if el.get("catalog") != Some("system") {
-            refuse!("<imageView> image needs catalog=system ({where_})");
-        }
-        let p = b.image_placeholder(img);
+        let p = if el.get("catalog") == Some("system") {
+            b.image_placeholder(img)
+        } else {
+            b.image_nib(img, false)
+        };
         b.add_ref(o, "UIImage", p);
     }
     Ok((o, group))

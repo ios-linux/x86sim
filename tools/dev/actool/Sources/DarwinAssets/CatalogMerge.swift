@@ -244,7 +244,7 @@ public enum CatalogMerge {
                 }
             }
 
-            if hadAnyFile && !keptAnyFile {
+            if (hadAnyFile && !keptAnyFile) || (!keptAnyFile && setDir.pathExtension == "appiconset") {
                 try? fm.removeItem(at: setDir)
                 return false
             }
