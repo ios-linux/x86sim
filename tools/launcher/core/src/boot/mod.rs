@@ -842,6 +842,12 @@ impl Boot {
         {
             c.env(k, v);
         }
+        // Inv 160: darlingserver's default 20 us epoll_wait(0) busy-spin burns ~3.7% of 4-vCPU
+        // runners and contends on SMT cores during multi-process KBD bursts; default to 0 unless
+        // the caller explicitly overrides DSERVER_SPIN_US.
+        if !self.cfg.env.contains_key("DSERVER_SPIN_US") {
+            c.env("DSERVER_SPIN_US", "0");
+        }
         spawn_detached(&mut c, false, true).context("starting the container")?;
         Ok(())
     }

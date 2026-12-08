@@ -20,6 +20,8 @@
 #define VKMTL_CAP_SURFACE_PITCH 4u
 // Broker queries driver layout (TEX_SURFACE_LAYOUT) and binds an unpublished caller-owned memfd (TEX_BIND_SURFACE).
 #define VKMTL_CAP_BROKER_SURFACE_FD 8u
+// Broker may recycle parked GPU surfaces across IOSurface lifetimes and clear cached alpha_state via TEX_RESET_SURFACE.
+#define VKMTL_CAP_BROKER_SURFACE_RESET 16u
 
 typedef struct { uint32_t op, size; uint64_t seq; } vkmtl_hdr;
 
@@ -101,6 +103,9 @@ enum {
 	// {u64 id, u32 width, height, pixelFormat, usage, u64 pitch, logical, mapped} + 1 SCM_RIGHTS fd -> as TEX_NEW.
 	// seq must be nonzero. On success the pages are zeroed after the initial layout transition and registered by (dev, ino).
 	VKMTL_TEX_BIND_SURFACE = 26,
+	// 1-way notification from iosurfaced when a pooled broker plane is recycled for a new IOSurface:
+	// {u64 id}. Clears cached alpha_state on the underlying BrokerPlane so stale opacity never leaks.
+	VKMTL_TEX_RESET_SURFACE = 27,
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError),
 	//  double gpuStart, double gpuEnd}
