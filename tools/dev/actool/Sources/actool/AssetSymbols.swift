@@ -41,7 +41,27 @@ enum AssetSymbols {
     }
 
     static func words(_ name: String) -> [String] {
-        name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        var result: [String] = []
+        var current = ""
+        for ch in name {
+            if !ch.isLetter && !ch.isNumber {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                // Match Apple's actool camel-casing: a letter immediately following a digit begins a new word
+                // (e.g. "ic_20px_route_planning_train" -> "ic20PxRoutePlanningTrain").
+                if let prev = current.last, prev.isNumber && ch.isLetter {
+                    result.append(current)
+                    current = String(ch)
+                } else {
+                    current.append(ch)
+                }
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
     }
 
     private static let swiftKeywords: Set<String> = [
