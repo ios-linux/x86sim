@@ -752,3 +752,19 @@ fn cross_hierarchy_descendant_constraint_compiles_natively() {
     let arch = Archive::parse(&raw).unwrap();
     assert_eq!(arch.objects.iter().enumerate().filter(|(i, _)| arch.class_of(*i) == "NSLayoutConstraint").count(), 3);
 }
+
+#[test]
+fn ibtool_accepts_reference_external_strings_and_normalizes_webview() {
+    assert!(BARE_FLAGS.contains(&"--reference-external-strings-file"));
+    assert!(VALUE_FLAGS.contains(&"--flatten"));
+    let sb = r#"<webView contentMode="scaleToFill" scalesPageToFit="YES" translatesAutoresizingMaskIntoConstraints="NO" id="wv-1">
+        <rect key="frame" x="0.0" y="0.0" width="320" height="480"/>
+        <dataDetectorType key="dataDetectorTypes"/>
+    </webView>"#;
+    let rewritten = replace_unsupported_sweetpad_view(sb, "webView");
+    assert!(rewritten.contains(r#"<view contentMode="scaleToFill" translatesAutoresizingMaskIntoConstraints="NO" id="wv-1" customClass="UIWebView">"#));
+    assert!(rewritten.contains("</view>"));
+    assert!(!rewritten.contains("<webView"));
+    assert!(!rewritten.contains("scalesPageToFit"));
+    assert!(!rewritten.contains("dataDetectorType"));
+}

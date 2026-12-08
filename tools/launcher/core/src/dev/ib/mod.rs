@@ -433,8 +433,8 @@ fn deployment_target(text: &str) -> Option<(u64, u64)> {
     Some((parts[0].parse().ok()?, parts.get(1).map_or(Some(0), |p| p.parse().ok())?))
 }
 
-const VALUE_FLAGS: [&str; 6] = ["--module", "--output-partial-info-plist", "--minimum-deployment-target", "--output-format", "--compilation-directory", "--target-device"];
-const BARE_FLAGS: [&str; 6] = ["--errors", "--warnings", "--notices", "--auto-activate-custom-fonts", "--compile", "--link"];
+const VALUE_FLAGS: [&str; 7] = ["--module", "--output-partial-info-plist", "--minimum-deployment-target", "--output-format", "--compilation-directory", "--target-device", "--flatten"];
+const BARE_FLAGS: [&str; 7] = ["--errors", "--warnings", "--notices", "--auto-activate-custom-fonts", "--reference-external-strings-file", "--compile", "--link"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct TopBarButtonItem {
@@ -1044,6 +1044,83 @@ pub(crate) fn inject_sweetpad_system_color_fallback(xml: &str, name: &str) -> St
     }
 }
 
+/// Rewrites an unsupported Interface Builder view tag (e.g. legacy `<webView>`) into a plain `<view>`
+/// preserving standard `UIView` attributes, `id`, constraints, and connections (injecting `customClass`
+/// for known UIKit/WebKit classes when absent) and stripping view-specific child tags like `<dataDetectorType>`.
+pub(crate) fn replace_unsupported_sweetpad_view(xml: &str, tag: &str) -> String {
+    const KEEP_ATTRS: [&str; 17] = [
+        "key",
+        "id",
+        "opaque",
+        "clipsSubviews",
+        "multipleTouchEnabled",
+        "contentMode",
+        "translatesAutoresizingMaskIntoConstraints",
+        "fixedFrame",
+        "userInteractionEnabled",
+        "hidden",
+        "alpha",
+        "tag",
+        "customClass",
+        "customModule",
+        "customModuleProvider",
+        "clearsContextBeforeDrawing",
+        "autoresizesSubviews",
+    ];
+    let default_class = match tag {
+        "webView" => Some("UIWebView"),
+        "wkWebView" => Some("WKWebView"),
+        "mapView" => Some("MKMapView"),
+        "glkView" => Some("GLKView"),
+        _ => None,
+    };
+    let open_pat = format!(r"<{}(\s[^>]*)?(/?)>", regex_lite::escape(tag));
+    let Ok(open_re) = regex_lite::Regex::new(&open_pat) else {
+        return xml.to_string();
+    };
+    let Ok(attr_re) = regex_lite::Regex::new(r#"([A-Za-z0-9_:-]+)="([^"]*)""#) else {
+        return xml.to_string();
+    };
+    let mut out = open_re
+        .replace_all(xml, |caps: &regex_lite::Captures| {
+            let raw_attrs = caps.get(1).map_or("", |m| m.as_str());
+            let self_close = caps.get(2).map_or("", |m| m.as_str());
+            let mut kept = String::new();
+            let mut has_custom_class = false;
+            for ac in attr_re.captures_iter(raw_attrs) {
+                let k = &ac[1];
+                let v = &ac[2];
+                if KEEP_ATTRS.contains(&k) {
+                    if k == "customClass" {
+                        has_custom_class = true;
+                    }
+                    kept.push(' ');
+                    kept.push_str(k);
+                    kept.push_str("=\"");
+                    kept.push_str(v);
+                    kept.push('"');
+                }
+            }
+            if !has_custom_class {
+                if let Some(cls) = default_class {
+                    kept.push_str(" customClass=\"");
+                    kept.push_str(cls);
+                    kept.push('"');
+                }
+            }
+            format!("<view{kept}{self_close}>")
+        })
+        .into_owned();
+    let close_from = format!("</{tag}>");
+    if out.contains(&close_from) {
+        out = out.replace(&close_from, "</view>");
+    }
+    if tag == "webView" {
+        out = strip_unsupported_sweetpad_design_tag(&out, "dataDetectorType");
+    }
+    out
+}
+
 /// Retries a failed sweetpad xib/storyboard compile after stripping top-level `<barButtonItem>` objects,
 /// unresolved bar/nav/sub-element connection sources & destinations, and unsupported color spaces (e.g.
 /// `displayP3`), then re-injects real `UIBarButtonItem` / `UINavigationItem` objects into the output nib.
@@ -1083,6 +1160,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let design_tag_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> in <[A-Za-z0-9_]+>[^'\n]*isn't something SweetPad's ibtool \w+ yet").ok()?;
     let missing_sys_color_re = regex_lite::Regex::new(r"the system color ([A-Za-z0-9_]+) has no fallback in the document").ok()?;
     let unsupported_scene_obj_re = regex_lite::Regex::new(r"unsupported scene object <([A-Za-z0-9_]+)>").ok()?;
+    let unsupported_view_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> isn't a view SweetPad's ibtool \w+ yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -1113,6 +1191,8 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
                 || (tag.starts_with("simulated") && tag.ends_with("Metrics"))
                 || tag.ends_with("ContentConfiguration")
                 || tag == "backgroundConfiguration"
+                || tag == "dataDetectorType"
+                || tag == "wkWebViewConfiguration"
             {
                 let next = strip_unsupported_sweetpad_design_tag(cur, tag);
                 if next != *cur {
@@ -1132,6 +1212,14 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         for cap in unsupported_scene_obj_re.captures_iter(combined) {
             let tag = &cap[1];
             let next = strip_unsupported_sweetpad_scene_object(cur, tag);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
+        for cap in unsupported_view_re.captures_iter(combined) {
+            let tag = &cap[1];
+            let next = replace_unsupported_sweetpad_view(cur, tag);
             if next != *cur {
                 *cur = next;
                 found_any = true;
