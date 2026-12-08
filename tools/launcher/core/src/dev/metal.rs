@@ -381,6 +381,34 @@ pub fn sanitize_depfile(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Exclusive sibling file lock serializing `darling shell` invocations on a shared Darling prefix
+/// (kept *outside* `dprefix` so virgin-prefix initialization never sees extra files inside `dprefix`).
+pub(crate) struct PrefixLock {
+    _file: std::fs::File,
+}
+
+impl PrefixLock {
+    pub(crate) fn acquire(dprefix: &Path) -> Result<Self> {
+        let parent = dprefix.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let name = dprefix.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| std::borrow::Cow::Borrowed("prefix"));
+        let lock_path = parent.join(format!(".{name}.lock"));
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path)
+            .with_context(|| format!("failed to open prefix lock {}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(err).with_context(|| format!("flock failed on {}", lock_path.display()));
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 fn run_tool(tool: &str, argv: Vec<OsString>) -> Result<i32> {
     let tc = toolchain_dir().context("no Metal toolchain installed: run `x86sim dev setup metal` (zero Apple ID)")?;
     let darling = darling_bin()?;
@@ -403,6 +431,7 @@ fn run_tool(tool: &str, argv: Vec<OsString>) -> Result<i32> {
     let script = format!("cd {} && {} exec {} {}", sh_quote(&darling_path(&cwd)), env_prefix, sh_quote(&tool_path), quoted_args.join(" "));
 
     let dprefix = var("X86SIM_METAL_DPREFIX").map(PathBuf::from).unwrap_or_else(|| scratch().join("metal-prefix"));
+    let _lock = PrefixLock::acquire(&dprefix)?;
     std::fs::create_dir_all(&dprefix)?;
     let status = Command::new(&darling).args(["shell", "/bin/sh", "-c", &script]).env("DPREFIX", &dprefix).status().with_context(|| format!("darling shell failed running {tool}"))?;
     if let Some(df) = depfile {
@@ -462,5 +491,20 @@ mod tests {
         sanitize_depfile(&p).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "/work/out.air: /work/a.metal\n");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn prefix_lock_stays_outside_prefix_and_serializes() {
+        let root = std::env::temp_dir().join(format!("x86sim-metal-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dprefix = root.join("metal-prefix");
+        {
+            let _g1 = PrefixLock::acquire(&dprefix).unwrap();
+            assert!(!dprefix.exists(), "PrefixLock must stay outside virgin dprefix");
+            assert!(root.join(".metal-prefix.lock").is_file());
+        }
+        let _g2 = PrefixLock::acquire(&dprefix).unwrap();
+        drop(_g2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
