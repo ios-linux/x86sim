@@ -131,6 +131,7 @@ typedef struct {
 	bool rejectBind;
 	uint32_t objDelCount;
 	uint32_t bindCount;
+	uint32_t resetCount;
 	_Atomic uint32_t layoutCount;
 	_Atomic uint32_t lastFormat;
 } MockServer;
@@ -213,7 +214,8 @@ static void* mockServerThread(void* arg) {
 			memcpy(rep + 28, &nameLen, 4);
 			memcpy(rep + 32, name, nameLen);
 			uint32_t caps = VKMTL_CAP_ALLOC_SURFACE | VKMTL_CAP_BROKER_SURFACE |
-			                VKMTL_CAP_SURFACE_PITCH | VKMTL_CAP_BROKER_SURFACE_FD;
+			                VKMTL_CAP_SURFACE_PITCH | VKMTL_CAP_BROKER_SURFACE_FD |
+			                VKMTL_CAP_BROKER_SURFACE_RESET;
 			memcpy(rep + 32 + nameLen, &caps, 4);
 			uint32_t linearAlign = 64u;
 			memcpy(rep + 36 + nameLen, &linearAlign, 4);
@@ -271,6 +273,9 @@ static void* mockServerThread(void* arg) {
 		} else if (h.op == VKMTL_OBJ_DEL) {
 			assert(fd < 0 && h.size == sizeof(uint64_t));
 			srv->objDelCount++;
+		} else if (h.op == VKMTL_TEX_RESET_SURFACE) {
+			assert(fd < 0 && h.size == sizeof(uint64_t));
+			srv->resetCount++;
 		} else {
 			assert(!"unexpected op");
 		}
@@ -458,9 +463,29 @@ int main(void) {
 	assert(gLiveShmems == 0 && rejected.gpuObject == 0 && rejected.memory == NULL && rejected.mem == NULL);
 	srv.rejectBind = false;
 
+	// 9. BrokerPlane reuse pool recycles matching parked surfaces without re-querying layout
+	// or re-binding, zeroes backing pages, sends TEX_RESET_SURFACE, and drains on disconnectGPU.
+	uint32_t bindsBeforePool = srv.bindCount;
+	uint32_t layoutsBeforePool = atomic_load(&srv.layoutCount);
+	Surf poolA = makeSurf(402, 874, 1664);
+	assert(allocateGPUPlane(&poolA, poolA.st.allocSize, true, false));
+	uint64_t poolObj = poolA.gpuObject;
+	memset(poolA.mem, 0x5a, poolA.mapsize);
+	assert(parkGPUPlane(&poolA));
+	assert(poolA.gpuObject == 0 && poolA.mem == NULL && poolA.memory == NULL && gLiveShmems == 1);
+	Surf poolB = makeSurf(402, 874, 1664);
+	assert(allocateGPUPlane(&poolB, poolB.st.allocSize, true, false));
+	assert(poolB.gpuObject == poolObj);
+	assert(srv.bindCount == bindsBeforePool + 1);
+	assert(atomic_load(&srv.layoutCount) == layoutsBeforePool + 1);
+	assert(((unsigned char*)poolB.mem)[0] == 0 && ((unsigned char*)poolB.mem)[poolB.mapsize - 1] == 0);
+	assert(parkGPUPlane(&poolB));
+	assert(gLiveShmems == 1);
+
 	disconnectGPU();
+	assert(gLiveShmems == 0);
 	assert(pthread_join(thr, NULL) == 0);
 	close(sv[1]);
-	assert(srv.objDelCount == 13 && srv.bindCount == 14 && atomic_load(&srv.layoutCount) == 16);
+	assert(srv.objDelCount == 13 && srv.bindCount == 15 && srv.resetCount == 1 && atomic_load(&srv.layoutCount) == 17);
 	return 0;
 }

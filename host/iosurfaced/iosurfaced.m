@@ -128,9 +128,13 @@ static void surfFree(Surf* s) {
 		[gByPort removeObjectForKey:@(s->port)];
 		mach_port_mod_refs(mach_task_self(), s->port, MACH_PORT_RIGHT_RECEIVE, -1);
 	}
-	releaseGPU(s->gpuObject);
-	if (s->memory) xpc_release(s->memory);
-	if (s->mem) munmap(s->mem, s->mapsize);
+	bool canPool = !s->clientMem &&
+	    (!gPending || atomic_load(&gPending[s->id % IOSURF_PENDING_N]) == 0);
+	if (!canPool || !parkGPUPlane(s)) {
+		releaseGPU(s->gpuObject);
+		if (s->memory) xpc_release(s->memory);
+		if (s->mem) munmap(s->mem, s->mapsize);
+	}
 	if (s->values) CFRelease(s->values);
 	if (s->bulk) xpc_release(s->bulk);
 	free(s);

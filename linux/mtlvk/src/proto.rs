@@ -6,6 +6,7 @@ pub const CAP_ALLOC_SURFACE: u32 = 1;
 pub const CAP_BROKER_SURFACE: u32 = 2;
 pub const CAP_SURFACE_PITCH: u32 = 4;
 pub const CAP_BROKER_SURFACE_FD: u32 = 8;
+pub const CAP_BROKER_SURFACE_RESET: u32 = 16;
 
 pub const HELLO: u32 = 1;
 pub const BUF_NEW: u32 = 2;
@@ -33,6 +34,7 @@ pub const TEX_ALLOC_SURFACE: u32 = 23;
 pub const BUF_ADDR_EXPOSED: u32 = 24;
 pub const TEX_SURFACE_LAYOUT: u32 = 25;
 pub const TEX_BIND_SURFACE: u32 = 26;
+pub const TEX_RESET_SURFACE: u32 = 27;
 
 pub const EV_CB_DONE: u32 = 100;
 

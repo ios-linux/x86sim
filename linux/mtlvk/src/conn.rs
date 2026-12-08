@@ -5540,7 +5540,13 @@ impl State {
                     .u32(self.device.has_unified_memory() as u32)
                     .u32(name.len() as u32)
                     .bytes(name.as_bytes())
-                    .u32(CAP_ALLOC_SURFACE | CAP_BROKER_SURFACE | CAP_SURFACE_PITCH | CAP_BROKER_SURFACE_FD)
+                    .u32(
+                        CAP_ALLOC_SURFACE
+                            | CAP_BROKER_SURFACE
+                            | CAP_SURFACE_PITCH
+                            | CAP_BROKER_SURFACE_FD
+                            | CAP_BROKER_SURFACE_RESET,
+                    )
                     .u32(linear_align);
                 Some(w.0)
             }
@@ -5972,6 +5978,13 @@ impl State {
                     }
                 }
                 Some(w.0)
+            }
+            TEX_RESET_SURFACE => {
+                let id = r.u64();
+                if let Some(plane) = self.broker_planes.get(&id) {
+                    plane.alpha_state.store(0, std::sync::atomic::Ordering::Release);
+                }
+                None
             }
             _ => {
                 eprintln!("mtlvk: unknown op {op}");

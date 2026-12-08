@@ -100,6 +100,18 @@ static const uint32_t kVoucherAdopt[] = {
 static const uint32_t kVoucherClear[] = {
     0xb9400008u, 0x7210111fu, 0x54000041u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
 };
+// Inv 160: _mach_msg_destroy(msg): fast no-op when msg == NULL or (!COMPLEX && remote==0 && local==0 && voucher==0).
+// Leaves x0 intact and falls through to native mach_msg_destroy (`svc #slow; ret`) on any complex body or valid port.
+//   cbz x0, +8; ldr w8, [x0]; tbnz w8, #31, +7; ldp w9, w10, [x0, #8]; ldr w11, [x0, #16];
+//   orr w9, w9, w10; orr w9, w9, w11; cbnz w9, +2; ret; svc #0; ret
+static const uint32_t kMachMsgDestroy[] = {
+    0xb4000100u, 0xb9400008u, 0x37f800e8u, 0x29412809u, 0xb940100bu,
+    0x2a0a0129u, 0x2a0b0129u, 0x35000049u, 0xd65f03c0u, 0xd4000001u, 0xd65f03c0u,
+};
+// Inv 160: _pthread_equal(a, b): cmp x0, x1; cset w0, eq; ret
+static const uint32_t kPthreadEqual[] = {
+    0xeb01001fu, 0x1a9f17e0u, 0xd65f03c0u,
+};
 // PR #79: 3-word [nop, svc #0, ret] stubs for inline x86-64 pthread_mutex fast paths in dynarmic.
 // dynarmic covers [entry, entry+3] and falls back untouched to entry+4 (`svc #slow; ret`).
 static const uint32_t kPthreadMutexStub[] = {0xd503201fu, 0xd4000001u, 0xd65f03c0u};
@@ -129,6 +141,8 @@ static const GuestFn kFns[] = {
     {"_voucher_mach_msg_adopt", kVoucherAdopt, sizeof kVoucherAdopt / 4},
     {"_voucher_mach_msg_clear", kVoucherClear, sizeof kVoucherClear / 4},
     {"_voucher_mach_msg_set", kKdebugZero, sizeof kKdebugZero / 4},
+    {"_mach_msg_destroy", kMachMsgDestroy, sizeof kMachMsgDestroy / 4},
+    {"_pthread_equal", kPthreadEqual, sizeof kPthreadEqual / 4},
     {"_pthread_mutex_lock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_unlock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_trylock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},

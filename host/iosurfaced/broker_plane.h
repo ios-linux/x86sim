@@ -3,6 +3,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include "vkmtl_proto.h"
 
@@ -15,12 +16,32 @@
 // page-rounding mapped tail strictly under 64 KiB while allowing up to 1 MiB of logical tail.
 #define BROKER_MAX_LOGICAL_TAIL (1024ull * 1024ull)
 #define BROKER_MAX_MAPPED_TAIL 65536ull
+#define BROKER_POOL_MAX 16u
+#define BROKER_POOL_MAX_BYTES (64ull * 1024ull * 1024ull)
+#define BROKER_POOL_MAX_ENTRY_BYTES (16ull * 1024ull * 1024ull)
+#define BROKER_POOL_IDLE_SEC 15
 
 static int gpuSocket = -1;
 static uint64_t nextGPUObject = 1;
 static bool incompatibleGPU;
 static bool driverPitch;
 static bool brokerSurfaceFd;
+static bool brokerSurfaceReset;
+
+typedef struct {
+	uint64_t gpuObject;
+	xpc_object_t memory;
+	void* mem;
+	size_t mapsize;
+	uint32_t width, height, format, pitch;
+	uint64_t logical;
+	int64_t parkedSec;
+} BrokerPoolEntry;
+
+static BrokerPoolEntry brokerPool[BROKER_POOL_MAX];
+static size_t brokerPoolCount;
+static size_t brokerPoolBytes;
+static void brokerPoolClear(bool notifyGpu);
 
 typedef struct {
 	uint32_t w, h, format, usage;
@@ -41,10 +62,12 @@ _Static_assert(sizeof(broker_layout_rep) == 24, "TEX_SURFACE_LAYOUT rep");
 _Static_assert(sizeof(broker_surface_req) == 48, "TEX_BIND_SURFACE / TEX_ALLOC_SURFACE req");
 
 static void disconnectGPU(void) {
+	brokerPoolClear(false);
 	if (gpuSocket >= 0) close(gpuSocket);
 	gpuSocket = -1;
 	driverPitch = false;
 	brokerSurfaceFd = false;
+	brokerSurfaceReset = false;
 }
 
 static bool transferGPU(void* bytes, size_t length, bool sending) {
@@ -110,6 +133,7 @@ static bool handshakeGPU(void) {
 	if (h.size >= 36 && nameSize <= h.size - 36) memcpy(&caps, data + 32 + nameSize, 4);
 	driverPitch = (caps & VKMTL_CAP_SURFACE_PITCH) != 0;
 	brokerSurfaceFd = (caps & VKMTL_CAP_BROKER_SURFACE_FD) != 0;
+	brokerSurfaceReset = (caps & VKMTL_CAP_BROKER_SURFACE_RESET) != 0;
 	if (caps & (VKMTL_CAP_BROKER_SURFACE | VKMTL_CAP_BROKER_SURFACE_FD)) return true;
 	incompatibleGPU = true;
 fail:
@@ -268,6 +292,119 @@ static bool brokerPlaneSpec(const Surf* s, uint32_t* outFormat, uint32_t* outBpp
 	return true;
 }
 
+static int64_t brokerNowSec(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (int64_t)ts.tv_sec;
+	return 0;
+}
+
+static void brokerPoolDropAt(size_t idx, bool notifyGpu) {
+	BrokerPoolEntry e = brokerPool[idx];
+	if (idx + 1 < brokerPoolCount) {
+		memmove(&brokerPool[idx], &brokerPool[idx + 1], (brokerPoolCount - idx - 1) * sizeof(e));
+	}
+	brokerPoolCount--;
+	brokerPoolBytes -= e.mapsize;
+	if (notifyGpu) releaseGPU(e.gpuObject);
+	if (e.memory) xpc_release(e.memory);
+	if (e.mem) munmap(e.mem, e.mapsize);
+}
+
+static void brokerPoolClear(bool notifyGpu) {
+	while (brokerPoolCount > 0) brokerPoolDropAt(brokerPoolCount - 1, notifyGpu);
+}
+
+static void brokerPoolEvictExpired(int64_t now) {
+	size_t i = 0;
+	while (i < brokerPoolCount) {
+		if (now > brokerPool[i].parkedSec && now - brokerPool[i].parkedSec >= BROKER_POOL_IDLE_SEC) {
+			brokerPoolDropAt(i, true);
+		} else {
+			i++;
+		}
+	}
+}
+
+static bool parkGPUPlane(Surf* s) {
+	if (!brokerSurfaceReset || gpuSocket < 0 || !s->gpuObject || !s->memory || !s->mem ||
+	    !s->mapsize || s->mapsize > BROKER_POOL_MAX_ENTRY_BYTES) {
+		return false;
+	}
+	uint32_t format = 0, bpp = 0, bpr = 0;
+	if (!brokerPlaneSpec(s, &format, &bpp, &bpr)) return false;
+	int64_t now = brokerNowSec();
+	brokerPoolEvictExpired(now);
+	while (brokerPoolCount > 0 &&
+	       (brokerPoolCount >= BROKER_POOL_MAX || brokerPoolBytes + s->mapsize > BROKER_POOL_MAX_BYTES)) {
+		brokerPoolDropAt(0, true);
+	}
+	if (brokerPoolCount >= BROKER_POOL_MAX || brokerPoolBytes + s->mapsize > BROKER_POOL_MAX_BYTES) {
+		return false;
+	}
+	BrokerPoolEntry e = {
+		.gpuObject = s->gpuObject,
+		.memory = s->memory,
+		.mem = s->mem,
+		.mapsize = s->mapsize,
+		.width = s->st.width,
+		.height = s->st.height,
+		.format = format,
+		.pitch = bpr,
+		.logical = s->st.allocSize,
+		.parkedSec = now,
+	};
+	brokerPool[brokerPoolCount++] = e;
+	brokerPoolBytes += e.mapsize;
+	s->gpuObject = 0;
+	s->memory = NULL;
+	s->mem = NULL;
+	s->mapsize = 0;
+	return true;
+}
+
+static bool takePooledGPUPlane(Surf* s, uint32_t format, uint32_t inBpr, uint64_t logical,
+                               bool negotiate, bool fixedSize) {
+	if (!brokerSurfaceReset || !brokerPoolCount) return false;
+	brokerPoolEvictExpired(brokerNowSec());
+	for (size_t i = brokerPoolCount; i > 0; i--) {
+		size_t idx = i - 1;
+		BrokerPoolEntry* p = &brokerPool[idx];
+		if (p->width != s->st.width || p->height != s->st.height || p->format != format) continue;
+		if (negotiate) {
+			if (fixedSize && p->logical != logical) continue;
+		} else {
+			if (p->pitch != inBpr || p->logical != logical) continue;
+		}
+		BrokerPoolEntry e = *p;
+		if (idx + 1 < brokerPoolCount) {
+			memmove(&brokerPool[idx], &brokerPool[idx + 1], (brokerPoolCount - idx - 1) * sizeof(e));
+		}
+		brokerPoolCount--;
+		brokerPoolBytes -= e.mapsize;
+		memset(e.mem, 0, e.mapsize);
+		if (!sendGPU(VKMTL_TEX_RESET_SURFACE, 0, &e.gpuObject, sizeof(e.gpuObject))) {
+			if (e.memory) xpc_release(e.memory);
+			if (e.mem) munmap(e.mem, e.mapsize);
+			disconnectGPU();
+			return false;
+		}
+		if (negotiate) {
+			s->st.bytesPerRow = e.pitch;
+			s->st.allocSize = (uint32_t)e.logical;
+			if (s->st.planeCount == 1) {
+				s->planes[0].bytesPerRow = e.pitch;
+				s->planes[0].size = (uint32_t)e.logical;
+			}
+		}
+		s->mapsize = e.mapsize;
+		s->mem = e.mem;
+		s->memory = e.memory;
+		s->gpuObject = e.gpuObject;
+		return true;
+	}
+	return false;
+}
+
 static bool querySurfaceLayout(const SurfaceState* st, uint32_t format, uint32_t inBpr,
                                uint64_t logical, bool negotiate, bool fixedSize,
                                broker_layout_rep* out) {
@@ -383,6 +520,7 @@ static bool allocateGPUPlane(Surf* s, uint64_t logical, bool implicitPitch, bool
 	uint64_t span = (uint64_t)inBpr * st->height;
 	bool negotiate = implicitPitch && driverPitch;
 	if (!negotiate && (logical < span || logical - span >= BROKER_MAX_LOGICAL_TAIL)) return false;
+	if (takePooledGPUPlane(s, format, inBpr, logical, negotiate, fixedSize)) return true;
 	if (brokerSurfaceFd) return bindDarlingGPUPlane(s, format, bpp, inBpr, logical, negotiate, fixedSize);
 	// Legacy fallback for an mtlvk server without CAP_BROKER_SURFACE_FD.
 	// llvmpipe lays out an uncompressed 2D image in four-row raster blocks.
