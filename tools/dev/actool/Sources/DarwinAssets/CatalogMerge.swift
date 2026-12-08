@@ -193,7 +193,7 @@ public enum CatalogMerge {
                 default: false
                 }
                 if matchesNative {
-                    if actual == .svg {
+                    if case .svg = actual {
                         CatalogMerge.normalizeSVGIntrinsicSize(at: fileURL)
                     }
                     outImages.append(entry)
@@ -210,7 +210,7 @@ public enum CatalogMerge {
                     }
                     let newURL = setDir.appendingPathComponent(newName)
                     try fm.moveItem(at: fileURL, to: newURL)
-                    if actual == .svg {
+                    if case .svg = actual {
                         CatalogMerge.normalizeSVGIntrinsicSize(at: newURL)
                     }
                     var updated = entry
