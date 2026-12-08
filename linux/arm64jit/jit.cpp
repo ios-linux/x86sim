@@ -1532,7 +1532,7 @@ static std::string stub_symbol(const char *path, u64 off) {  // "/memfd:libsyste
     return b;
 }
 std::string where(u64 a) {
-    if (a >= 0x180000000ull && a < 0x300000000ull) return "cache";
+    if (a >= 0x180000000ull && a < kStubBase) return "cache";
     std::string r;
     if (FILE *m = fopen("/proc/self/maps", "r")) {
         char line[768];

@@ -1087,6 +1087,14 @@ pub(crate) fn replace_unsupported_sweetpad_view(xml: &str, tag: &str) -> String 
         "wkWebView" => Some("WKWebView"),
         "mapView" => Some("MKMapView"),
         "glkView" => Some("GLKView"),
+        "mtkView" => Some("MTKView"),
+        "scnView" => Some("SCNView"),
+        "skView" => Some("SKView"),
+        "arscnView" => Some("ARSCNView"),
+        "datePicker" => Some("UIDatePicker"),
+        "pickerView" => Some("UIPickerView"),
+        "pageControl" => Some("UIPageControl"),
+        "stepper" => Some("UIStepper"),
         _ => None,
     };
     let open_pat = format!(r"<{}(\s[^>]*)?(/?)>", regex_lite::escape(tag));
@@ -1132,6 +1140,10 @@ pub(crate) fn replace_unsupported_sweetpad_view(xml: &str, tag: &str) -> String 
     }
     if tag == "webView" {
         out = strip_unsupported_sweetpad_design_tag(&out, "dataDetectorType");
+    } else if tag == "datePicker" {
+        for child in ["locale", "date", "minimumDate", "maximumDate", "calendar"] {
+            out = strip_unsupported_sweetpad_design_tag(&out, child);
+        }
     }
     out
 }
@@ -1213,6 +1225,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
                 || tag == "backgroundConfiguration"
                 || tag == "dataDetectorType"
                 || tag == "wkWebViewConfiguration"
+                || matches!(tag, "locale" | "date" | "minimumDate" | "maximumDate" | "calendar")
             {
                 let next = strip_unsupported_sweetpad_design_tag(cur, tag);
                 if next != *cur {
