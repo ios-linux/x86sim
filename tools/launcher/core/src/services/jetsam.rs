@@ -60,19 +60,19 @@ const BACKGROUND_CPU: &[&str] = &[
     // Keep `kbd` (foreground synchronous XPC typing responder), `diagnosticd` (blocks os_log senders
     // when stalled), and `assetsd` (foreground PHPicker asset-export XPC responder) at normal
     // SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
-    "mediaremoted", "iconservicesagent", "cloudd", "provjobd",
+    "mediaremoted", "iconservicesagent", "cloudd", "provjobd", "managedappdistr", "managedappdistributiond",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
-/// MachServices) plus `biomed` (background telemetry/biome indexing daemon that can spike to ~96% CPU during
-/// foreground app runs): paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once idle, because
-/// SCHED_IDLE alone still lets their worker threads steal sibling SMT threads, single-threaded darlingserver slots,
-/// and L1/L2/L3 cache on 2-core/4-thread hosts
+/// MachServices) plus background telemetry/wallet/provisioning daemons (`biomed`, `provjobd*`, `managedappdistr*`,
+/// `passd`, `financed`) that can spike to 74–109% CPU during foreground app runs: paused via SIGSTOP while a
+/// foreground app runs and resumed via SIGCONT once idle, because SCHED_IDLE alone still lets their worker threads
+/// steal sibling SMT threads, single-threaded darlingserver slots, and L1/L2/L3 cache on 2-core/4-thread hosts
 #[rustfmt::skip]
 const EXTRACTION_HELPERS: &[&str] = &[
     "STExtractionService", "STExtractionService.privileged", "STExtractionSer",
     "StreamingUnzipService", "StreamingUnzipService.privileged", "StreamingUnzipS",
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
-    "biomed",
+    "biomed", "passd", "financed", "provjobd", "managedappdistr", "managedappdistributiond",
 ];
 /// interactive foreground/compositor/typing daemons that must stay at SCHED_OTHER nice 0 alongside darlingserver & mtlvk
 #[rustfmt::skip]
@@ -583,12 +583,18 @@ pub fn name_of(exe: &str) -> &str {
 /// True when `exe` is a background asset-extraction or Siri/media housekeeping daemon to run at nice 19 / SCHED_IDLE.
 pub fn is_background_cpu(exe: &str) -> bool {
     let name = name_of(exe);
-    BACKGROUND_CPU.contains(&name) || name.starts_with("com.apple.siri.")
+    BACKGROUND_CPU.contains(&name)
+        || name.starts_with("com.apple.siri.")
+        || name.starts_with("provjobd")
+        || name.starts_with("managedappdistr")
 }
 
-/// True when `exe` is a private streaming-decompression XPC helper safe to SIGSTOP while a foreground app runs.
+/// True when `exe` is a private streaming-decompression XPC helper or background daemon safe to SIGSTOP while a foreground app runs.
 pub fn is_extraction_helper(exe: &str) -> bool {
-    EXTRACTION_HELPERS.contains(&name_of(exe))
+    let name = name_of(exe);
+    EXTRACTION_HELPERS.contains(&name)
+        || name.starts_with("provjobd")
+        || name.starts_with("managedappdistr")
 }
 
 /// True when `exe` is a secondary non-interactive daemon safe to run at SCHED_OTHER nice +N while a foreground app runs.
@@ -1321,6 +1327,16 @@ mod tests {
         // Pure background housekeeping daemons still get SCHED_IDLE without SIGSTOP.
         assert!(is_background_cpu("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
         assert!(!is_extraction_helper("/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted"));
+        for exe in [
+            "/usr/libexec/provjobd2204170",
+            "/usr/libexec/managedappdistr",
+            "/usr/libexec/managedappdistributiond",
+            "/System/Library/PrivateFrameworks/PassKitCore.framework/passd",
+            "/System/Library/PrivateFrameworks/FinanceDaemon.framework/financed",
+        ] {
+            assert!(is_background_cpu(exe), "expected background cpu match for {exe}");
+            assert!(is_extraction_helper(exe), "expected SIGSTOP pause match for {exe}");
+        }
     }
 
     #[test]

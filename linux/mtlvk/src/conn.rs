@@ -3698,6 +3698,28 @@ fn build_elision_pso_info(
     {
         return None;
     }
+    // Fixed-function `[[stage_in]]` vertex buffers appear in `rp.interface.slots` as
+    // `Window::Unbounded` because vertex count is only known at draw time, but they are
+    // already hashed with exact `[0 .. n_elems * stride)` bounds via `info.vertex_inputs`.
+    // Skip any slot that is purely a fixed-function vertex input (not pulled, and not also
+    // bound as a vertex shader `[[buffer(N)]]` argument) so multi-MB vertex ring buffers do
+    // not get double-hashed to EOF and blow `MAX_HASH_BYTES`.
+    let mut fixed_vb_only: HashSet<u32> = HashSet::new();
+    if rp.vertex_input.pulled.is_empty() && !rp.vertex_input.bindings.is_empty() {
+        if let Ok(refl) = desc.reflection(&Budget::default()) {
+            let vert_arg_bufs: HashSet<u32> = refl
+                .vertex_bindings()
+                .iter()
+                .filter(|b| b.is_argument() && b.binding_type() == BindingType::Buffer)
+                .map(|b| b.index())
+                .collect();
+            for vb in &rp.vertex_input.bindings {
+                if !vert_arg_bufs.contains(&vb.buffer_index) {
+                    fixed_vb_only.insert(vb.buffer_index);
+                }
+            }
+        }
+    }
     let mut info = ElisionPsoInfo {
         pso_gen,
         vert_bufs: Vec::new(),
@@ -3715,6 +3737,9 @@ fn build_elision_pso_info(
         let idx = slot.index as u8;
         match (slot.stage, slot.class) {
             (Stage::Vertex, SlotClass::Buffer) | (Stage::Fragment, SlotClass::Buffer) => {
+                if slot.stage == Stage::Vertex && fixed_vb_only.contains(&slot.index) {
+                    continue;
+                }
                 let (start, len) = match si {
                     SlotInterface::Buffer(bs) => {
                         if bs.access.write || bs.kind != BufferKind::Buffer {
@@ -4147,7 +4172,9 @@ pub struct State {
     pso_names: IdMap<Arc<str>>,
     rps_meta: IdMap<RpsMeta>,
     rps_has_stencil: IdMap<bool>,
+    rps_has_depth: IdMap<bool>,
     dss_uses_stencil: IdMap<bool>,
+    dss_uses_depth: IdMap<bool>,
     elision_pso: IdMap<ElisionPsoInfo>,
     tex_gen_state: RefCell<TexGenState>,
     pending_gpu_written_bufs: IdSet,
@@ -4156,6 +4183,10 @@ pub struct State {
     scratch_stencils_stripped: Cell<u64>,
     scratch_stencil_clears_elided: Cell<u64>,
     shadow_passes_copied: Cell<u64>,
+    /// Rejection histogram for external >=64x64 passes:
+    /// [0]=load_action, [1]=depth, [2]=stencil_store, [3]=no_pso,
+    /// [4]=buf_budget, [5]=ext_src, [6]=dirty_buf, [7]=other
+    elision_rej: [Cell<u64>; 8],
     skia_quad_logs: Cell<u32>,
     opaque_tex: RefCell<IdMap<TexAlphaState>>,
     empty_passes_elided: Cell<u64>,
@@ -4181,8 +4212,8 @@ pub struct State {
 }
 
 const MAX_TEX_POOL_SINGLE_BYTES: u64 = 16 << 20;
-const MAX_TEX_POOL_TOTAL_BYTES: u64 = 64 << 20;
-const MAX_TEX_POOL_ENTRIES: usize = 192;
+const MAX_TEX_POOL_TOTAL_BYTES: u64 = 96 << 20;
+const MAX_TEX_POOL_ENTRIES: usize = 384;
 
 const MAX_PASS_SHADOW_SLOTS: usize = 2;
 const MIN_PASS_SHADOW_DIM: u32 = 64;
@@ -4371,7 +4402,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4389,7 +4420,15 @@ impl State {
             self.empty_cbs_elided,
             self.scratch_stencils_stripped.get(),
             self.scratch_stencil_clears_elided.get(),
-            self.shadow_passes_copied.get()
+            self.shadow_passes_copied.get(),
+            self.elision_rej[0].get(),
+            self.elision_rej[1].get(),
+            self.elision_rej[2].get(),
+            self.elision_rej[3].get(),
+            self.elision_rej[4].get(),
+            self.elision_rej[5].get(),
+            self.elision_rej[6].get(),
+            self.elision_rej[7].get(),
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -4588,7 +4627,9 @@ impl State {
             pso_names: IdMap::default(),
             rps_meta: IdMap::default(),
             rps_has_stencil: IdMap::default(),
+            rps_has_depth: IdMap::default(),
             dss_uses_stencil: IdMap::default(),
+            dss_uses_depth: IdMap::default(),
             elision_pso: IdMap::default(),
             tex_gen_state: RefCell::new(TexGenState::default()),
             pending_gpu_written_bufs: IdSet::default(),
@@ -4597,6 +4638,7 @@ impl State {
             scratch_stencils_stripped: Cell::new(0),
             scratch_stencil_clears_elided: Cell::new(0),
             shadow_passes_copied: Cell::new(0),
+            elision_rej: std::array::from_fn(|_| Cell::new(0)),
             skia_quad_logs: Cell::new(0),
             opaque_tex: RefCell::new(IdMap::default()),
             empty_passes_elided: Cell::new(0),
@@ -5209,7 +5251,9 @@ impl State {
                     self.pso_names.remove(&id);
                     self.rps_meta.remove(&id);
                     self.rps_has_stencil.remove(&id);
+                    self.rps_has_depth.remove(&id);
                     self.dss_uses_stencil.remove(&id);
+                    self.dss_uses_depth.remove(&id);
                     self.elision_pso.remove(&id);
                     self.pending_gpu_written_bufs.remove(&id);
                     self.opaque_tex.borrow_mut().remove(&id);
@@ -6527,6 +6571,7 @@ impl State {
             }
         }
         self.rps_has_stencil.insert(id, desc.stencil_format.is_some());
+        self.rps_has_depth.insert(id, desc.depth_format.is_some());
         self.rps_meta.insert(id, meta);
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
@@ -6559,8 +6604,10 @@ impl State {
                         || s.depth_stencil_pass_operation != StencilOperation::Keep))
         };
         let uses_stencil = stencil_active(&d.front_face_stencil) || stencil_active(&d.back_face_stencil);
+        let uses_depth = d.depth_write_enabled || d.depth_compare_function != CompareFunction::Always;
         let s = self.device.new_depth_stencil_state(&d);
         self.dss_uses_stencil.insert(id, uses_stencil);
+        self.dss_uses_depth.insert(id, uses_depth);
         self.objs.insert(id, Obj::Dss(s));
         self.tex_gen_state.borrow_mut().on_obj_new(id);
         Ok(())
@@ -6904,32 +6951,39 @@ impl State {
         }
     }
 
-    /// Inv 155 Patch C1: inspects a scratch-only (`StoreAction::DontCare`, no depth) stencil
-    /// attachment before opening a render pass. When no draw in the pass uses stencil test or write:
-    /// - strips `pass.stencil_attachment` if every bound RPS also has `stencil_format == None`
-    ///   (100% Vulkan pipeline-format compatible), or
-    /// - downgrades `LoadAction::Clear -> DontCare` when any bound RPS declares a stencil format,
-    ///   eliminating unused stencil clear bandwidth without violating Vulkan attachment format rules.
-    /// Returns `true` conservatively if any draw may read or write stencil.
-    fn optimize_scratch_stencil(
+    /// Inv 155/156 Patch C1: inspects scratch-only (`StoreAction::DontCare`, no resolve) depth and
+    /// stencil attachments independently before opening a render pass. When no draw uses depth or
+    /// stencil test/write:
+    /// - strips the attachment if no bound RPS declares that attachment format (100% Vulkan legal),
+    /// - or downgrades `LoadAction::Clear -> DontCare` when any bound RPS declares the format,
+    ///   eliminating unused clear bandwidth without violating Vulkan attachment format rules.
+    /// Returns `(depth_used, stencil_used)` conservatively.
+    fn optimize_scratch_depth_stencil(
         &self,
         pass: &mut RenderPassDescriptor,
         cmds: &[(u32, &[u8])],
         pass_idx: usize,
         end_idx: usize,
-    ) -> bool {
-        if pass.stencil_attachment.texture.is_none() {
-            return false;
+    ) -> (bool, bool) {
+        let has_depth = pass.depth_attachment.texture.is_some();
+        let has_stencil = pass.stencil_attachment.texture.is_some();
+        if !has_depth && !has_stencil {
+            return (false, false);
         }
-        if pass.stencil_attachment.resolve_texture.is_some()
-            || pass.stencil_attachment.store_action != StoreAction::DontCare
-            || pass.depth_attachment.texture.is_some()
-        {
-            return true;
+        let depth_scratch = has_depth
+            && pass.depth_attachment.resolve_texture.is_none()
+            && pass.depth_attachment.store_action == StoreAction::DontCare;
+        let stencil_scratch = has_stencil
+            && pass.stencil_attachment.resolve_texture.is_none()
+            && pass.stencil_attachment.store_action == StoreAction::DontCare;
+        if !depth_scratch && !stencil_scratch {
+            return (has_depth, has_stencil);
         }
         let mut cur_dss: u64 = 0;
         let mut cur_rps: u64 = 0;
-        let mut any_dss_stencil = false;
+        let mut any_dss_depth = !depth_scratch && has_depth;
+        let mut any_rps_depth = false;
+        let mut any_dss_stencil = !stencil_scratch && has_stencil;
         let mut any_rps_stencil = false;
         for &(kind, body) in &cmds[pass_idx + 1..end_idx] {
             let mut c = Rd::new(body);
@@ -6937,27 +6991,34 @@ impl State {
                 C_RE_DSS => {
                     let id = c.u64();
                     if c.short {
-                        return true;
+                        return (has_depth, has_stencil);
                     }
                     cur_dss = id;
                 }
                 C_RE_PIPELINE => {
                     let id = c.u64();
                     if c.short {
+                        any_rps_depth = true;
                         any_rps_stencil = true;
                     } else {
                         cur_rps = id;
                     }
                 }
                 C_RE_DRAW | C_RE_DRAW_INDEXED | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => {
-                    if cur_dss != 0 && self.dss_uses_stencil.get(&cur_dss).copied().unwrap_or(true) {
+                    if depth_scratch && cur_dss != 0 && self.dss_uses_depth.get(&cur_dss).copied().unwrap_or(true) {
+                        any_dss_depth = true;
+                    }
+                    if depth_scratch && (cur_rps == 0 || self.rps_has_depth.get(&cur_rps).copied().unwrap_or(true)) {
+                        any_rps_depth = true;
+                    }
+                    if stencil_scratch && cur_dss != 0 && self.dss_uses_stencil.get(&cur_dss).copied().unwrap_or(true) {
                         any_dss_stencil = true;
                     }
-                    if cur_rps == 0 || self.rps_has_stencil.get(&cur_rps).copied().unwrap_or(true) {
+                    if stencil_scratch && (cur_rps == 0 || self.rps_has_stencil.get(&cur_rps).copied().unwrap_or(true)) {
                         any_rps_stencil = true;
                     }
-                    if any_dss_stencil {
-                        return true;
+                    if (!depth_scratch || any_dss_depth) && (!stencil_scratch || any_dss_stencil) {
+                        return (has_depth && any_dss_depth, has_stencil && any_dss_stencil);
                     }
                 }
                 C_RE_BUFFER
@@ -6977,19 +7038,32 @@ impl State {
                 | C_RE_STENCIL_REF
                 | C_RE_BLEND_COLOR
                 | C_RE_USE => {}
-                _ => return true,
+                _ => return (has_depth, has_stencil),
             }
         }
-        if !any_rps_stencil {
-            pass.stencil_attachment = Default::default();
-            self.scratch_stencils_stripped
-                .set(self.scratch_stencils_stripped.get() + 1);
-        } else if pass.stencil_attachment.load_action == LoadAction::Clear {
-            pass.stencil_attachment.load_action = LoadAction::DontCare;
-            self.scratch_stencil_clears_elided
-                .set(self.scratch_stencil_clears_elided.get() + 1);
+        if depth_scratch && !any_dss_depth {
+            if !any_rps_depth {
+                pass.depth_attachment = Default::default();
+                self.scratch_stencils_stripped
+                    .set(self.scratch_stencils_stripped.get() + 1);
+            } else if pass.depth_attachment.load_action == LoadAction::Clear {
+                pass.depth_attachment.load_action = LoadAction::DontCare;
+                self.scratch_stencil_clears_elided
+                    .set(self.scratch_stencil_clears_elided.get() + 1);
+            }
         }
-        false
+        if stencil_scratch && !any_dss_stencil {
+            if !any_rps_stencil {
+                pass.stencil_attachment = Default::default();
+                self.scratch_stencils_stripped
+                    .set(self.scratch_stencils_stripped.get() + 1);
+            } else if pass.stencil_attachment.load_action == LoadAction::Clear {
+                pass.stencil_attachment.load_action = LoadAction::DontCare;
+                self.scratch_stencil_clears_elided
+                    .set(self.scratch_stencil_clears_elided.get() + 1);
+            }
+        }
+        (has_depth && any_dss_depth, has_stencil && any_dss_stencil)
     }
 
     /// Inv 155 Patch C2: snapshots a freshly rendered external single-color framebuffer into a
@@ -7091,26 +7165,47 @@ impl State {
         pass_idx: usize,
         end_idx: usize,
         dirty_bufs: &IdSet,
+        depth_used_by_draws: bool,
         stencil_used_by_draws: bool,
     ) -> Option<SubpassElisionPlan> {
         const MAX_HASH_BYTES: usize = 64 * 1024;
+        let tg = self.tex_gen_state.borrow();
+        let dst_root = if ap.color0_id != 0 { tg.root_of(ap.color0_id) } else { 0 };
+        let is_external = dst_root != 0 && tg.external.contains(&dst_root);
+        let track_rej = is_external && ap.pass_w >= MIN_PASS_SHADOW_DIM && ap.pass_h >= MIN_PASS_SHADOW_DIM;
+        let rej = |bucket: usize| -> Option<SubpassElisionPlan> {
+            if track_rej {
+                self.elision_rej[bucket].set(self.elision_rej[bucket].get() + 1);
+            }
+            None
+        };
         let att0 = &pass.color_attachments[0];
+        let has_scratch_depth = pass.depth_attachment.texture.is_some();
+        if has_scratch_depth {
+            let da = &pass.depth_attachment;
+            let load_ok = da.load_action == LoadAction::Clear
+                || (!depth_used_by_draws && da.load_action == LoadAction::DontCare);
+            if da.resolve_texture.is_some() || da.store_action != StoreAction::DontCare || !load_ok {
+                return rej(1);
+            }
+        }
         let has_scratch_stencil = pass.stencil_attachment.texture.is_some();
         if has_scratch_stencil {
             let sa = &pass.stencil_attachment;
             let load_ok = sa.load_action == LoadAction::Clear
                 || (!stencil_used_by_draws && sa.load_action == LoadAction::DontCare);
             if sa.resolve_texture.is_some() || sa.store_action != StoreAction::DontCare || !load_ok {
-                return None;
+                return rej(2);
             }
+        }
+        if !matches!(att0.load_action, LoadAction::Clear | LoadAction::DontCare) {
+            return rej(0);
         }
         if att0.texture.is_none()
             || att0.resolve_texture.is_some()
             || att0.depth_plane != 0
-            || !matches!(att0.load_action, LoadAction::Clear | LoadAction::DontCare)
             || !matches!(att0.store_action, StoreAction::Store)
             || pass.color_attachments[1..].iter().any(|a| a.texture.is_some())
-            || pass.depth_attachment.texture.is_some()
             || pass.render_target_array_length > 1
             || pass.default_raster_sample_count > 1
             || ap.color0_id == 0
@@ -7118,11 +7213,8 @@ impl State {
             || ap.all_written_attachments.len() != 1
             || ap.all_written_attachments[0] != ap.color0_id
         {
-            return None;
+            return rej(7);
         }
-        let tg = self.tex_gen_state.borrow();
-        let dst_root = tg.root_of(ap.color0_id);
-        let is_external = tg.external.contains(&dst_root);
         let mut h = Hash128::new();
         let shadow_meta = if !is_external {
             if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate | Kind::TexShared, _)))
@@ -7137,9 +7229,11 @@ impl State {
             None
         } else {
             if att0.level != 0 || att0.slice != 0 {
-                return None;
+                return rej(7);
             }
-            let dst_tex = att0.texture.as_ref()?;
+            let Some(dst_tex) = att0.texture.as_ref() else {
+                return rej(7);
+            };
             let td = dst_tex.descriptor();
             if td.texture_type != TextureType::Type2D
                 || td.sample_count != 1
@@ -7150,7 +7244,7 @@ impl State {
                 || ap.pass_h < MIN_PASS_SHADOW_DIM
                 || tex_bytes(td) > MAX_PASS_SHADOW_BYTES
             {
-                return None;
+                return rej(7);
             }
             let fmt_raw = td.pixel_format.as_raw();
             h.write_u64(0x5348_4144_4f57_3031); // "SHADOW01"
@@ -7158,11 +7252,22 @@ impl State {
             Some(fmt_raw)
         };
         h.write_u64(((ap.pass_w as u64) << 32) | (ap.pass_h as u64));
+        if has_scratch_depth {
+            let d_load = match pass.depth_attachment.load_action {
+                LoadAction::Clear => 2u64,
+                LoadAction::DontCare => 0u64,
+                _ => return rej(1),
+            };
+            h.write_u64((1u64 << 48) | (d_load << 32));
+            h.write_u64(pass.depth_attachment.clear_depth.to_bits());
+        } else {
+            h.write_u64(0);
+        }
         h.write_u64(if has_scratch_stencil {
             let st_load = match pass.stencil_attachment.load_action {
                 LoadAction::Clear => 2u64,
                 LoadAction::DontCare => 0u64,
-                _ => return None,
+                _ => return rej(2),
             };
             (1u64 << 48) | (st_load << 32) | (pass.stencil_attachment.clear_stencil as u64)
         } else {
@@ -7198,7 +7303,9 @@ impl State {
                     if c.short {
                         return None;
                     }
-                    let info = self.elision_pso.get(&id)?;
+                    let Some(info) = self.elision_pso.get(&id) else {
+                        return rej(3);
+                    };
                     cur_rps = id;
                     h.write_u64(kind as u64);
                     h.write_u64(info.pso_gen);
@@ -7301,7 +7408,9 @@ impl State {
                 }
                 C_RE_DRAW | C_RE_DRAW_INDEXED => {
                     draw_count = draw_count.saturating_add(1);
-                    let info = self.elision_pso.get(&cur_rps)?;
+                    let Some(info) = self.elision_pso.get(&cur_rps) else {
+                        return rej(3);
+                    };
                     h.write_u64(kind as u64);
                     h.write_u64(info.pso_gen);
                     let (max_v, inst, base_inst): (u32, u32, u32) = if kind == C_RE_DRAW {
@@ -7328,9 +7437,11 @@ impl State {
                         };
                         let ib_len = (count as usize).checked_mul(idx_stride)?;
                         if ib_len > budget {
-                            return None;
+                            return rej(4);
                         }
-                        let ib_all = self.elision_buf_bytes(ib, off, dirty_bufs)?;
+                        let Some(ib_all) = self.elision_buf_bytes(ib, off, dirty_bufs) else {
+                            return rej(6);
+                        };
                         let ib_slice = ib_all.get(..ib_len)?;
                         budget -= ib_len;
                         h.write_u64(((p as u64) << 32) | (count as u64));
@@ -7365,7 +7476,9 @@ impl State {
                     };
 
                     for vi in &info.vertex_inputs {
-                        let bytes = self.elision_slot_bytes(vert_bufs[vi.index as usize], dirty_bufs)?;
+                        let Some(bytes) = self.elision_slot_bytes(vert_bufs[vi.index as usize], dirty_bufs) else {
+                            return rej(6);
+                        };
                         let n_elems: usize = match vi.step_function {
                             VertexStepFunction::PerVertex => max_v as usize,
                             VertexStepFunction::Constant => 1,
@@ -7373,11 +7486,11 @@ impl State {
                                 let total = (base_inst as u64).checked_add(inst as u64)?;
                                 usize::try_from(total.div_ceil(vi.step_rate as u64)).ok()?
                             }
-                            _ => return None,
+                            _ => return rej(7),
                         };
                         let n_bytes = n_elems.checked_mul(vi.stride as usize)?;
                         if n_bytes > budget {
-                            return None;
+                            return rej(4);
                         }
                         let slice = bytes.get(..n_bytes)?;
                         budget -= n_bytes;
@@ -7390,7 +7503,9 @@ impl State {
                         (0x300u64, &frag_bufs, &info.frag_bufs),
                     ] {
                         for bs in slots {
-                            let bytes = self.elision_slot_bytes(bufs[bs.index as usize], dirty_bufs)?;
+                            let Some(bytes) = self.elision_slot_bytes(bufs[bs.index as usize], dirty_bufs) else {
+                                return rej(6);
+                            };
                             let start = bs.start as usize;
                             let slice = match bs.len {
                                 Some(len) => {
@@ -7400,7 +7515,7 @@ impl State {
                                 None => bytes.get(start..)?,
                             };
                             if slice.len() > budget {
-                                return None;
+                                return rej(4);
                             }
                             budget -= slice.len();
                             h.write_u64(stage_tag | (bs.index as u64));
@@ -7422,7 +7537,7 @@ impl State {
                             } else {
                                 let root = tg.root_of(tid);
                                 if tg.external.contains(&root) {
-                                    return None;
+                                    return rej(5);
                                 }
                                 let g = tg.gen_of_root(root);
                                 if g == 0 {
@@ -7457,7 +7572,7 @@ impl State {
                         }
                     }
                 }
-                _ => return None,
+                _ => return rej(7),
             }
         }
         let digest = h.finish();
@@ -8605,10 +8720,13 @@ impl State {
                 } else {
                     None
                 };
-                let stencil_used_by_draws = if let Some(end_idx) = pass_end_idx {
-                    self.optimize_scratch_stencil(&mut pass, &cmds, cmd_idx, end_idx)
+                let (depth_used_by_draws, stencil_used_by_draws) = if let Some(end_idx) = pass_end_idx {
+                    self.optimize_scratch_depth_stencil(&mut pass, &cmds, cmd_idx, end_idx)
                 } else {
-                    pass.stencil_attachment.texture.is_some()
+                    (
+                        pass.depth_attachment.texture.is_some(),
+                        pass.stencil_attachment.texture.is_some(),
+                    )
                 };
                 if KNOBS.elide_unchanged_subpass && !render_debug {
                     if let Some(end_idx) = pass_end_idx {
@@ -8622,6 +8740,7 @@ impl State {
                             cmd_idx,
                             end_idx,
                             &cb_gpu_written_bufs,
+                            depth_used_by_draws,
                             stencil_used_by_draws,
                         ) {
                             match plan {
@@ -12966,15 +13085,21 @@ mod tests {
         s.cb_commit(2, 105, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
         assert_eq!(s.shadow_passes_copied.get(), 3);
 
-        // 6. Verify optimize_scratch_stencil: RPS with stencil format downgrades Clear->DontCare instead of stripping,
-        // and active stencil DSS preserves Clear fail-closed.
+        // 6. Verify optimize_scratch_depth_stencil: RPS with stencil format downgrades Clear->DontCare instead of stripping,
+        // and active stencil DSS preserves Clear fail-closed; combined depth+stencil works independently.
         let mut pass = RenderPassDescriptor::default();
+        pass.depth_attachment.texture = Some(s.tex(302).unwrap().clone());
+        pass.depth_attachment.load_action = LoadAction::Clear;
+        pass.depth_attachment.store_action = StoreAction::DontCare;
         pass.stencil_attachment.texture = Some(s.tex(302).unwrap().clone());
         pass.stencil_attachment.load_action = LoadAction::Clear;
         pass.stencil_attachment.store_action = StoreAction::DontCare;
         s.rps_has_stencil.insert(500, true);
+        s.rps_has_depth.insert(500, false);
         s.dss_uses_stencil.insert(600, false);
+        s.dss_uses_depth.insert(600, false);
         s.dss_uses_stencil.insert(601, true);
+        s.dss_uses_depth.insert(601, true);
         let mut rps_body = Wr::default();
         rps_body.u64(500);
         let mut dss_off = Wr::default();
@@ -12991,11 +13116,16 @@ mod tests {
             (C_RE_DRAW, &draw_body.0),
             (C_RE_END, &[]),
         ];
-        assert!(!s.optimize_scratch_stencil(&mut pass, &cmds_off, 0, 4));
+        assert_eq!(s.optimize_scratch_depth_stencil(&mut pass, &cmds_off, 0, 4), (false, false));
+        assert!(pass.depth_attachment.texture.is_none());
         assert!(pass.stencil_attachment.texture.is_some());
         assert_eq!(pass.stencil_attachment.load_action, LoadAction::DontCare);
+        assert_eq!(s.scratch_stencils_stripped.get(), 1);
         assert_eq!(s.scratch_stencil_clears_elided.get(), 1);
 
+        pass.depth_attachment.texture = Some(s.tex(302).unwrap().clone());
+        pass.depth_attachment.load_action = LoadAction::Clear;
+        pass.depth_attachment.store_action = StoreAction::DontCare;
         pass.stencil_attachment.load_action = LoadAction::Clear;
         let cmds_on: Vec<(u32, &[u8])> = vec![
             (C_RENDER_PASS, &[]),
@@ -13004,7 +13134,8 @@ mod tests {
             (C_RE_DRAW, &draw_body.0),
             (C_RE_END, &[]),
         ];
-        assert!(s.optimize_scratch_stencil(&mut pass, &cmds_on, 0, 4));
+        assert_eq!(s.optimize_scratch_depth_stencil(&mut pass, &cmds_on, 0, 4), (true, true));
+        assert_eq!(pass.depth_attachment.load_action, LoadAction::Clear);
         assert_eq!(pass.stencil_attachment.load_action, LoadAction::Clear);
     }
 
