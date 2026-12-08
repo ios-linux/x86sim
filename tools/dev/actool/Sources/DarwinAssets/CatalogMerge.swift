@@ -193,6 +193,9 @@ public enum CatalogMerge {
                 default: false
                 }
                 if matchesNative {
+                    if actual == .svg {
+                        CatalogMerge.normalizeSVGIntrinsicSize(at: fileURL)
+                    }
                     outImages.append(entry)
                     keptAnyFile = true
                     continue
@@ -207,6 +210,9 @@ public enum CatalogMerge {
                     }
                     let newURL = setDir.appendingPathComponent(newName)
                     try fm.moveItem(at: fileURL, to: newURL)
+                    if actual == .svg {
+                        CatalogMerge.normalizeSVGIntrinsicSize(at: newURL)
+                    }
                     var updated = entry
                     updated["filename"] = newName
                     outImages.append(updated)
@@ -486,5 +492,62 @@ public enum CatalogMerge {
             }
         }
         return false
+    }
+
+    /// Normalizes Android-authored / non-CSS root `<svg>` intrinsic sizing attributes on a staged
+    /// catalog copy so AssetKit can determine its intrinsic size, matching Apple's `actool`:
+    /// - Converts `dp` / `dip` / `sp` length suffixes on `width` and `height` to `px`.
+    /// - Synthesizes `viewBox="0 0 <vw> <vh>"` from `viewportWidth` / `viewportHeight` when `viewBox` is absent.
+    private static func normalizeSVGIntrinsicSize(at url: URL) {
+        guard var text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard let svgRe = try? NSRegularExpression(pattern: "<svg\\b[^>]*>", options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return
+        }
+        let fullNS = text as NSString
+        guard let match = svgRe.firstMatch(in: text, range: NSRange(location: 0, length: fullNS.length)),
+              let tagRange = Range(match.range, in: text) else {
+            return
+        }
+        let origTag = String(text[tagRange])
+        var tag = origTag
+
+        // 1. Convert Android dp/dip/sp units on width/height attributes to CSS px (1:1 pt/px).
+        if let unitRe = try? NSRegularExpression(
+            pattern: "(\\b(?:width|height)\\s*=\\s*[\"']\\s*[0-9]+(?:\\.[0-9]+)?)(?:dp|dip|sp)(\\s*[\"'])",
+            options: [.caseInsensitive]
+        ) {
+            let ns = tag as NSString
+            tag = unitRe.stringByReplacingMatches(
+                in: tag,
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: "$1px$2"
+            )
+        }
+
+        // 2. If viewBox is absent, synthesize it from viewportWidth / viewportHeight (Android VectorDrawable exports).
+        let hasViewBox = tag.range(of: "\\bviewBox\\s*=", options: [.regularExpression, .caseInsensitive]) != nil
+        if !hasViewBox {
+            func numericAttr(_ name: String) -> String? {
+                guard let re = try? NSRegularExpression(
+                    pattern: "\\b\(name)\\s*=\\s*[\"']\\s*([0-9]+(?:\\.[0-9]+)?)\\s*[\"']",
+                    options: [.caseInsensitive]
+                ) else { return nil }
+                let ns = tag as NSString
+                guard let m = re.firstMatch(in: tag, range: NSRange(location: 0, length: ns.length)),
+                      let r = Range(m.range(at: 1), in: tag) else { return nil }
+                return String(tag[r])
+            }
+            if let vw = numericAttr("viewportWidth"), let vh = numericAttr("viewportHeight"),
+               let vwNum = Double(vw), let vhNum = Double(vh), vwNum > 0, vhNum > 0 {
+                let insertIdx = tag.hasSuffix("/>")
+                    ? tag.index(tag.endIndex, offsetBy: -2)
+                    : tag.index(before: tag.endIndex)
+                tag.insert(contentsOf: " viewBox=\"0 0 \(vw) \(vh)\"", at: insertIdx)
+            }
+        }
+
+        guard tag != origTag else { return }
+        text.replaceSubrange(tagRange, with: tag)
+        try? Data(text.utf8).write(to: url)
     }
 }
