@@ -836,3 +836,45 @@ fn ibtool_compile_accepts_trailing_flags_and_storyboard_input() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn generic_gamma22_gray_and_variation_attr_normalizer() {
+    let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch" useAutolayout="YES">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner"/>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <view contentMode="scaleToFill" id="v-1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="100"/>
+            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+            <subviews>
+                <view contentMode="scaleToFill" id="v-2">
+                    <rect key="frame" x="0.0" y="0.0" width="100" height="100"/>
+                    <color key="backgroundColor" white="0.25" alpha="0.75" colorSpace="calibratedWhite"/>
+                </view>
+                <view contentMode="scaleToFill" id="v-3">
+                    <rect key="frame" x="100" y="0.0" width="100" height="100"/>
+                    <color key="backgroundColor" white="0.5" alpha="1" colorSpace="deviceWhite"/>
+                </view>
+            </subviews>
+            <color key="backgroundColor" white="0.0" alpha="0.89824493838028174" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
+        </view>
+    </objects>
+</document>"#;
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-gray-{}.xib", std::process::id()));
+    std::fs::write(&tmp, xib).unwrap();
+    let out = compile_xib(&ctx(None), tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    let raw = out.expect("genericGamma22GrayColorSpace and legacy white colors should compile natively");
+    let arch = Archive::parse(&raw).unwrap();
+    assert!(arch.objects.iter().enumerate().any(|(i, _)| arch.class_of(i) == "UIColor"));
+    assert!(arch.keys.iter().any(|k| k == "UIWhite"));
+    assert!(arch.keys.iter().any(|k| k == "NSWhite"));
+
+    let with_var = r#"<imageView id="iv1" image="base_icon"><variation key="heightClass=regular-widthClass=regular" image="ipad_icon" hidden="NO"/></imageView>"#;
+    let stripped = strip_unsupported_sweetpad_variation_attr(with_var, "image");
+    assert!(stripped.contains(r#"image="base_icon""#));
+    assert!(!stripped.contains(r#"image="ipad_icon""#));
+    assert!(stripped.contains(r#"hidden="NO""#));
+    assert!(super::super::xmltree::parse(stripped.as_bytes()).is_ok());
+}

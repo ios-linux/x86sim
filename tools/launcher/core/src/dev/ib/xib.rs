@@ -274,7 +274,33 @@ pub fn color_el(b: &mut B, el: Option<&El>, where_: &str, res: Option<&Res>) -> 
     if g("colorSpace") == Some("calibratedWhite") && g("customColorSpace").is_none() && g("white") == Some("1") && g("alpha") == Some("1") {
         return build_color(b, "whiteColor", where_, None);
     }
+    // General grayscale inline colors (`genericGamma22GrayColorSpace`, `genericWhite`, `deviceWhite`,
+    // and legacy `colorSpace="calibratedWhite"|"deviceWhite"` with arbitrary white/alpha values).
+    if g("white").is_some() {
+        let custom_gray_ok = g("colorSpace") == Some("custom")
+            && matches!(
+                g("customColorSpace"),
+                Some("genericGamma22GrayColorSpace" | "genericWhite" | "deviceWhite" | "sRGB" | "displayP3")
+            );
+        let legacy_gray_ok =
+            matches!(g("colorSpace"), Some("calibratedWhite" | "deviceWhite")) && g("customColorSpace").is_none();
+        if custom_gray_ok || legacy_gray_ok {
+            return gray_color(b, el, where_);
+        }
+    }
     refuse!("unsupported color element {} ({where_})", repr_dict(&el.attrs))
+}
+
+/// An inline grayscale color (`genericGamma22GrayColorSpace` / `deviceWhite` / legacy white spaces):
+/// encodes native UIKit `Spec::White(white, alpha)` (`UIColorComponentCount = 2`, `NSColorSpace = 4`).
+fn gray_color(b: &mut B, el: &El, where_: &str) -> R<usize> {
+    let w = pf(Some(attr(el, "white", where_)?))?;
+    let al = match el.get("alpha") {
+        Some(v) => pf(Some(v))?,
+        None => 1.0,
+    };
+    let c = b.new_obj("UIColor");
+    Ok(components(b, c, Spec::White(w, al)))
 }
 
 /// <color white= alpha= customColorSpace="calibratedWhite"> (Xcode 7-era documents): an RGB color with the white

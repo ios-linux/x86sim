@@ -947,6 +947,21 @@ pub(crate) fn strip_unsupported_sweetpad_design_tag(xml: &str, tag: &str) -> Str
     out
 }
 
+pub(crate) fn strip_unsupported_sweetpad_variation_attr(xml: &str, attr: &str) -> String {
+    let Ok(var_re) = regex_lite::Regex::new(r"<variation\b[^>]*>") else {
+        return xml.to_string();
+    };
+    let eattr = regex_lite::escape(attr);
+    let Ok(attr_re) = regex_lite::Regex::new(&format!(r#"\s+{eattr}="[^"]*""#)) else {
+        return xml.to_string();
+    };
+    var_re
+        .replace_all(xml, |caps: &regex_lite::Captures| {
+            attr_re.replace_all(&caps[0], "").into_owned()
+        })
+        .into_owned()
+}
+
 pub(crate) fn strip_unsupported_sweetpad_scene_object(xml: &str, tag: &str) -> String {
     let Ok(doc) = super::xmltree::parse(xml.as_bytes()) else {
         return xml.to_string();
@@ -1165,6 +1180,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let missing_sys_color_re = regex_lite::Regex::new(r"the system color ([A-Za-z0-9_]+) has no fallback in the document").ok()?;
     let unsupported_scene_obj_re = regex_lite::Regex::new(r"unsupported scene object <([A-Za-z0-9_]+)>").ok()?;
     let unsupported_view_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> isn't a view SweetPad's ibtool \w+ yet").ok()?;
+    let unsupported_variation_attr_re = regex_lite::Regex::new(r"unsupported variation attribute ([A-Za-z0-9_]+)").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -1224,6 +1240,14 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         for cap in unsupported_view_re.captures_iter(combined) {
             let tag = &cap[1];
             let next = replace_unsupported_sweetpad_view(cur, tag);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
+        for cap in unsupported_variation_attr_re.captures_iter(combined) {
+            let attr = &cap[1];
+            let next = strip_unsupported_sweetpad_variation_attr(cur, attr);
             if next != *cur {
                 *cur = next;
                 found_any = true;
