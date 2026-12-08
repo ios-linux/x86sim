@@ -60,7 +60,7 @@ const BACKGROUND_CPU: &[&str] = &[
     // Keep `kbd` (foreground synchronous XPC typing responder), `diagnosticd` (blocks os_log senders
     // when stalled), and `assetsd` (foreground PHPicker asset-export XPC responder) at normal
     // SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
-    "mediaremoted", "iconservicesagent", "cloudd",
+    "mediaremoted", "iconservicesagent", "cloudd", "provjobd",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
 /// MachServices) plus `biomed` (background telemetry/biome indexing daemon that can spike to ~96% CPU during
