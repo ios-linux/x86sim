@@ -324,6 +324,7 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
                 else if (name == "_os_unfair_recursive_lock_unlock") hk = HK::RecUnlock;
                 else if (name == "_os_unfair_recursive_lock_tryunlock4objc") hk = HK::RecTryUnlock4Objc;
                 else if (name == "__platform_memset") hk = HK::PlatformMemset;
+                else if (name == "__platform_strlen") hk = HK::PlatformStrlen;
                 if (hk != HK::None && n >= 2) {
                     inline_hook_register(fbase + at, fbase + at + (n - 2) * 4, hk);
                 }
