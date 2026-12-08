@@ -107,13 +107,14 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //   0x18 RSB on
 //   0x17 Swift scan steps found per runtime
 //   0x15 Speed 20: lock-free exclusive monitor
+//   0x51 Inv 162: 2-way FastDispatch + L0 refill fix, O(blocks) SaveChunk, inline __platform_strlen, guestlibc _mach_timebase_info
 //   0x50 Inv 161: inline _objc_opt_self and __platform_memset; ARC TLS spill & guestlibc _mach_msg_destroy/_pthread_equal
 //   0x4d PR #83: inline _objc_autorelease, _objc_opt_class, _objc_opt_isKindOfClass; AutoreleaseRV/RetainAutoreleaseRV fast-path refinements
 //   0x4c PR #81: inline x86-64 gheap (malloc/calloc/free/realloc/zone_*) + os_unfair_lock/recursive fast paths
 //   0x4b PR #79: inline pthread_mutex_lock/unlock/trylock, 32-bit _tlv_get_addr fix, _dispatch_once w0 replay
 //   0x4a PR #76: inline _objc_msgSendSuper2, _dispatch_once/_f, _tlv_get_addr; kFastRealloc, kFastZoneFromPtr, kFastZoneMallocOpt fix
 //   0x49 PR #74: inline x86-64 platform memmove/memcpy/bzero, msgSend nil PopRSBHint, voucher/malloc_opt fast paths
-constexpr u64 kCodegenVersion = 0x00000050ull;
+constexpr u64 kCodegenVersion = 0x00000051ull;
 // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
 // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
 // layout instead, see LoadPersistentCache).
@@ -604,9 +605,15 @@ void jitcache_set_shared(const std::shared_ptr<Dynarmic::A64::Jit::SharedCode> &
     pthread_sigmask(SIG_SETMASK, &all, &old);
     std::thread([] {
         g_non_darling_thread = true;
-        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
-        // Busy processes (SpringBoard, backboardd, Preferences) never stop translating entirely: "quiet" is under
-        // 500 new blocks per 10 s, and a save is forced every 120 s while the hot set keeps growing.
+        // Inv 162: do NOT set nice 19 here — SaveChunk acquires shared_mutex, so a nice 19 saver thread starved by CFS
+        // causes priority-inversion freezes in live interactive processes (e.g. InputUI during KBD bursts).
+        // Require genuine quiet (<50 new blocks/10s for 60s, or 300s periodic) unless explicit AOT training is active
+        // (X86SIM_A64_AOT_AUTOSAVE=1 keeps the aggressive 20s/120s cadence; exit always saves via jitcache_save_on_exit).
+        const char *a = getenv("X86SIM_A64_AOT_AUTOSAVE");
+        const bool training = a && atoi(a) == 1;
+        const u64 quiet_delta = training ? 500 : 50;
+        const int quiet_ticks = training ? 2 : 6;
+        const int periodic_ticks = training ? 12 : 30;
         u64 last = 0;
         int quiet = 0, since = 0;
         for (;;) {
@@ -614,13 +621,13 @@ void jitcache_set_shared(const std::shared_ptr<Dynarmic::A64::Jit::SharedCode> &
             auto sp = g_shared.lock();
             if (!sp) return;
             const u64 n = Dynarmic::A64::Jit::GetSharedStats(*sp).blocks;
-            quiet = n - last < 500 ? quiet + 1 : 0;
+            quiet = n - last < quiet_delta ? quiet + 1 : 0;
             last = n;
             since++;
-            if (quiet >= 2 || since >= 12) {
+            if (quiet >= quiet_ticks || since >= periodic_ticks) {
                 const u64 before = g_saved_blocks.load();
-                save_if_grown(*sp, quiet >= 2 ? "idle" : "periodic");
-                save_live(*sp, quiet >= 2 ? "idle" : "periodic");
+                save_if_grown(*sp, quiet >= quiet_ticks ? "idle" : "periodic");
+                save_live(*sp, quiet >= quiet_ticks ? "idle" : "periodic");
                 if (g_saved_blocks.load() != before) since = 0;
             }
         }

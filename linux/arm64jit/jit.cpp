@@ -1377,12 +1377,20 @@ void GuestThread::CallSVC(uint32_t swi) {
         // by (name, lr, caller's lr, x0 low bits for timer arms), the top 20 every 4096 calls
         static const char *th = getenv("X86SIM_A64_THUNK_HIST");
         if (th) {
+            static const std::vector<std::string> th_subs = [] {
+                std::vector<std::string> out;
+                for (std::string l = std::string(th) + ","; !l.empty();) {
+                    const size_t p = l.find(',');
+                    std::string sub = l.substr(0, p);
+                    l = l.substr(p + 1);
+                    if (!sub.empty()) out.push_back(std::move(sub));
+                }
+                return out;
+            }();
             const std::string &nm = g_thunks[swi].name;
             bool hit = false;
-            for (std::string l = std::string(th) + ","; !l.empty() && !hit;) {
-                const std::string sub = l.substr(0, l.find(','));
-                l = l.substr(l.find(',') + 1);
-                hit = !sub.empty() && nm.find(sub) != std::string::npos;
+            for (const auto &sub : th_subs) {
+                if (nm.find(sub) != std::string::npos) { hit = true; break; }
             }
             if (hit) {
                 static std::mutex hm;

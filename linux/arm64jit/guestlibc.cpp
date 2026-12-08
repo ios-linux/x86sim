@@ -112,6 +112,12 @@ static const uint32_t kMachMsgDestroy[] = {
 static const uint32_t kPthreadEqual[] = {
     0xeb01001fu, 0x1a9f17e0u, 0xd65f03c0u,
 };
+// Inv 162: _mach_timebase_info(_trap)(info): when timebase_apple() is on, write {125, 3} and return KERN_SUCCESS (0).
+// Matches handlers.cpp h_tb_info 1:1 without CallSVC or +0x4 dispatcher re-entry.
+//   cbz x0, +16; mov w8, #125; mov w9, #3; stp w8, w9, [x0]; mov w0, #0; ret
+static const uint32_t kMachTimebaseInfo[] = {
+    0xb4000080u, 0x52800fa8u, 0x52800069u, 0x29002408u, 0x52800000u, 0xd65f03c0u,
+};
 // PR #79: 3-word [nop, svc #0, ret] stubs for inline x86-64 pthread_mutex fast paths in dynarmic.
 // dynarmic covers [entry, entry+3] and falls back untouched to entry+4 (`svc #slow; ret`).
 static const uint32_t kPthreadMutexStub[] = {0xd503201fu, 0xd4000001u, 0xd65f03c0u};
@@ -143,6 +149,8 @@ static const GuestFn kFns[] = {
     {"_voucher_mach_msg_set", kKdebugZero, sizeof kKdebugZero / 4},
     {"_mach_msg_destroy", kMachMsgDestroy, sizeof kMachMsgDestroy / 4},
     {"_pthread_equal", kPthreadEqual, sizeof kPthreadEqual / 4},
+    {"_mach_timebase_info", kMachTimebaseInfo, sizeof kMachTimebaseInfo / 4},
+    {"_mach_timebase_info_trap", kMachTimebaseInfo, sizeof kMachTimebaseInfo / 4},
     {"_pthread_mutex_lock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_unlock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_trylock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
@@ -154,6 +162,7 @@ static const GuestFn *find(const std::string &n) {
     if (!on) return nullptr;
     static const bool locks = !(getenv("X86SIM_A64_GUEST_LOCKS") && atoi(getenv("X86SIM_A64_GUEST_LOCKS")) == 0);
     if (!locks && (n.rfind("_os_unfair_", 0) == 0 || n.rfind("_pthread_mutex_", 0) == 0)) return nullptr;
+    if (!timebase_apple() && (n == "_mach_timebase_info" || n == "_mach_timebase_info_trap")) return nullptr;
     for (const auto &f : kFns) if (n == f.name) return &f;
     return nullptr;
 }
