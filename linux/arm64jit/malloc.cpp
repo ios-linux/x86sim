@@ -86,8 +86,9 @@ void h_reallocarrayf(GuestThread &t, u32) {
 }
 void h_free(GuestThread &t, u32) { arm_fast(t); nfree((void *)t.x(0)); }
 void h_valloc(GuestThread &t, u32) { t.set_x(0, (u64)aligned(16384, t.x(0))); }
-void h_aligned_alloc(GuestThread &t, u32) { t.set_x(0, (u64)aligned(t.x(0), t.x(1))); }
+void h_aligned_alloc(GuestThread &t, u32) { arm_fast(t); t.set_x(0, (u64)aligned(t.x(0), t.x(1))); }
 void h_posix_memalign(GuestThread &t, u32) {  // (void **, align, size)
+    arm_fast(t);
     size_t a = t.x(1);
     if (a < 8 || (a & (a - 1))) { t.set_x(0, 22); return; }
     void *p = aligned(a, t.x(2));
@@ -114,7 +115,7 @@ void hz_valloc(GuestThread &t, u32) { FOREIGN(Z_VALLOC, t.x(0), t.x(1)); t.set_x
 void hz_realloc(GuestThread &t, u32) { arm_fast(t); FOREIGN(Z_REALLOC, t.x(0), t.x(1), t.x(2)); t.set_x(0, (u64)n.realloc((void *)t.x(1), t.x(2))); }
 void hz_free(GuestThread &t, u32) { arm_fast(t); FOREIGN(Z_FREE, t.x(0), t.x(1)); nfree((void *)t.x(1)); }
 void hz_size(GuestThread &t, u32) { FOREIGN(Z_SIZE, t.x(0), t.x(1)); t.set_x(0, n.size((void *)t.x(1))); }
-void hz_memalign(GuestThread &t, u32) { FOREIGN(Z_MEMALIGN, t.x(0), t.x(1), t.x(2)); t.set_x(0, (u64)aligned(t.x(1), t.x(2))); }
+void hz_memalign(GuestThread &t, u32) { arm_fast(t); FOREIGN(Z_MEMALIGN, t.x(0), t.x(1), t.x(2)); t.set_x(0, (u64)aligned(t.x(1), t.x(2))); }
 void hz_free_def(GuestThread &t, u32) { nfree((void *)t.x(1)); }
 void hz_claimed(GuestThread &t, u32) { t.set_x(0, n.size((void *)t.x(1)) != 0); }
 void hz_zero(GuestThread &t, u32) { t.set_x(0, 0); }
@@ -415,6 +416,11 @@ void native_malloc_install(GuestThread &t) {
         0xeb10017fu, 0x540000e2u, 0xf940f52cu, 0x386b698du, 0x3400008du, 0xf941012au, 0xf9400140u, 0xd65f03c0u,
         0xd4000001u, 0xd65f03c0u,
     };
+    // Inv 155: minimal 3-word ARM64 fallback stub (nop; svc #0; ret) for x86-64 inline hooks
+    // (AlignedAlloc, PosixMemalign, ZoneMemalign) so slow_pc points cleanly to `svc #idx; ret`.
+    static const uint32_t kFastSlowStub[] = {
+        0xd503201fu, 0xd4000001u, 0xd65f03c0u,
+    };
     int fast = 0;
     auto fast_code = [&](Handler h) -> std::pair<const uint32_t *, size_t> {
         if (!g_fast_malloc) return {nullptr, 0};
@@ -426,7 +432,10 @@ void native_malloc_install(GuestThread &t) {
         if (h == hz_malloc || h == hz_type_malloc) return {kFastZoneMalloc, sizeof kFastZoneMalloc / 4};
         if (h == hz_calloc || h == hz_type_calloc) return {kFastZoneCalloc, sizeof kFastZoneCalloc / 4};
         if (h == hz_realloc || h == hz_type_realloc) return {kFastZoneRealloc, sizeof kFastZoneRealloc / 4};
-        if (h == hz_type_malloc_opt || h == hz_malloc_opt) return {kFastZoneMallocOpt, sizeof kFastZoneMallocOpt / 4};
+        if (h == hz_type_malloc_opt || h == hz_malloc_opt || h == hz_malloc_opt_np) return {kFastZoneMallocOpt, sizeof kFastZoneMallocOpt / 4};
+        if (h == h_aligned_alloc || h == ht_aligned_alloc || h == h_posix_memalign || h == ht_posix_memalign || h == hz_memalign || h == hz_type_memalign) {
+            return {kFastSlowStub, sizeof kFastSlowStub / 4};
+        }
         if (h == h_default_zone) return {kFastDefaultZone, sizeof kFastDefaultZone / 4};
         if (h == h_zone_from_ptr) return {kFastZoneFromPtr, sizeof kFastZoneFromPtr / 4};
         if (h == h_good_size) return {kFastGoodSize, sizeof kFastGoodSize / 4};
@@ -444,7 +453,10 @@ void native_malloc_install(GuestThread &t) {
         if (h == hz_malloc || h == hz_type_malloc) return HK::ZoneMalloc;
         if (h == hz_calloc || h == hz_type_calloc) return HK::ZoneCalloc;
         if (h == hz_realloc || h == hz_type_realloc) return HK::ZoneRealloc;
-        if (h == hz_type_malloc_opt || h == hz_malloc_opt) return HK::ZoneMallocOpt;
+        if (h == hz_type_malloc_opt || h == hz_malloc_opt || h == hz_malloc_opt_np) return HK::ZoneMallocOpt;
+        if (h == h_aligned_alloc || h == ht_aligned_alloc) return HK::AlignedAlloc;
+        if (h == h_posix_memalign || h == ht_posix_memalign) return HK::PosixMemalign;
+        if (h == hz_memalign || h == hz_type_memalign) return HK::ZoneMemalign;
         if (h == h_default_zone) return HK::DefaultZone;
         if (h == h_zone_from_ptr) return HK::ZoneFromPtr;
         if (h == h_good_size) return HK::GoodSize;
