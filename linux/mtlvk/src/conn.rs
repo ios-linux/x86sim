@@ -1150,6 +1150,10 @@ struct RpsMeta {
     uv_matrix_is_float4: bool,
     /// True iff `MTLVK_QUAD_DIAG=1` and this is a QuartzCore `fixed_vert_lpf_*` PSO.
     fixed_lpf_diag: bool,
+    /// True iff the verified 1-tex fragment shader contains an unpremul/repremul roundtrip
+    /// `((s.rgb / max(s.a, eps)) * s.a, s.a)` with `0 < eps <= 1.0`, which is bit-exact identity
+    /// strictly on pixels with `s.a == 1.0` (`Opaque` or strictly outside `OpaqueWithHole`'s hole).
+    opaque_only_sample: bool,
 }
 
 fn classify_rps_meta_parts(
@@ -1254,6 +1258,7 @@ fn classify_rps_meta_parts(
         vfx_pos_stride48: false,
         uv_matrix_is_float4: false,
         fixed_lpf_diag: false,
+        opaque_only_sample: false,
     }
 }
 
@@ -1798,6 +1803,8 @@ struct SpirvView<'a> {
     vars: HashMap<u32, u32>, // var_id -> storage_class
     struct_types: HashSet<u32>,
     vec_len: HashMap<u32, u32>, // OpTypeVector result_id -> component_count
+    f32_types: HashSet<u32>,
+    f32_consts: HashMap<u32, f32>,
     defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
     stores: Vec<(u32, u32)>, // (ptr_id, val_id)
     fn_var_stores: HashMap<u32, Vec<u32>>,
@@ -1812,8 +1819,10 @@ impl<'a> SpirvView<'a> {
     const MAGIC: u32 = 0x0723_0203;
     const OP_EXT_INST_IMPORT: u16 = 11;
     const OP_EXT_INST: u16 = 12;
+    const OP_TYPE_FLOAT: u16 = 22;
     const OP_TYPE_VECTOR: u16 = 23;
     const OP_TYPE_STRUCT: u16 = 30;
+    const OP_CONSTANT: u16 = 43;
     const OP_FUNCTION: u16 = 54;
     const OP_FUNCTION_END: u16 = 56;
     const OP_FUNCTION_CALL: u16 = 57;
@@ -1833,6 +1842,7 @@ impl<'a> SpirvView<'a> {
     const OP_FCONVERT: u16 = 115;
     const OP_QUANTIZE_TO_F16: u16 = 116;
     const OP_FMUL: u16 = 133;
+    const OP_FDIV: u16 = 136;
     const OP_DEMOTE_TO_HELPER: u16 = 238;
     const OP_PHI: u16 = 245;
     const OP_LABEL: u16 = 248;
@@ -1840,8 +1850,10 @@ impl<'a> SpirvView<'a> {
     const OP_RETURN: u16 = 253;
     const OP_TERMINATE_INVOCATION: u16 = 4416;
 
+    const GLSL_FMAX: u32 = 40;
     const GLSL_PACK_HALF_2X16: u32 = 55;
     const GLSL_UNPACK_HALF_2X16: u32 = 62;
+    const GLSL_NMAX: u32 = 80;
 
     const SC_INPUT: u32 = 1;
     const SC_OUTPUT: u32 = 3;
@@ -1870,6 +1882,8 @@ impl<'a> SpirvView<'a> {
             vars: HashMap::new(),
             struct_types: HashSet::new(),
             vec_len: HashMap::new(),
+            f32_types: HashSet::new(),
+            f32_consts: HashMap::new(),
             defs: HashMap::new(),
             stores: Vec::new(),
             fn_var_stores: HashMap::new(),
@@ -1897,11 +1911,17 @@ impl<'a> SpirvView<'a> {
                         view.ext_inst_glsl = Some(inst[1]);
                     }
                 }
+                Self::OP_TYPE_FLOAT if wc >= 3 && inst[2] == 32 => {
+                    view.f32_types.insert(inst[1]);
+                }
                 Self::OP_TYPE_VECTOR if wc >= 4 => {
                     view.vec_len.insert(inst[1], inst[3]);
                 }
                 Self::OP_TYPE_STRUCT if wc >= 2 => {
                     view.struct_types.insert(inst[1]);
+                }
+                Self::OP_CONSTANT if wc == 4 && view.f32_types.contains(&inst[1]) => {
+                    view.f32_consts.insert(inst[2], f32::from_bits(inst[3]));
                 }
                 Self::OP_DECORATE if wc >= 4 && inst[2] == Self::DEC_LOCATION => {
                     view.locations.insert(inst[1], inst[3]);
@@ -1973,6 +1993,7 @@ impl<'a> SpirvView<'a> {
                             | Self::OP_FCONVERT
                             | Self::OP_QUANTIZE_TO_F16
                             | Self::OP_FMUL
+                            | Self::OP_FDIV
                             | Self::OP_PHI
                     ) && wc >= 3
                     {
@@ -2363,14 +2384,178 @@ impl<'a> SpirvView<'a> {
         res
     }
 
-    /// Returns `true` iff `id` traces strictly through identity wrappers, `OpPhi`, and untainted
-    /// `SC_FUNCTION` structurizer variables directly to `OpImageSample*` / `OpImageFetch`.
-    /// Rejects swizzles (`.aaaa`), `a=1.0` inserts, premultiply, sRGB curves, and loop accumulators.
-    fn trace_pure_sample(&self, id: u32, in_stack: &mut IdSet) -> bool {
-        self.trace_pure_sample_rec(id, in_stack, 0)
+    /// Investigation 158: recognizes CoreAnimation's LPF unpremultiply -> no-op -> repremultiply
+    /// roundtrip emitted on `fixed_frag_lpf_cpf` branch 2:
+    ///   `vec4((s.rgb / NMax|FMax(s.a, eps)) * s.a, s.a)` with finite `0 < eps <= 1.0`.
+    /// For every pixel with `s.a == 1.0` (`Opaque` or strictly outside an `OpaqueWithHole` hole),
+    /// `max(1.0, eps) == 1.0`, so `(s.rgb / 1.0) * 1.0 == s.rgb` is a bit-for-bit IEEE-754 identity.
+    /// Callers MUST set `opaque_only_sample = true` so non-opaque pixels always run the real shader.
+    fn peel_opaque_repremul(&self, id: u32) -> Option<u32> {
+        let id = self.peel_identity(id);
+        // Step 1: `vec4(rgb_pad.rgb, s.a)` via `OpVectorShuffle(rgb_pad, s_a, [0, 1, 2, 7])`.
+        let &(Self::OP_VECTOR_SHUFFLE, inst) = self.defs.get(&id)? else {
+            return None;
+        };
+        if inst.len() != 9
+            || inst[5..9] != [0, 1, 2, 7]
+            || self.id_vec_len(inst[3]) != Some(4)
+            || self.id_vec_len(inst[4]) != Some(4)
+        {
+            return None;
+        }
+        let s_base = self.peel_identity(inst[4]);
+
+        // Step 2: `rgb_pad` pads vec3 `rgb_mul` to vec4 via `OpVectorShuffle(rgb_mul, _, [0, 1, 2, _])`.
+        let rgb_pad = self.peel_identity(inst[3]);
+        let &(Self::OP_VECTOR_SHUFFLE, pad_inst) = self.defs.get(&rgb_pad)? else {
+            return None;
+        };
+        if pad_inst.len() != 9
+            || pad_inst[5..8] != [0, 1, 2]
+            || self.id_vec_len(pad_inst[3]) != Some(3)
+        {
+            return None;
+        }
+
+        // Step 3: `rgb_mul` is `OpFMul(unpremul_rgb, alpha_vec3)` (vec3, commutative).
+        let rgb_mul = self.peel_identity(pad_inst[3]);
+        let &(Self::OP_FMUL, mul_inst) = self.defs.get(&rgb_mul)? else {
+            return None;
+        };
+        if mul_inst.len() != 5 || self.id_vec_len(rgb_mul) != Some(3) {
+            return None;
+        }
+        let is_vec3_alpha_splat = |v: u32| -> bool {
+            let v = self.peel_identity(v);
+            match self.defs.get(&v) {
+                Some(&(Self::OP_VECTOR_SHUFFLE, si))
+                    if si.len() == 8
+                        && self.id_vec_len(si[3]) == Some(4)
+                        && si[5..8] == [3, 3, 3] =>
+                {
+                    self.peel_identity(si[3]) == s_base
+                }
+                Some(&(Self::OP_COMPOSITE_CONSTRUCT, ci)) if ci.len() == 6 => {
+                    ci[3..6].iter().all(|&c| {
+                        let c = self.peel_scalar_identity(c);
+                        matches!(
+                            self.defs.get(&c),
+                            Some(&(Self::OP_COMPOSITE_EXTRACT, ei))
+                                if ei.len() == 5
+                                    && ei[4] == 3
+                                    && self.peel_identity(ei[3]) == s_base
+                        )
+                    })
+                }
+                _ => false,
+            }
+        };
+        let extract_rgb3 = |v: u32| -> Option<u32> {
+            let v = self.peel_identity(v);
+            let &(Self::OP_VECTOR_SHUFFLE, si) = self.defs.get(&v)? else {
+                return None;
+            };
+            (si.len() == 8
+                && self.id_vec_len(si[3]) == Some(4)
+                && si[5..8] == [0, 1, 2])
+            .then_some(self.peel_identity(si[3]))
+        };
+        let div_id = if is_vec3_alpha_splat(mul_inst[4]) {
+            extract_rgb3(mul_inst[3])?
+        } else if is_vec3_alpha_splat(mul_inst[3]) {
+            extract_rgb3(mul_inst[4])?
+        } else {
+            return None;
+        };
+
+        // Step 4: `div_id` is `OpFDiv(s, vec4(clamped_a))` (vec4).
+        let &(Self::OP_FDIV, div_inst) = self.defs.get(&div_id)? else {
+            return None;
+        };
+        if div_inst.len() != 5
+            || self.id_vec_len(div_id) != Some(4)
+            || self.peel_identity(div_inst[3]) != s_base
+        {
+            return None;
+        }
+        let den = self.peel_identity(div_inst[4]);
+        let clamped_a = match self.defs.get(&den) {
+            Some(&(Self::OP_VECTOR_SHUFFLE, si))
+                if si.len() == 9
+                    && self.id_vec_len(si[3]) == Some(4)
+                    && si[5..9] == [0, 0, 0, 0] =>
+            {
+                let ins = self.peel_identity(si[3]);
+                let &(Self::OP_COMPOSITE_INSERT, ii) = self.defs.get(&ins)? else {
+                    return None;
+                };
+                if ii.len() != 6 || ii[5] != 0 {
+                    return None;
+                }
+                self.peel_scalar_identity(ii[3])
+            }
+            Some(&(Self::OP_COMPOSITE_CONSTRUCT, ci)) if ci.len() == 7 => {
+                let c0 = self.peel_scalar_identity(ci[3]);
+                if ci[4..7].iter().all(|&c| self.peel_scalar_identity(c) == c0) {
+                    c0
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+
+        // Step 5: `clamped_a` is `GLSL.{NMax,FMax}(s.a, eps)` with finite `0 < eps <= 1.0`.
+        let &(Self::OP_EXT_INST, ext_inst) = self.defs.get(&clamped_a)? else {
+            return None;
+        };
+        if ext_inst.len() != 7
+            || self.ext_inst_glsl != Some(ext_inst[3])
+            || !matches!(ext_inst[4], Self::GLSL_NMAX | Self::GLSL_FMAX)
+        {
+            return None;
+        }
+        let is_scalar_alpha = |sid: u32| -> bool {
+            let sid = self.peel_scalar_identity(sid);
+            matches!(
+                self.defs.get(&sid),
+                Some(&(Self::OP_COMPOSITE_EXTRACT, ei))
+                    if ei.len() == 5
+                        && ei[4] == 3
+                        && self.peel_identity(ei[3]) == s_base
+            )
+        };
+        let is_valid_eps = |cid: u32| -> bool {
+            let cid = self.peel_scalar_identity(cid);
+            self.f32_consts
+                .get(&cid)
+                .is_some_and(|&v| v.is_finite() && v > 0.0 && v <= 1.0)
+        };
+        if (is_scalar_alpha(ext_inst[5]) && is_valid_eps(ext_inst[6]))
+            || (is_scalar_alpha(ext_inst[6]) && is_valid_eps(ext_inst[5]))
+        {
+            Some(s_base)
+        } else {
+            None
+        }
     }
 
-    fn trace_pure_sample_rec(&self, id: u32, in_stack: &mut IdSet, depth: u8) -> bool {
+    /// Returns `true` iff `id` traces strictly through identity wrappers, `OpPhi`, untainted
+    /// `SC_FUNCTION` structurizer variables, or opaque-exact `(s.rgb / max(s.a, eps)) * s.a`
+    /// repremultiply roundtrips directly to `OpImageSample*` / `OpImageFetch`.
+    /// Sets `*used_opaque_repremul = true` if any branch relied on `peel_opaque_repremul`.
+    /// Rejects swizzles (`.aaaa`), `a=1.0` inserts, premultiply, sRGB curves, and loop accumulators.
+    fn trace_pure_sample(&self, id: u32, in_stack: &mut IdSet, used_opaque_repremul: &mut bool) -> bool {
+        self.trace_pure_sample_rec(id, in_stack, 0, used_opaque_repremul)
+    }
+
+    fn trace_pure_sample_rec(
+        &self,
+        id: u32,
+        in_stack: &mut IdSet,
+        depth: u8,
+        used_opaque_repremul: &mut bool,
+    ) -> bool {
         if depth > 24 {
             return false;
         }
@@ -2387,7 +2572,8 @@ impl<'a> SpirvView<'a> {
             )) => true,
             Some(&(Self::OP_LOAD, inst)) if inst.len() >= 4 => {
                 if let Some(vals) = self.untainted_fn_stores(inst[3]) {
-                    vals.iter().all(|&sv| self.trace_pure_sample_rec(sv, in_stack, depth + 1))
+                    vals.iter()
+                        .all(|&sv| self.trace_pure_sample_rec(sv, in_stack, depth + 1, used_opaque_repremul))
                 } else {
                     false
                 }
@@ -2396,7 +2582,7 @@ impl<'a> SpirvView<'a> {
                 let mut i = 3usize;
                 let mut all_ok = true;
                 while i + 1 < inst.len() {
-                    if !self.trace_pure_sample_rec(inst[i], in_stack, depth + 1) {
+                    if !self.trace_pure_sample_rec(inst[i], in_stack, depth + 1, used_opaque_repremul) {
                         all_ok = false;
                         break;
                     }
@@ -2404,7 +2590,19 @@ impl<'a> SpirvView<'a> {
                 }
                 all_ok
             }
-            _ => false,
+            _ => {
+                if let Some(s_base) = self.peel_opaque_repremul(id) {
+                    let mut inner_repremul = true;
+                    if self.trace_pure_sample_rec(s_base, in_stack, depth + 1, &mut inner_repremul) {
+                        *used_opaque_repremul = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
         };
         in_stack.remove(&(id as u64));
         ok
@@ -2479,12 +2677,13 @@ fn verify_fixed_lpf_spirv_solid(
 /// `Output Location(0) = sample(Tex3) * in_color` (or `sample(Tex3)` alone), where `in_color`
 /// comes unmodified from vertex `Input Location(color_attr_loc)` (`Half4@32` in `rp.vertex_input`)
 /// and `sample(Tex3)` has zero post-sample swizzles (`.aaaa`), force-opaque (`a=1.0`), premultiply,
-/// or transfer-curve ops.
+/// or transfer-curve ops. Returns `Ok(opaque_only_sample)` where `true` indicates a branch relied
+/// on `peel_opaque_repremul` (bit-exact only for `src.a == 1.0`).
 fn verify_fixed_lpf_spirv_tex1(
     vert_words: &[u32],
     frag_words: &[u32],
     color_attr_loc: Option<u32>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
     if frag.has_forbidden_op || frag.return_count == 0 {
         return Err(format!(
@@ -2497,7 +2696,8 @@ fn verify_fixed_lpf_spirv_tex1(
         .ok_or_else(|| "frag tex1 missing unique Output Location(0) store".to_string())?;
     let peeled = frag.peel_identity(out0);
     let mut visited = IdSet::default();
-    let color_loc: Option<u32> = if frag.trace_pure_sample(peeled, &mut visited) {
+    let mut opaque_only_sample = false;
+    let color_loc: Option<u32> = if frag.trace_pure_sample(peeled, &mut visited, &mut opaque_only_sample) {
         None
     } else if let Some(&(SpirvView::OP_FMUL, inst)) = frag.defs.get(&peeled) {
         if inst.len() < 5 {
@@ -2506,12 +2706,16 @@ fn verify_fixed_lpf_spirv_tex1(
         let (a, b) = (inst[3], inst[4]);
         let mut va = IdSet::default();
         let mut vb = IdSet::default();
-        if frag.trace_pure_sample(a, &mut va) {
+        let mut ra = false;
+        let mut rb = false;
+        if frag.trace_pure_sample(a, &mut va, &mut ra) {
+            opaque_only_sample |= ra;
             Some(
                 frag.trace_input_location(b)
                     .ok_or_else(|| "frag tex1 OpFMul rhs is not unmodified Input".to_string())?,
             )
-        } else if frag.trace_pure_sample(b, &mut vb) {
+        } else if frag.trace_pure_sample(b, &mut vb, &mut rb) {
+            opaque_only_sample |= rb;
             Some(
                 frag.trace_input_location(a)
                     .ok_or_else(|| "frag tex1 OpFMul lhs is not unmodified Input".to_string())?,
@@ -2552,9 +2756,13 @@ fn verify_fixed_lpf_spirv_tex1(
             };
             let mut va = IdSet::default();
             let mut vb = IdSet::default();
-            let (s_id, c_id) = if frag.trace_pure_sample(ea, &mut va) && frag.trace_input_location(eb).is_some() {
+            let mut ra = false;
+            let mut rb = false;
+            let (s_id, c_id) = if frag.trace_pure_sample(ea, &mut va, &mut ra) && frag.trace_input_location(eb).is_some() {
+                opaque_only_sample |= ra;
                 (ea, eb)
-            } else if frag.trace_pure_sample(eb, &mut vb) && frag.trace_input_location(ea).is_some() {
+            } else if frag.trace_pure_sample(eb, &mut vb, &mut rb) && frag.trace_input_location(ea).is_some() {
+                opaque_only_sample |= rb;
                 (eb, ea)
             } else {
                 return Err(format!("frag tex1 lane {lane} not pure sample * Input"));
@@ -2592,17 +2800,17 @@ fn verify_fixed_lpf_spirv_tex1(
             ));
         }
     }
-    Ok(())
+    Ok(opaque_only_sample)
 }
 
 /// Investigation 147: classifies and mathematically verifies QuartzCore
 /// `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` PSOs at `rps_new` via live `PipelineInterface` +
-/// post-DCE SPIR-V 1.5 SSA dataflow proof. Returns `(QuadFastKind, frag_buf2_used)`.
+/// post-DCE SPIR-V 1.5 SSA dataflow proof. Returns `(QuadFastKind, frag_buf2_used, opaque_only_sample)`.
 fn verify_fixed_lpf_quad_rps(
     desc: &RenderPipelineDescriptor,
     translator: &metal2vulkan::device::Device,
     blend: RpsBlendKind,
-) -> Result<(QuadFastKind, bool), String> {
+) -> Result<(QuadFastKind, bool, bool), String> {
     if !matches!(blend, RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver) {
         return Err(format!("unsupported blend {blend:?}"));
     }
@@ -2729,12 +2937,12 @@ fn verify_fixed_lpf_quad_rps(
         let expected_color_loc = color_attr_loc
             .ok_or_else(|| "missing Vulkan vertex attribute for solid attr[3] (Half4@32)".to_string())?;
         verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv, expected_color_loc)?;
-        return Ok((QuadFastKind::VfxXc, false));
+        return Ok((QuadFastKind::VfxXc, false, false));
     }
     if frag_slot_count == 3 && has_vbuf3_16 && has_fbuf2_4 && has_ftex3 && has_fsam0 {
         check_attr(1, VertexFormat::Float2, 16)?;
-        verify_fixed_lpf_spirv_tex1(&vstage.spirv, &fstage.spirv, color_attr_loc)?;
-        return Ok((QuadFastKind::TimgXcIsrc, true));
+        let opaque_only_sample = verify_fixed_lpf_spirv_tex1(&vstage.spirv, &fstage.spirv, color_attr_loc)?;
+        return Ok((QuadFastKind::TimgXcIsrc, true, opaque_only_sample));
     }
     Err(format!(
         "slot mismatch: frag_slots={frag_slot_count} v3={has_vbuf3_16} f2={has_fbuf2_4} t3={has_ftex3} s0={has_fsam0}"
@@ -3437,6 +3645,13 @@ struct QuadBlitPlan {
     /// True iff this draw is a `NonOpaque` `PremulSrcOver` quad eligible ONLY for direct CPU SIMD
     /// blending on quiescent in-place linear `BrokerPlane`s (never Vulkan `copy_from_texture`).
     cpu_premul_only: bool,
+    /// True iff the PSO's fragment shader is bit-exact identity ONLY for `src.a == 1.0` pixels
+    /// (`peel_opaque_repremul`), so any `hole_dst` MUST execute the real Vulkan shader (never CPU
+    /// premul) and `NonOpaque` draws are never bypassed.
+    opaque_only_sample: bool,
+    /// True iff `meta.blend == RpsBlendKind::PremulSrcOver` (preserves `prior_pass_alpha == Opaque`
+    /// across a scissored `hole_dst` draw; `OpaqueOverwrite` can replace `dst.a` with `src.a < 1.0`).
+    preserves_prior_opaque: bool,
 }
 
 fn cpu_premul_format_supported(pf: PixelFormat) -> bool {
@@ -6561,15 +6776,16 @@ impl State {
             {
                 static FIXED_LPF_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 match verify_fixed_lpf_quad_rps(&desc, self.device.translator(), meta.blend) {
-                    Ok((qk, frag_buf2_used)) => {
+                    Ok((qk, frag_buf2_used, opaque_only_sample)) => {
                         meta.quad_kind = qk;
                         meta.frag_buf1 = QuadFragBufCheck::Unused;
                         meta.frag_buf2_used = frag_buf2_used;
                         meta.vfx_pos_stride48 = true;
                         meta.uv_matrix_is_float4 = true;
+                        meta.opaque_only_sample = opaque_only_sample;
                         if FIXED_LPF_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
                             eprintln!(
-                                "mtlvk: fixed_lpf quad_fast verified conn{} pso={:#x} ({names}): kind={qk:?} blend={:?} frag_buf2_used={frag_buf2_used}",
+                                "mtlvk: fixed_lpf quad_fast verified conn{} pso={:#x} ({names}): kind={qk:?} blend={:?} frag_buf2_used={frag_buf2_used} opaque_only_sample={opaque_only_sample}",
                                 self.conn, id, meta.blend
                             );
                         }
@@ -8105,6 +8321,9 @@ impl State {
     /// `BrokerPlane` memory (AVX2/scalar bit-exact `PremulSrcOver` and/or `memcpy`), returning
     /// `true` iff completed on CPU without opening any Vulkan render/blit encoder.
     fn try_execute_cpu_broker_blit(&self, dst_id: u64, plan: &QuadBlitPlan) -> bool {
+        if plan.opaque_only_sample && plan.hole_dst.is_some() {
+            return false;
+        }
         if !self.pair_eligible_for_cpu_broker_blit(plan.src_id, dst_id) {
             return false;
         }
@@ -8256,19 +8475,27 @@ impl State {
         }
         let src_alpha = self.tex_alpha_state(src_id);
         let mut cpu_premul_only = false;
-        let blend_ok = match meta.blend {
-            RpsBlendKind::OpaqueOverwrite => true,
-            RpsBlendKind::PremulSrcOver => {
-                if dst_is_clear_zero || matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)) {
-                    true
-                } else if allow_cpu_premul && self.pair_eligible_for_cpu_broker_blit(src_id, dst_id) {
-                    cpu_premul_only = true;
-                    true
-                } else {
-                    false
+        let blend_ok = if meta.opaque_only_sample {
+            // `peel_opaque_repremul` is bit-exact identity ONLY for `src.a == 1.0` pixels
+            // (`Opaque` or strictly outside an `OpaqueWithHole` hole `H`). Never bypass `NonOpaque`
+            // (not even on `OpaqueOverwrite`, `dst_is_clear_zero`, or CPU premul).
+            matches!(meta.blend, RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver)
+                && matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..))
+        } else {
+            match meta.blend {
+                RpsBlendKind::OpaqueOverwrite => true,
+                RpsBlendKind::PremulSrcOver => {
+                    if dst_is_clear_zero || matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)) {
+                        true
+                    } else if allow_cpu_premul && self.pair_eligible_for_cpu_broker_blit(src_id, dst_id) {
+                        cpu_premul_only = true;
+                        true
+                    } else {
+                        false
+                    }
                 }
+                RpsBlendKind::Other => false,
             }
-            RpsBlendKind::Other => false,
         };
         if !blend_ok {
             static BLEND_SKIP_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -8330,46 +8557,47 @@ impl State {
             active_pass.pass_h,
             min_pixels,
         )?;
-        // Map any `OpaqueWithHole` from src coords into dst coords (only needed for `PremulSrcOver`
-        // when dst is not freshly cleared to `(0, 0, 0, 0)`; over zero dst, PremulSrcOver == Copy).
-        let hole_dst = if dst_is_clear_zero {
-            None
-        } else {
-            match (meta.blend, src_alpha) {
-                (RpsBlendKind::PremulSrcOver, TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)) => {
-                    let rdx = src_origin[0] as i64 - dst_origin[0] as i64;
-                    let rdy = src_origin[1] as i64 - dst_origin[1] as i64;
-                    let dx0 = dst_origin[0] as i64;
-                    let dy0 = dst_origin[1] as i64;
-                    let dx1 = dx0 + extent[0] as i64;
-                    let dy1 = dy0 + extent[1] as i64;
-                    let dhx0 = (hx0 as i64 - rdx).clamp(dx0, dx1) as u32;
-                    let dhy0 = (hy0 as i64 - rdy).clamp(dy0, dy1) as u32;
-                    let dhx1 = (hx1 as i64 - rdx).clamp(dx0, dx1) as u32;
-                    let dhy1 = (hy1 as i64 - rdy).clamp(dy0, dy1) as u32;
-                    if dhx0 < dhx1 && dhy0 < dhy1 {
-                        let total_px = (extent[0] as u64).saturating_mul(extent[1] as u64);
-                        let hole_px = ((dhx1 - dhx0) as u64).saturating_mul((dhy1 - dhy0) as u64);
-                        if total_px.saturating_sub(hole_px) < min_pixels {
-                            return None;
-                        }
-                        Some((dhx0, dhy0, dhx1, dhy1))
-                    } else {
-                        None
+        // Map any `OpaqueWithHole` from src coords into dst coords:
+        // - Always required when `meta.opaque_only_sample` (so any potentially non-opaque pixel in
+        //   hole `H` executes the real Vulkan shader even on `dst_is_clear_zero` / `OpaqueOverwrite`).
+        // - Otherwise only needed for `PremulSrcOver` when dst is not freshly cleared to zero.
+        let hole_dst = match src_alpha {
+            TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)
+                if meta.opaque_only_sample
+                    || (!dst_is_clear_zero && meta.blend == RpsBlendKind::PremulSrcOver) =>
+            {
+                let rdx = src_origin[0] as i64 - dst_origin[0] as i64;
+                let rdy = src_origin[1] as i64 - dst_origin[1] as i64;
+                let dx0 = dst_origin[0] as i64;
+                let dy0 = dst_origin[1] as i64;
+                let dx1 = dx0 + extent[0] as i64;
+                let dy1 = dy0 + extent[1] as i64;
+                let dhx0 = (hx0 as i64 - rdx).clamp(dx0, dx1) as u32;
+                let dhy0 = (hy0 as i64 - rdy).clamp(dy0, dy1) as u32;
+                let dhx1 = (hx1 as i64 - rdx).clamp(dx0, dx1) as u32;
+                let dhy1 = (hy1 as i64 - rdy).clamp(dy0, dy1) as u32;
+                if dhx0 < dhx1 && dhy0 < dhy1 {
+                    let total_px = (extent[0] as u64).saturating_mul(extent[1] as u64);
+                    let hole_px = ((dhx1 - dhx0) as u64).saturating_mul((dhy1 - dhy0) as u64);
+                    if total_px.saturating_sub(hole_px) < min_pixels {
+                        return None;
                     }
+                    Some((dhx0, dhy0, dhx1, dhy1))
+                } else {
+                    None
                 }
-                _ => None,
             }
+            _ => None,
         };
         // Every pixel copied by the fast path (all of `D` when `Opaque`, or `D \ H` when
-        // `OpaqueWithHole` + `PremulSrcOver` over non-zero dst) has `src_alpha == 1.0`.
+        // `OpaqueWithHole` + hole-carved) has `src_alpha == 1.0`.
         // When `dst_is_clear_zero` bypasses `NonOpaque` or an un-holed `OpaqueWithHole`, pass
         // `alpha_is_one = false` so any `premultiply == 1` uniform is safely rejected.
         let copy_alpha_is_one = !cpu_premul_only
             && (matches!(src_alpha, TexAlphaState::Opaque)
-                || (!dst_is_clear_zero
-                    && meta.blend == RpsBlendKind::PremulSrcOver
-                    && matches!(src_alpha, TexAlphaState::OpaqueWithHole(..))));
+                || (matches!(src_alpha, TexAlphaState::OpaqueWithHole(..))
+                    && (meta.opaque_only_sample
+                        || (!dst_is_clear_zero && meta.blend == RpsBlendKind::PremulSrcOver))));
         if !self.check_quad_frag_uniforms(meta, qstate, copy_alpha_is_one, dirty_bufs) {
             return None;
         }
@@ -8384,6 +8612,8 @@ impl State {
             src_alpha,
             hole_dst,
             cpu_premul_only,
+            opaque_only_sample: meta.opaque_only_sample,
+            preserves_prior_opaque: meta.blend == RpsBlendKind::PremulSrcOver,
         })
     }
 
@@ -8625,9 +8855,9 @@ impl State {
                         for &root in &active_pass.load_proxies {
                             self.mark_rect(root, dx0, dy0, dx1, dy1);
                         }
-                        active_pass.pass_alpha = if prior_pass_alpha == TexAlphaState::Opaque {
+                        active_pass.pass_alpha = if prior_pass_alpha == TexAlphaState::Opaque && plan.preserves_prior_opaque {
                             TexAlphaState::Opaque
-                        } else if plan.is_full_target {
+                        } else if plan.is_full_target || prior_pass_alpha == TexAlphaState::Opaque {
                             TexAlphaState::OpaqueWithHole(hx0, hy0, hx1, hy1)
                         } else {
                             TexAlphaState::NonOpaque
@@ -13826,6 +14056,76 @@ mod tests {
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
         assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_rgba_mix_reject, None).is_err());
+
+        // 14. Inv 158: CoreAnimation fixed_frag_lpf_cpf branch 2 opaque repremultiply roundtrip:
+        //     `vec4((s.rgb / NMax(s.a, 0.0005f)) * s.a, s.a)` returns `Ok(true)` (`opaque_only_sample`),
+        //     while pure sample returns `Ok(false)`, and eps > 1.0, eps == 0.0, wrong GLSL op, or
+        //     swizzled channels fail closed `Err`.
+        assert_eq!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_two_ops_ok, None), Ok(false));
+        let build_lpf_repremul = |eps: f32, glsl_op: u32, mul_op: u16, extract_lane: u32| -> Vec<u32> {
+            module(&[
+                inst(
+                    SpirvView::OP_EXT_INST_IMPORT,
+                    &[
+                        1,
+                        u32::from_le_bytes(*b"GLSL"),
+                        u32::from_le_bytes(*b".std"),
+                        u32::from_le_bytes(*b".450"),
+                        0,
+                    ],
+                ),
+                inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+                inst(SpirvView::OP_TYPE_FLOAT, &[7, 32]),
+                inst(SpirvView::OP_TYPE_VECTOR, &[8, 7, 4]),
+                inst(SpirvView::OP_TYPE_VECTOR, &[54, 7, 3]),
+                inst(SpirvView::OP_TYPE_STRUCT, &[48, 8, 7]),
+                inst(SpirvView::OP_CONSTANT, &[7, 53, eps.to_bits()]),
+                inst(SpirvView::OP_VARIABLE, &[2, 11, SpirvView::SC_OUTPUT]),
+                inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+                inst(SpirvView::OP_LABEL, &[5]),
+                inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+                // Exact captured fixed_lpf_branch2[0] sequence:
+                inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[8, 112, 96, 111]),
+                inst(SpirvView::OP_COPY_OBJECT, &[8, 113, 112]),
+                inst(SpirvView::OP_COMPOSITE_CONSTRUCT, &[48, 114, 113, 23]),
+                inst(SpirvView::OP_COMPOSITE_EXTRACT, &[8, 115, 114, 0]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[8, 116, 115, 115, 0, 1, 2, 7]),
+                inst(SpirvView::OP_STORE, &[65, 116]),
+                inst(SpirvView::OP_LABEL, &[129]),
+                inst(SpirvView::OP_COMPOSITE_EXTRACT, &[7, 130, 115, extract_lane]),
+                inst(SpirvView::OP_EXT_INST, &[7, 131, 1, glsl_op, 130, 53]),
+                inst(SpirvView::OP_COMPOSITE_INSERT, &[8, 132, 131, 59, 0]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[8, 133, 132, 59, 0, 0, 0, 0]),
+                inst(SpirvView::OP_FDIV, &[8, 134, 116, 133]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[54, 135, 134, 59, 0, 1, 2]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[54, 136, 115, 59, 3, 3, 3]),
+                inst(mul_op, &[54, 137, 135, 136]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[8, 138, 137, 60, 0, 1, 2, 0]),
+                inst(SpirvView::OP_VECTOR_SHUFFLE, &[8, 139, 138, 116, 0, 1, 2, 7]),
+                inst(SpirvView::OP_STORE, &[65, 139]),
+                inst(SpirvView::OP_LABEL, &[140]),
+                inst(SpirvView::OP_LOAD, &[8, 145, 65]),
+                inst(SpirvView::OP_STORE, &[11, 145]),
+                inst(SpirvView::OP_RETURN, &[]),
+                inst(SpirvView::OP_FUNCTION_END, &[]),
+            ])
+        };
+        // Valid NMax and FMax with 0.0005f -> Ok(true) (`opaque_only_sample = true`).
+        assert_eq!(
+            verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0005, SpirvView::GLSL_NMAX, SpirvView::OP_FMUL, 3), None),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0005, SpirvView::GLSL_FMAX, SpirvView::OP_FMUL, 3), None),
+            Ok(true)
+        );
+        // Fail closed: eps > 1.0, eps == 0.0, NaN, wrong GLSL op (FMin=37), wrong op (OpFAdd=129), wrong lane (2).
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(2.0, SpirvView::GLSL_NMAX, SpirvView::OP_FMUL, 3), None).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0, SpirvView::GLSL_NMAX, SpirvView::OP_FMUL, 3), None).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(f32::NAN, SpirvView::GLSL_NMAX, SpirvView::OP_FMUL, 3), None).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0005, 37, SpirvView::OP_FMUL, 3), None).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0005, SpirvView::GLSL_NMAX, 129, 3), None).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &build_lpf_repremul(0.0005, SpirvView::GLSL_NMAX, SpirvView::OP_FMUL, 2), None).is_err());
     }
 
     #[test]
