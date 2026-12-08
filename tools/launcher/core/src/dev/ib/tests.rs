@@ -757,6 +757,7 @@ fn cross_hierarchy_descendant_constraint_compiles_natively() {
 fn ibtool_accepts_reference_external_strings_and_normalizes_webview() {
     assert!(BARE_FLAGS.contains(&"--reference-external-strings-file"));
     assert!(VALUE_FLAGS.contains(&"--flatten"));
+    assert!(VALUE_FLAGS.contains(&"--sdk"));
     let sb = r#"<webView contentMode="scaleToFill" scalesPageToFit="YES" translatesAutoresizingMaskIntoConstraints="NO" id="wv-1">
         <rect key="frame" x="0.0" y="0.0" width="320" height="480"/>
         <dataDetectorType key="dataDetectorTypes"/>
@@ -767,4 +768,71 @@ fn ibtool_accepts_reference_external_strings_and_normalizes_webview() {
     assert!(!rewritten.contains("<webView"));
     assert!(!rewritten.contains("scalesPageToFit"));
     assert!(!rewritten.contains("dataDetectorType"));
+}
+
+#[test]
+fn ibtool_compile_accepts_trailing_flags_and_storyboard_input() {
+    let tmp = std::env::temp_dir().join(format!("x86sim-ibtool-trailing-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1) XIB with trailing --sdk and --target-device flags after --compile OUT IN.
+    let xib_in = fixtures().join("src/TinyView.xib");
+    let nib_out = tmp.join("TinyView.nib");
+    let xib_argv: Vec<String> = [
+        "--reference-external-strings-file",
+        "--errors",
+        "--warnings",
+        "--notices",
+        "--minimum-deployment-target",
+        "15.0",
+        "--output-format",
+        "human-readable-text",
+        "--compile",
+        nib_out.to_str().unwrap(),
+        xib_in.to_str().unwrap(),
+        "--sdk",
+        "/tmp/iPhoneSimulator27.2.sdk",
+        "--target-device",
+        "ipad",
+        "--target-device",
+        "iphone",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(main(&xib_argv), 0);
+    assert!(nib_out.is_file());
+
+    // 2) Storyboard with --compile OUT.storyboardc IN.storyboard and trailing --sdk / --target-device flags
+    //    (exact shape emitted by CocoaPods `[CP] Copy Pods Resources`).
+    let sb_in = fixtures().join("src/HelloWorld/LaunchScreen.storyboard");
+    let sbc_out = tmp.join("LaunchScreen.storyboardc");
+    let sb_argv: Vec<String> = [
+        "--reference-external-strings-file",
+        "--errors",
+        "--warnings",
+        "--notices",
+        "--minimum-deployment-target",
+        "15.0",
+        "--output-format",
+        "human-readable-text",
+        "--compile",
+        sbc_out.to_str().unwrap(),
+        sb_in.to_str().unwrap(),
+        "--sdk",
+        "/tmp/iPhoneSimulator27.2.sdk",
+        "--target-device",
+        "ipad",
+        "--target-device",
+        "iphone",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(main(&sb_argv), 0);
+    assert!(sbc_out.is_dir());
+    assert!(sbc_out.join("Info.plist").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

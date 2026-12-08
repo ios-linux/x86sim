@@ -433,7 +433,7 @@ fn deployment_target(text: &str) -> Option<(u64, u64)> {
     Some((parts[0].parse().ok()?, parts.get(1).map_or(Some(0), |p| p.parse().ok())?))
 }
 
-const VALUE_FLAGS: [&str; 7] = ["--module", "--output-partial-info-plist", "--minimum-deployment-target", "--output-format", "--compilation-directory", "--target-device", "--flatten"];
+const VALUE_FLAGS: [&str; 8] = ["--module", "--output-partial-info-plist", "--minimum-deployment-target", "--output-format", "--compilation-directory", "--target-device", "--flatten", "--sdk"];
 const BARE_FLAGS: [&str; 7] = ["--errors", "--warnings", "--notices", "--auto-activate-custom-fonts", "--reference-external-strings-file", "--compile", "--link"];
 
 #[derive(Debug, Clone)]
@@ -1128,8 +1128,12 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     use std::os::unix::process::CommandExt;
     let (in_idx, out_path) = if let Some(pos) = argv.iter().position(|a| a == "--compile") {
         let out = argv.get(pos + 1)?;
-        let _in = argv.get(pos + 2)?;
-        (pos + 2, Some(out.as_str()))
+        let idx = argv
+            .get(pos + 2)
+            .filter(|a| a.ends_with(".xib") || a.ends_with(".storyboard"))
+            .map(|_| pos + 2)
+            .or_else(|| argv.iter().rposition(|a| a.ends_with(".xib") || a.ends_with(".storyboard")))?;
+        (idx, Some(out.as_str()))
     } else if argv.iter().any(|a| a == "--compilation-directory") {
         let idx = argv.iter().rposition(|a| a.ends_with(".xib") || a.ends_with(".storyboard"))?;
         (idx, None)
@@ -1396,20 +1400,23 @@ pub fn main(argv: &[String]) -> i32 {
     if let Some(t) = lookup("--minimum-deployment-target") {
         ctx.min_deploy = deployment_target(t);
     }
-    let (mut action, mut action_args, mut positional) = (None, &argv[..0], vec![]);
+    let (mut action, mut action_out, mut positional): (Option<&str>, Option<&str>, Vec<&str>) = (None, None, vec![]);
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
         if a == "--compile" || a == "--link" {
             action = Some(a);
-            action_args = &argv[i + 1..];
-            break;
-        }
-        if VALUE_FLAGS.contains(&a) {
+            action_out = argv.get(i + 1).filter(|s| !s.starts_with('-')).map(String::as_str);
+            i += if action_out.is_some() { 2 } else { 1 };
+        } else if VALUE_FLAGS.contains(&a) {
             i += 2;
         } else if BARE_FLAGS.contains(&a) {
             i += 1;
-        } else if a.ends_with(".storyboard") {
+        } else if a.ends_with(".storyboard")
+            || a.ends_with(".xib")
+            || a.ends_with(".storyboardc")
+            || (action.is_some() && !a.starts_with('-'))
+        {
             positional.push(a);
             i += 1;
         } else {
@@ -1422,8 +1429,10 @@ pub fn main(argv: &[String]) -> i32 {
     match action {
         None if !positional.is_empty() => {
             let dir = match comp_dir() {
-                Some(Some(d)) if positional.len() == 1 && !d.is_empty() => d,
-                Some(None) if positional.len() == 1 => return failed(argv, Fail::Crash("list index out of range".into())),
+                Some(Some(d)) if positional.len() == 1 && positional[0].ends_with(".storyboard") && !d.is_empty() => d,
+                Some(None) if positional.len() == 1 && positional[0].ends_with(".storyboard") => {
+                    return failed(argv, Fail::Crash("list index out of range".into()));
+                }
                 _ => {
                     eprintln!("error: ibtool: storyboard compile needs one .storyboard and --compilation-directory");
                     return 2;
@@ -1453,10 +1462,53 @@ pub fn main(argv: &[String]) -> i32 {
             }
         }
         Some("--compile") => {
-            let [out, xib] = action_args else {
+            let (Some(out), [input]) = (action_out, positional.as_slice()) else {
                 eprintln!("error: ibtool: --compile needs OUT.nib and IN.xib");
                 return 2;
             };
+            if input.ends_with(".storyboard") {
+                let expected = Path::new(input)
+                    .file_stem()
+                    .map(|s| format!("{}.storyboardc", s.to_string_lossy()));
+                let same_name = expected.as_deref() == Path::new(out).file_name().and_then(|s| s.to_str());
+                let dir = Path::new(out)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(".");
+                let compile_once = || {
+                    if !same_name {
+                        refuse!(
+                            "--compile storyboard output {out} does not match {}",
+                            expected.as_deref().unwrap_or("*.storyboardc")
+                        );
+                    }
+                    compile_storyboard(&ctx, input, dir).and_then(|sbc| partial_plists(argv).map(|_| sbc))
+                };
+                return match compile_once() {
+                    Ok(sbc) => {
+                        eprintln!("/* {sbc} */");
+                        0
+                    }
+                    Err(e) => {
+                        let retry_lenient = matches!(&e, Fail::Refuse(m) if is_cosmetic_shape_refusal(m))
+                            && std::env::var("X86SIM_IBTOOL_STRICT").as_deref() != Ok("1");
+                        let rc = failed(argv, e);
+                        if rc != 0 && retry_lenient {
+                            match with_lenient_shape(compile_once) {
+                                Ok(sbc) => {
+                                    eprintln!("/* {sbc} */");
+                                    return 0;
+                                }
+                                Err(Fail::Refuse(m)) => eprintln!("error: ibtool: {m}"),
+                                Err(Fail::Crash(m)) => eprintln!("ibtool: {m}"),
+                            }
+                        }
+                        rc
+                    }
+                };
+            }
+            let xib = *input;
             let compile_once = || {
                 compile_xib(&ctx, xib).and_then(|data| {
                     partial_plists(argv)?;
@@ -1482,14 +1534,19 @@ pub fn main(argv: &[String]) -> i32 {
             }
         }
         Some(_) => {
-            if action_args.len() < 2 {
+            let Some(out) = action_out else {
+                eprintln!("error: ibtool: --link needs OUT and at least one .storyboardc");
+                return 2;
+            };
+            if positional.is_empty() {
                 eprintln!("error: ibtool: --link needs OUT and at least one .storyboardc");
                 return 2;
             }
-            match link_storyboards(&action_args[0], &action_args[1..]) {
+            let sources: Vec<String> = positional.iter().map(|s| (*s).to_string()).collect();
+            match link_storyboards(out, &sources) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("error: ibtool: {}", oserror(&e, &action_args[1]));
+                    eprintln!("error: ibtool: {}", oserror(&e, &sources[0]));
                     1
                 }
             }
