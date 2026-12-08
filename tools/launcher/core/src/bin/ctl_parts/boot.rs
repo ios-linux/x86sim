@@ -8,6 +8,10 @@ struct Args {
     /// Stop the device instead (A64_KEEP_MTLVK=1: its GPU helper stays)
     #[arg(long)]
     stop: bool,
+    /// Keep PassKit / Apple Pay / Wallet daemons (`passd`, `financed`) awake during foreground app runs
+    /// (same as `X86SIM_ENABLE_PASSKIT=1`; also auto-enabled when the foreground app declares PassKit entitlements)
+    #[arg(long)]
+    passkit: bool,
     /// Extra jobs: a runtime job's label, or label=program[|arg|...|mach:<service>|env:K=V|load] (mksimdevice)
     jobs: Vec<String>,
 }
@@ -28,6 +32,9 @@ pub fn main(a: Vec<String>) -> Result<i32> {
         _ => {}
     }
     let a: Args = super::parse("x86sim ctl boot", a);
+    if a.passkit {
+        std::env::set_var("X86SIM_ENABLE_PASSKIT", "1");
+    }
     if a.stop {
         boot::stop_cli()
     } else {

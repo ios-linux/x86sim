@@ -294,9 +294,12 @@ Limits (docs/LIMITS.md; every boot checks them: the hub, MCP, pool, x86sim test,
   limits device NAME [mem_max=6G] [cpu_quota=400%] [cpu_weight=N] [io_max=40M] [io_iops=N]
                        a device's own caps (empty: the host-wide default); applies at its next start
   limits check [NAME]  would a boot start now (exit 3 and why not)
-  start NAME [--wait S] | stop NAME | restart NAME
+  start NAME [--wait S] [--passkit] | stop NAME | restart NAME [--passkit]
                        boot / stop / restart a device; at a host limit the boot is refused (exit 1, the reason), or
-                       waits up to S seconds for room
+                       waits up to S seconds for room. By default, background Apple Pay / Wallet daemons (`passd`,
+                       `financed`) are paused while a foreground app runs to save CPU; pass `--passkit` (or set
+                       `X86SIM_ENABLE_PASSKIT=1` / `X86SIM_KEEP_DAEMONS=passd,financed`) to keep them awake
+                       (also auto-enabled when the foreground app declares PassKit / FinanceKit entitlements)
 
 Pool (devices kept booted for agents / CI; `x86sim pool help`)
   pool up N [--model M] [--preset lean]   clone and boot N devices (memory permitting)

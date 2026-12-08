@@ -209,6 +209,16 @@ x86Sim is young. The simulators boot, stock and third-party apps run, and the to
 - **Sound** plays in the browser view; on the desktop it is opt-in (`X86SIM_AUDIO=1`).
 - **Apple Intelligence** (FoundationModels) needs a Mac to answer, as it does in Apple's own simulator.
 
+### Background daemon throttling & Apple Pay / Wallet (`--passkit`)
+
+To keep UI frame rates high on CPU-constrained machines and CI runners, `x86sim` automatically pauses noisy background housekeeping daemons (`STExtractionService`, `StreamingUnzipService`, `biomed`, `provjobd*`, `managedappdistributiond`) as well as Apple Pay / Wallet / FinanceKit daemons (`passd`, `financed`) while a foreground app is active, and resumes them when idle.
+
+When testing **Apple Pay, PassKit, Wallet, or FinanceKit** flows:
+
+- **Automatic detection:** `passd` and `financed` stay awake automatically (at low `SCHED_IDLE` priority) whenever the active foreground `.app` declares `com.apple.developer.in-app-payments`, `com.apple.developer.pass-type-identifiers`, or `com.apple.developer.financekit` entitlements.
+- **Explicit opt-in:** pass `--passkit` to `x86sim start` / `x86sim restart` (or `x86sim ctl boot --passkit`), or set `X86SIM_ENABLE_PASSKIT=1` in the environment.
+- **Custom daemon allowlist:** set `X86SIM_KEEP_DAEMONS=passd,financed` (comma-separated daemon names) to prevent specific daemons from ever being paused.
+
 [PARITY.md](docs/PARITY.md) compares every area with Apple's Simulator, gaps included, and says how each was
 checked.
 

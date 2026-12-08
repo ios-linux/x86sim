@@ -63,16 +63,25 @@ const BACKGROUND_CPU: &[&str] = &[
     "mediaremoted", "iconservicesagent", "cloudd", "provjobd", "managedappdistr", "managedappdistributiond",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
-/// MachServices) plus background telemetry/wallet/provisioning daemons (`biomed`, `provjobd*`, `managedappdistr*`,
-/// `passd`, `financed`) that can spike to 74–109% CPU during foreground app runs: paused via SIGSTOP while a
-/// foreground app runs and resumed via SIGCONT once idle, because SCHED_IDLE alone still lets their worker threads
-/// steal sibling SMT threads, single-threaded darlingserver slots, and L1/L2/L3 cache on 2-core/4-thread hosts
+/// MachServices) plus background telemetry/provisioning daemons (`biomed`, `provjobd*`, `managedappdistr*`) that can
+/// spike CPU during foreground app runs: paused via SIGSTOP while a foreground app runs and resumed via SIGCONT once
+/// idle, because SCHED_IDLE alone still lets their worker threads steal sibling SMT threads, single-threaded
+/// darlingserver slots, and L1/L2/L3 cache on 2-core/4-thread hosts
 #[rustfmt::skip]
 const EXTRACTION_HELPERS: &[&str] = &[
     "STExtractionService", "STExtractionService.privileged", "STExtractionSer",
     "StreamingUnzipService", "StreamingUnzipService.privileged", "StreamingUnzipS",
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
-    "biomed", "passd", "financed", "provjobd", "managedappdistr", "managedappdistributiond",
+    "biomed", "provjobd", "managedappdistr", "managedappdistributiond",
+];
+/// Apple Pay / Wallet / FinanceKit daemons paused during foreground app runs in fast CI mode by default, but kept
+/// awake (under `BACKGROUND_CPU` SCHED_IDLE) when `--passkit` / `X86SIM_ENABLE_PASSKIT=1` / `X86SIM_KEEP_DAEMONS` is
+/// set, or automatically when the foreground `.app` declares PassKit/Apple Pay/FinanceKit entitlements
+const PASSKIT_DAEMONS: &[&str] = &["passd", "financed"];
+const PASSKIT_ENTITLEMENTS: &[&str] = &[
+    "com.apple.developer.in-app-payments",
+    "com.apple.developer.pass-type-identifiers",
+    "com.apple.developer.financekit",
 ];
 /// interactive foreground/compositor/typing daemons that must stay at SCHED_OTHER nice 0 alongside darlingserver & mtlvk
 #[rustfmt::skip]
@@ -184,6 +193,10 @@ pub struct Config {
     webkit_with_app: bool,
     bg_cpu: bool,
     bg_pause: bool,
+    /// When true (`--passkit` / `X86SIM_ENABLE_PASSKIT=1`), keep `passd` and `financed` awake (SCHED_IDLE instead of SIGSTOP)
+    enable_passkit: bool,
+    /// Comma-separated daemon names from `X86SIM_KEEP_DAEMONS` that must never be SIGSTOP-paused
+    keep_daemons: HashSet<String>,
     /// SCHED_OTHER nice level (1..=19; 0 disables) applied to secondary non-interactive daemons while a foreground app runs
     soft_nice: i32,
     hot: HashSet<String>,
@@ -238,6 +251,15 @@ impl Config {
             webkit_with_app: on("WEBKIT"),
             bg_cpu: on("BG_CPU"),
             bg_pause: on("BG_PAUSE"),
+            enable_passkit: env("X86SIM_ENABLE_PASSKIT")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+            keep_daemons: env("X86SIM_KEEP_DAEMONS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
             soft_nice,
             hot: set_of("HOT", HOT),
             demand: set_of("DEMAND", DEMAND),
@@ -256,6 +278,18 @@ impl Config {
 
     fn front(&self) -> PathBuf {
         self.data.join("tmp/x86sim-frontmost")
+    }
+
+    /// True when `exe` should be SIGSTOP-paused while a foreground app is active.
+    pub fn should_pause_daemon(&self, exe: &str, keep_passkit: bool) -> bool {
+        let name = name_of(exe);
+        if self.keep_daemons.contains(name) {
+            return false;
+        }
+        if is_extraction_helper(exe) {
+            return true;
+        }
+        is_passkit_daemon(exe) && !keep_passkit
     }
 }
 
@@ -551,6 +585,7 @@ pub struct Jetsam {
     front_asked: f64,
     plists: HashMap<String, Option<plist::Dictionary>>,
     runner: HashMap<String, bool>,
+    passkit_apps: HashMap<String, bool>,
     /// executable -> quick relaunches (each doubles its grace)
     kills: HashMap<String, i32>,
     killed_at: HashMap<String, f64>,
@@ -597,6 +632,142 @@ pub fn is_extraction_helper(exe: &str) -> bool {
         || name.starts_with("managedappdistr")
 }
 
+/// True when `exe` is an Apple Pay / Wallet / FinanceKit daemon (`passd`, `financed`).
+pub fn is_passkit_daemon(exe: &str) -> bool {
+    PASSKIT_DAEMONS.contains(&name_of(exe))
+}
+
+/// True when `bytes` contain any PassKit / Apple Pay / FinanceKit entitlement key.
+fn contains_passkit_entitlement(bytes: &[u8]) -> bool {
+    PASSKIT_ENTITLEMENTS
+        .iter()
+        .any(|key| memchr::memmem::find(bytes, key.as_bytes()).is_some())
+}
+
+/// Scans a single 64-bit Mach-O image for `__TEXT,__entitlements` or `LC_CODE_SIGNATURE` XML/DER entitlement blobs
+/// containing PassKit / Apple Pay / FinanceKit keys.
+fn macho_has_passkit_entitlements(b: &[u8]) -> bool {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+    let rd32le = |off: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?)) };
+    let rd32be = |off: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?)) };
+
+    // Handle universal/fat binaries by scanning each slice.
+    if rd32be(0) == Some(FAT_MAGIC) {
+        if let Some(nfat) = rd32be(4) {
+            for i in 0..(nfat as usize).min(16) {
+                let entry = 8 + i * 20;
+                if let (Some(off), Some(size)) = (rd32be(entry + 8), rd32be(entry + 12)) {
+                    if let Some(slice) = b.get(off as usize..(off as usize).saturating_add(size as usize)) {
+                        if macho_has_passkit_entitlements(slice) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if rd32le(0) != Some(MH_MAGIC_64) {
+        return false;
+    }
+    let Some(ncmds) = rd32le(16) else { return false };
+    let Some(sizeofcmds) = rd32le(20) else { return false };
+    let end = 32usize.saturating_add(sizeofcmds as usize).min(b.len());
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (rd32le(off), rd32le(off + 4)) else { break };
+        let cs = cmdsize as usize;
+        if cs < 8 || off.saturating_add(cs) > end {
+            break;
+        }
+        match cmd {
+            LC_SEGMENT_64 => {
+                if let Some(nsects) = rd32le(off + 64) {
+                    for s in 0..nsects as usize {
+                        let so = off + 72 + s * 80;
+                        if so + 80 > off + cs {
+                            break;
+                        }
+                        let sectname = &b[so..so + 16];
+                        if sectname.starts_with(b"__entitlements\0") {
+                            let size = u64::from_le_bytes(b[so + 40..so + 48].try_into().unwrap_or([0; 8])) as usize;
+                            let foff = rd32le(so + 48).unwrap_or(0) as usize;
+                            if let Some(blob) = b.get(foff..foff.saturating_add(size)) {
+                                if contains_passkit_entitlement(blob) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            LC_CODE_SIGNATURE => {
+                if let (Some(dataoff), Some(datasize)) = (rd32le(off + 8), rd32le(off + 12)) {
+                    let sig_off = dataoff as usize;
+                    let sig_end = sig_off.saturating_add(datasize as usize);
+                    if let Some(sig) = b.get(sig_off..sig_end) {
+                        let srd32be = |o: usize| -> Option<u32> {
+                            Some(u32::from_be_bytes(sig.get(o..o + 4)?.try_into().ok()?))
+                        };
+                        if srd32be(0) == Some(0xfade_0cc0) {
+                            let count = srd32be(8).unwrap_or(0) as usize;
+                            for i in 0..count.min(sig.len() / 8) {
+                                let e = 12 + i * 8;
+                                let Some(slot) = srd32be(e) else { break };
+                                // Slot 5 = XML entitlements (0xfade7171), Slot 7 = DER entitlements (0xfade7172)
+                                if slot != 5 && slot != 7 {
+                                    continue;
+                                }
+                                let Some(bo) = srd32be(e + 4).map(|v| v as usize) else { continue };
+                                let magic = srd32be(bo);
+                                if magic != Some(0xfade_7171) && magic != Some(0xfade_7172) {
+                                    continue;
+                                }
+                                let Some(blen) = srd32be(bo + 4).map(|v| v as usize) else { continue };
+                                if let Some(body) = sig.get(bo.saturating_add(8)..bo.saturating_add(blen)) {
+                                    if contains_passkit_entitlement(body) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += cs;
+    }
+    false
+}
+
+/// Inspects a foreground `.app` executable (and any bundle `.xcent` / `.entitlements` plist beside it) for
+/// PassKit / Apple Pay / FinanceKit entitlements.
+pub fn app_has_passkit_entitlements(exe_path: &Path) -> bool {
+    if let Ok(file) = std::fs::File::open(exe_path) {
+        // SAFETY: read-only mapping of an immutable app bundle executable for Mach-O header/signature inspection.
+        if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
+            if macho_has_passkit_entitlements(&map) {
+                return true;
+            }
+        }
+    }
+    if let Some(bundle_dir) = exe_path.parent() {
+        for name in ["archived-expanded-entitlements.xcent", "embedded.mobileprovision"] {
+            if let Ok(bytes) = std::fs::read(bundle_dir.join(name)) {
+                if contains_passkit_entitlement(&bytes) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// True when `exe` is a secondary non-interactive daemon safe to run at SCHED_OTHER nice +N while a foreground app runs.
 pub fn is_soft_background_cpu(exe: &str) -> bool {
     !exe.contains(".app/")
@@ -638,6 +809,11 @@ impl Jetsam {
 
     fn bundle_id(&mut self, exe: &str) -> Option<String> {
         self.info(exe)?.get("CFBundleIdentifier")?.as_string().map(str::to_string)
+    }
+
+    /// True when the `.app` executable at `exe` declares PassKit / Apple Pay / FinanceKit entitlements (cached per exe).
+    fn uses_passkit(&mut self, exe: &str) -> bool {
+        *self.passkit_apps.entry(exe.to_string()).or_insert_with(|| app_has_passkit_entitlements(Path::new(host_path(exe))))
     }
 
     /// (background, foreground) evidence for an app: positive signals only; foreground wins. `sm` / `jm`: its marks.
@@ -763,8 +939,14 @@ impl Jetsam {
         app_rows.retain(|i| !runners.contains(i));
         let testing = !runners.is_empty();
         let mut fg_app = testing;
+        let mut fg_passkit = false;
         if testing {
-            app_rows.iter().for_each(|i| self.seen.get_mut(&rows[*i].key).unwrap().bg = None);
+            for &i in &app_rows {
+                self.seen.get_mut(&rows[i].key).unwrap().bg = None;
+                if self.uses_passkit(&rows[i].exe) {
+                    fg_passkit = true;
+                }
+            }
         }
         let judged: &[usize] = if testing { &[] } else { &app_rows };
         if !judged.is_empty() && now - self.front_asked > FRONT_EVERY {
@@ -782,7 +964,12 @@ impl Jetsam {
             if back.is_empty() || !fore.is_empty() {
                 let st = self.seen.get_mut(&r.key).unwrap();
                 (st.bg, st.fg_seen) = (None, now);
-                fg_app |= !uisvc;
+                if !uisvc {
+                    fg_app = true;
+                    if self.uses_passkit(&r.exe) {
+                        fg_passkit = true;
+                    }
+                }
                 continue;
             }
             if self.seen[&r.key].bg.is_none() {
@@ -849,9 +1036,11 @@ impl Jetsam {
         // HOT's long grace is for app opens: not at an untouched home screen
         let warm = now - inp.max(self.start) < self.cfg.k("IDLE_HOT");
         let host_apps = app_rows.iter().any(|&i| !has_any(&rows[i].exe, UISVC));
+        let keep_passkit = self.cfg.enable_passkit || fg_passkit;
         for r in &rows {
-            if self.cfg.bg_pause && !status && is_extraction_helper(&r.exe) {
-                if fg_app {
+            if self.cfg.bg_pause && !status {
+                let pause_now = fg_app && self.cfg.should_pause_daemon(&r.exe, keep_passkit);
+                if pause_now {
                     if !self.paused.contains(&r.key) && w.pause(r.lpid) {
                         self.paused.insert(r.key);
                         info!("paused {} (pid {}, foreground app active)", name_of(&r.exe), r.dpid);
@@ -859,7 +1048,8 @@ impl Jetsam {
                     continue;
                 }
                 if self.paused.remove(&r.key) && w.resume(r.lpid) {
-                    info!("resumed {} (pid {}, no foreground app)", name_of(&r.exe), r.dpid);
+                    let why = if !fg_app { "no foreground app" } else { "PassKit/keep-daemon active" };
+                    info!("resumed {} (pid {}, {why})", name_of(&r.exe), r.dpid);
                 }
             }
             if self.cfg.bg_cpu && !status && is_background_cpu(&r.exe) && (self.deprioritized.insert(r.key) || !r.idle) {
@@ -1331,12 +1521,74 @@ mod tests {
             "/usr/libexec/provjobd2204170",
             "/usr/libexec/managedappdistr",
             "/usr/libexec/managedappdistributiond",
+        ] {
+            assert!(is_background_cpu(exe), "expected background cpu match for {exe}");
+            assert!(is_extraction_helper(exe), "expected unconditional SIGSTOP pause match for {exe}");
+        }
+        let default_cfg = Config { knobs: KNOBS.into_iter().collect(), bg_cpu: true, bg_pause: true, ..Default::default() };
+        let passkit_cfg = Config { enable_passkit: true, ..default_cfg.clone() };
+        let keep_cfg = Config {
+            keep_daemons: ["passd", "financed"].into_iter().map(String::from).collect(),
+            ..default_cfg.clone()
+        };
+        for exe in [
             "/System/Library/PrivateFrameworks/PassKitCore.framework/passd",
             "/System/Library/PrivateFrameworks/FinanceDaemon.framework/financed",
         ] {
             assert!(is_background_cpu(exe), "expected background cpu match for {exe}");
-            assert!(is_extraction_helper(exe), "expected SIGSTOP pause match for {exe}");
+            assert!(is_passkit_daemon(exe), "expected passkit daemon match for {exe}");
+            assert!(!is_extraction_helper(exe), "passd/financed must be configurable, not hardcoded in EXTRACTION_HELPERS: {exe}");
+            assert!(default_cfg.should_pause_daemon(exe, false), "default fast CI mode pauses {exe}");
+            assert!(!default_cfg.should_pause_daemon(exe, true), "auto-detected PassKit app keeps {exe} awake");
+            assert!(!passkit_cfg.should_pause_daemon(exe, passkit_cfg.enable_passkit), "--passkit keeps {exe} awake");
+            assert!(!keep_cfg.should_pause_daemon(exe, false), "X86SIM_KEEP_DAEMONS keeps {exe} awake");
         }
+        assert!(passkit_cfg.should_pause_daemon("/usr/libexec/provjobd2204170", true));
+        assert!(keep_cfg.should_pause_daemon("/usr/libexec/managedappdistr", false));
+    }
+
+    #[test]
+    fn passkit_entitlement_autodetect_unpauses_passd_and_financed() {
+        let tmp = std::env::temp_dir().join(format!("x86sim-passkit-test-{}", std::process::id()));
+        let app_dir = tmp.join("WalletDemo.app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let exe_path = app_dir.join("WalletDemo");
+        std::fs::write(&exe_path, b"not-a-macho").unwrap();
+        assert!(!app_has_passkit_entitlements(&exe_path));
+
+        let xcent = app_dir.join("archived-expanded-entitlements.xcent");
+        std::fs::write(&xcent, b"<plist><dict><key>com.apple.developer.in-app-payments</key><array/></dict></plist>").unwrap();
+        assert!(app_has_passkit_entitlements(&exe_path));
+
+        // Simulate switching from a normal foreground app (passd/financed paused) to the PassKit-entitled app (resumed!).
+        let mut w = MockWorld {
+            now: 20.0,
+            procs: vec![
+                (10, Proc { lpid: 1010, exe: "/var/containers/Bundle/Application/A/Plain.app/Plain".into(), start: 1.0, cpu: 2.0 }),
+                (20, Proc { lpid: 1020, exe: "/System/Library/PrivateFrameworks/PassKitCore.framework/passd".into(), start: 1.0, cpu: 1.0 }),
+                (21, Proc { lpid: 1021, exe: "/System/Library/PrivateFrameworks/FinanceDaemon.framework/financed".into(), start: 1.0, cpu: 1.0 }),
+                (22, Proc { lpid: 1022, exe: "/usr/libexec/provjobd2204170".into(), start: 1.0, cpu: 1.0 }),
+            ],
+            deprioritized: vec![],
+            soft_deprioritized: vec![],
+            paused: vec![],
+            resumed: vec![],
+        };
+        let cfg = Config { knobs: KNOBS.into_iter().collect(), bg_cpu: true, bg_pause: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg, 0.0);
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.paused, vec![1020, 1021, 1022]);
+        assert!(w.resumed.is_empty());
+
+        // Foreground app is now WalletDemo.app with PassKit entitlement -> passd & financed resume (and stay SCHED_IDLE), provjobd stays paused.
+        w.now = 22.0;
+        w.procs[0] = (11, Proc { lpid: 1011, exe: exe_path.to_string_lossy().into_owned(), start: 21.0, cpu: 0.5 });
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.resumed, vec![1020, 1021]);
+        assert!(w.deprioritized.contains(&1020));
+        assert!(w.deprioritized.contains(&1021));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

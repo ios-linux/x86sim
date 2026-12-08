@@ -278,7 +278,7 @@ fn name_process(tool: &str) {
     unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
 }
 
-/// start [--wait S] / stop / restart the device (core sim.rs; a boot obeys the host limits)
+/// start [--wait S] [--passkit] / stop / restart [--passkit] the device (core sim.rs; a boot obeys the host limits)
 fn sim(c: &str, a: &[String], picked: bool) -> Result<Done> {
     let dev = devlife::configured_device();
     let mut wait = 0;
@@ -286,6 +286,7 @@ fn sim(c: &str, a: &[String], picked: bool) -> Result<Done> {
     while let Some(x) = it.next() {
         match x.as_str() {
             "--wait" if c == "start" => wait = it.next().and_then(|s| s.parse().ok()).context("--wait SECONDS")?,
+            "--passkit" if matches!(c, "start" | "restart") => std::env::set_var("X86SIM_ENABLE_PASSKIT", "1"),
             // a leading NAME that is a device was taken already (`leading`)
             x if !x.starts_with('-') && !picked => return Err(exit::fail(2, format!("x86sim {c}: no device {x} (x86sim device list)"))),
             x => bail!("x86sim {c}: unexpected argument {x:?} (x86sim {c} NAME)"),

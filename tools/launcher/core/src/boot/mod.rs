@@ -739,7 +739,16 @@ impl Boot {
         let play = if matches!(self.cfg.or("X86SIM_AUDIO", "0").as_str(), "0") { "0" } else { "1" };
         service(&self.cfg, st, "simaudio", &[&*os(Path::new("simaudio")), &os(&st.join("simaudio.sock"))], &[("X86SIM_AUDIO_PLAYBACK", play)]);
         if self.cfg.var("X86SIM_JETSAM") != "0" {
-            service(&self.cfg, st, "jetsam", &["jetsam".as_ref()], &[]);
+            let passkit = self.cfg.var("X86SIM_ENABLE_PASSKIT");
+            let keep_daemons = self.cfg.var("X86SIM_KEEP_DAEMONS");
+            let mut extra: Vec<(&str, &str)> = Vec::new();
+            if !passkit.is_empty() {
+                extra.push(("X86SIM_ENABLE_PASSKIT", &passkit));
+            }
+            if !keep_daemons.is_empty() {
+                extra.push(("X86SIM_KEEP_DAEMONS", &keep_daemons));
+            }
+            service(&self.cfg, st, "jetsam", &["jetsam".as_ref()], &extra);
         }
         if self.cfg.var("X86SIM_MDNS") != "0" {
             service(&self.cfg, st, "mdnsresponder", &["mdnsresponder".as_ref(), &os(&st.join("mDNSResponder"))], &[]);
