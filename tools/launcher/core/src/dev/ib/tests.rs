@@ -885,4 +885,12 @@ fn generic_gamma22_gray_and_variation_attr_normalizer() {
     assert!(!dp_norm.contains("<locale"));
     assert!(!dp_norm.contains("<date "));
     assert!(super::super::xmltree::parse(dp_norm.as_bytes()).is_ok());
+
+    let custom_con = r#"<view id="v0" customClass="KeepMe"><constraints><constraint firstItem="a" firstAttribute="height" constant="1" id="Thu-MY-dQm" customClass="HairlineConstraint" customModule="OMaps" customModuleProvider="target"/></constraints></view>"#;
+    let con_norm = strip_unsupported_sweetpad_constraint_attr(custom_con, "customClass");
+    assert!(con_norm.contains(r#"customClass="KeepMe""#));
+    assert!(!con_norm.contains("HairlineConstraint"));
+    assert!(!con_norm.contains("customModule"));
+    assert!(con_norm.contains(r#"id="Thu-MY-dQm""#));
+    assert!(super::super::xmltree::parse(con_norm.as_bytes()).is_ok());
 }

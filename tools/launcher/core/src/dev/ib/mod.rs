@@ -962,6 +962,36 @@ pub(crate) fn strip_unsupported_sweetpad_variation_attr(xml: &str, attr: &str) -
         .into_owned()
 }
 
+pub(crate) fn strip_unsupported_sweetpad_constraint_attr(xml: &str, attr: &str) -> String {
+    let Ok(con_re) = regex_lite::Regex::new(r"<constraint\b[^>]*>") else {
+        return xml.to_string();
+    };
+    let attrs: &[&str] = if attr == "customClass" {
+        &["customClass", "customModule", "customModuleProvider"]
+    } else {
+        &[attr]
+    };
+    let res: Vec<regex_lite::Regex> = attrs
+        .iter()
+        .filter_map(|a| {
+            let ea = regex_lite::escape(a);
+            regex_lite::Regex::new(&format!(r#"\s+{ea}="[^"]*""#)).ok()
+        })
+        .collect();
+    if res.is_empty() {
+        return xml.to_string();
+    }
+    con_re
+        .replace_all(xml, |caps: &regex_lite::Captures| {
+            let mut s = caps[0].to_string();
+            for re in &res {
+                s = re.replace_all(&s, "").into_owned();
+            }
+            s
+        })
+        .into_owned()
+}
+
 pub(crate) fn strip_unsupported_sweetpad_scene_object(xml: &str, tag: &str) -> String {
     let Ok(doc) = super::xmltree::parse(xml.as_bytes()) else {
         return xml.to_string();
@@ -1193,6 +1223,7 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
     let unsupported_scene_obj_re = regex_lite::Regex::new(r"unsupported scene object <([A-Za-z0-9_]+)>").ok()?;
     let unsupported_view_re = regex_lite::Regex::new(r"<([A-Za-z0-9_]+)> isn't a view SweetPad's ibtool \w+ yet").ok()?;
     let unsupported_variation_attr_re = regex_lite::Regex::new(r"unsupported variation attribute ([A-Za-z0-9_]+)").ok()?;
+    let unsupported_constraint_attr_re = regex_lite::Regex::new(r"the constraint [A-Za-z0-9_-]+'s ([A-Za-z0-9_]+) isn't something SweetPad's ibtool \w+ yet").ok()?;
 
     let strip_from_err = |cur: &mut String, combined: &str| -> bool {
         let mut found_any = false;
@@ -1261,6 +1292,14 @@ fn retry_sweetpad_without_top_level_bar_button_items(real: &Path, argv: &[String
         for cap in unsupported_variation_attr_re.captures_iter(combined) {
             let attr = &cap[1];
             let next = strip_unsupported_sweetpad_variation_attr(cur, attr);
+            if next != *cur {
+                *cur = next;
+                found_any = true;
+            }
+        }
+        for cap in unsupported_constraint_attr_re.captures_iter(combined) {
+            let attr = &cap[1];
+            let next = strip_unsupported_sweetpad_constraint_attr(cur, attr);
             if next != *cur {
                 *cur = next;
                 found_any = true;
