@@ -3820,6 +3820,8 @@ struct ActivePass {
     all_written_attachments: Vec<u64>,
     /// If set, stores `((dst_root, level, slice), digest)` into `subpass_cache` after execution.
     pending_subpass_cache: Option<((u64, u32, u32), [u64; 2])>,
+    /// Inv 155: if set, captures the finished external render pass's color0 into a private shadow texture.
+    pending_shadow_capture: Option<(PassShadowKey, u64)>,
     /// Writable textures bound via `C_RE_TEXTURE` in this pass; `alpha_state` is invalidated
     /// lazily on `C_RE_DRAW*` only when the active RPS has `may_write_texture == true`.
     writable_bound_tex: Vec<u64>,
@@ -3848,6 +3850,7 @@ impl Default for ActivePass {
             secondary_written_colors: Vec::new(),
             all_written_attachments: Vec::new(),
             pending_subpass_cache: None,
+            pending_shadow_capture: None,
             writable_bound_tex: Vec::new(),
             pass_alpha: TexAlphaState::NonOpaque,
             diag: None,
@@ -4143,10 +4146,17 @@ pub struct State {
     empty_cbs_elided: u64,
     pso_names: IdMap<Arc<str>>,
     rps_meta: IdMap<RpsMeta>,
+    rps_has_stencil: IdMap<bool>,
+    dss_uses_stencil: IdMap<bool>,
     elision_pso: IdMap<ElisionPsoInfo>,
     tex_gen_state: RefCell<TexGenState>,
     pending_gpu_written_bufs: IdSet,
     unchanged_subpasses_elided: Cell<u64>,
+    pass_content_shadows: Vec<PassContentShadow>,
+    scratch_stencils_stripped: Cell<u64>,
+    scratch_stencil_clears_elided: Cell<u64>,
+    shadow_passes_copied: Cell<u64>,
+    skia_quad_logs: Cell<u32>,
     opaque_tex: RefCell<IdMap<TexAlphaState>>,
     empty_passes_elided: Cell<u64>,
     quad_clears_folded: Cell<u64>,
@@ -4173,6 +4183,38 @@ pub struct State {
 const MAX_TEX_POOL_SINGLE_BYTES: u64 = 16 << 20;
 const MAX_TEX_POOL_TOTAL_BYTES: u64 = 64 << 20;
 const MAX_TEX_POOL_ENTRIES: usize = 192;
+
+const MAX_PASS_SHADOW_SLOTS: usize = 2;
+const MIN_PASS_SHADOW_DIM: u32 = 64;
+const MAX_PASS_SHADOW_BYTES: u64 = 16 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PassShadowKey {
+    queue: u64,
+    digest: [u64; 2],
+    width: u32,
+    height: u32,
+    format_raw: u32,
+}
+
+struct PassContentShadow {
+    key: PassShadowKey,
+    alpha_state: TexAlphaState,
+    // Drop `tex` before `_index` so the descriptor index is released only after VkImageView dies.
+    tex: Texture,
+    _index: Option<Arc<HeldIndex>>,
+}
+
+enum SubpassElisionPlan {
+    SameTarget {
+        cache_key: (u64, u32, u32),
+        digest: [u64; 2],
+    },
+    ShadowCopy {
+        key: PassShadowKey,
+        dst_id: u64,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TexPoolKey {
@@ -4329,7 +4371,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4344,7 +4386,10 @@ impl State {
             self.tex_pool_parks,
             self.cpu_premul_blits.get(),
             self.cpu_copy_blits.get(),
-            self.empty_cbs_elided
+            self.empty_cbs_elided,
+            self.scratch_stencils_stripped.get(),
+            self.scratch_stencil_clears_elided.get(),
+            self.shadow_passes_copied.get()
         );
         let mut qrows: Vec<(u64, u64, u64, u64)> = self
             .queue_stats
@@ -4542,10 +4587,17 @@ impl State {
             empty_cbs_elided: 0,
             pso_names: IdMap::default(),
             rps_meta: IdMap::default(),
+            rps_has_stencil: IdMap::default(),
+            dss_uses_stencil: IdMap::default(),
             elision_pso: IdMap::default(),
             tex_gen_state: RefCell::new(TexGenState::default()),
             pending_gpu_written_bufs: IdSet::default(),
             unchanged_subpasses_elided: Cell::new(0),
+            pass_content_shadows: Vec::new(),
+            scratch_stencils_stripped: Cell::new(0),
+            scratch_stencil_clears_elided: Cell::new(0),
+            shadow_passes_copied: Cell::new(0),
+            skia_quad_logs: Cell::new(0),
             opaque_tex: RefCell::new(IdMap::default()),
             empty_passes_elided: Cell::new(0),
             quad_clears_folded: Cell::new(0),
@@ -4727,6 +4779,7 @@ impl State {
         active_pass.color0_resolve_unorm8 = false;
         active_pass.secondary_written_colors.clear();
         active_pass.all_written_attachments.clear();
+        active_pass.pending_shadow_capture = None;
         active_pass.writable_bound_tex.clear();
         active_pass.pass_alpha = TexAlphaState::NonOpaque;
         active_pass.viewport = None;
@@ -5143,6 +5196,7 @@ impl State {
                     let removed_obj = self.objs.remove(&id);
                     self.queue_helper_epoch.remove(&id);
                     self.queue_tails.remove(&id);
+                    self.pass_content_shadows.retain(|s| s.key.queue != id);
                     self.mirrors.remove(&id);
                     let was_proxy = self.proxies.remove(&id).is_some();
                     let was_proxy_view = self.proxy_views.remove(&id).is_some();
@@ -5154,6 +5208,8 @@ impl State {
                     let removed_kind = self.kinds.remove(&id);
                     self.pso_names.remove(&id);
                     self.rps_meta.remove(&id);
+                    self.rps_has_stencil.remove(&id);
+                    self.dss_uses_stencil.remove(&id);
                     self.elision_pso.remove(&id);
                     self.pending_gpu_written_bufs.remove(&id);
                     self.opaque_tex.borrow_mut().remove(&id);
@@ -6357,11 +6413,12 @@ impl State {
                 }
             }
             if meta.single_color_only && !meta.preserves_opaque_alpha {
-                static SKIA_QUAD_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 match classify_skia_pixel_quad(&desc) {
                     Ok(sq) => {
                         meta.skia_quad = Some(sq);
-                        if SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        let n = self.skia_quad_logs.get();
+                        if n < 4 {
+                            self.skia_quad_logs.set(n + 1);
                             eprintln!(
                                 "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
                                 self.conn, id
@@ -6369,9 +6426,9 @@ impl State {
                         }
                     }
                     Err(reason) => {
-                        if desc.vertex_descriptor.is_some()
-                            && SKIA_QUAD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
-                        {
+                        let n = self.skia_quad_logs.get();
+                        if desc.vertex_descriptor.is_some() && n < 4 {
+                            self.skia_quad_logs.set(n + 1);
                             eprintln!(
                                 "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
                                 self.conn, id
@@ -6469,6 +6526,7 @@ impl State {
                 self.elision_pso.insert(id, ei);
             }
         }
+        self.rps_has_stencil.insert(id, desc.stencil_format.is_some());
         self.rps_meta.insert(id, meta);
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
@@ -6493,7 +6551,16 @@ impl State {
         };
         d.front_face_stencil = face(r)?;
         d.back_face_stencil = face(r)?;
+        let stencil_active = |s: &StencilDescriptor| -> bool {
+            (s.read_mask != 0 && s.stencil_compare_function != CompareFunction::Always)
+                || (s.write_mask != 0
+                    && (s.stencil_failure_operation != StencilOperation::Keep
+                        || s.depth_failure_operation != StencilOperation::Keep
+                        || s.depth_stencil_pass_operation != StencilOperation::Keep))
+        };
+        let uses_stencil = stencil_active(&d.front_face_stencil) || stencil_active(&d.back_face_stencil);
         let s = self.device.new_depth_stencil_state(&d);
+        self.dss_uses_stencil.insert(id, uses_stencil);
         self.objs.insert(id, Obj::Dss(s));
         self.tex_gen_state.borrow_mut().on_obj_new(id);
         Ok(())
@@ -6837,21 +6904,206 @@ impl State {
         }
     }
 
-    /// Computes a deterministic 128-bit digest of a pure single-color `Kind::TexPrivate` offscreen
-    /// render pass (`LoadAction::Clear` or `DontCare`, `StoreAction::Store`) when every read input
-    /// (buffers, vertex inputs, samplers, and non-external private textures) is provably captured.
+    /// Inv 155 Patch C1: inspects a scratch-only (`StoreAction::DontCare`, no depth) stencil
+    /// attachment before opening a render pass. When no draw in the pass uses stencil test or write:
+    /// - strips `pass.stencil_attachment` if every bound RPS also has `stencil_format == None`
+    ///   (100% Vulkan pipeline-format compatible), or
+    /// - downgrades `LoadAction::Clear -> DontCare` when any bound RPS declares a stencil format,
+    ///   eliminating unused stencil clear bandwidth without violating Vulkan attachment format rules.
+    /// Returns `true` conservatively if any draw may read or write stencil.
+    fn optimize_scratch_stencil(
+        &self,
+        pass: &mut RenderPassDescriptor,
+        cmds: &[(u32, &[u8])],
+        pass_idx: usize,
+        end_idx: usize,
+    ) -> bool {
+        if pass.stencil_attachment.texture.is_none() {
+            return false;
+        }
+        if pass.stencil_attachment.resolve_texture.is_some()
+            || pass.stencil_attachment.store_action != StoreAction::DontCare
+            || pass.depth_attachment.texture.is_some()
+        {
+            return true;
+        }
+        let mut cur_dss: u64 = 0;
+        let mut cur_rps: u64 = 0;
+        let mut any_dss_stencil = false;
+        let mut any_rps_stencil = false;
+        for &(kind, body) in &cmds[pass_idx + 1..end_idx] {
+            let mut c = Rd::new(body);
+            match kind {
+                C_RE_DSS => {
+                    let id = c.u64();
+                    if c.short {
+                        return true;
+                    }
+                    cur_dss = id;
+                }
+                C_RE_PIPELINE => {
+                    let id = c.u64();
+                    if c.short {
+                        any_rps_stencil = true;
+                    } else {
+                        cur_rps = id;
+                    }
+                }
+                C_RE_DRAW | C_RE_DRAW_INDEXED | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => {
+                    if cur_dss != 0 && self.dss_uses_stencil.get(&cur_dss).copied().unwrap_or(true) {
+                        any_dss_stencil = true;
+                    }
+                    if cur_rps == 0 || self.rps_has_stencil.get(&cur_rps).copied().unwrap_or(true) {
+                        any_rps_stencil = true;
+                    }
+                    if any_dss_stencil {
+                        return true;
+                    }
+                }
+                C_RE_BUFFER
+                | C_RE_BUFFER_OFFSET
+                | C_RE_BYTES
+                | C_RE_TEXTURE
+                | C_RE_SAMPLER
+                | C_RE_VIEWPORT
+                | C_RE_VIEWPORTS
+                | C_RE_SCISSOR
+                | C_RE_SCISSORS
+                | C_RE_CULL
+                | C_RE_WINDING
+                | C_RE_FILL
+                | C_RE_DEPTH_CLIP
+                | C_RE_DEPTH_BIAS
+                | C_RE_STENCIL_REF
+                | C_RE_BLEND_COLOR
+                | C_RE_USE => {}
+                _ => return true,
+            }
+        }
+        if !any_rps_stencil {
+            pass.stencil_attachment = Default::default();
+            self.scratch_stencils_stripped
+                .set(self.scratch_stencils_stripped.get() + 1);
+        } else if pass.stencil_attachment.load_action == LoadAction::Clear {
+            pass.stencil_attachment.load_action = LoadAction::DontCare;
+            self.scratch_stencil_clears_elided
+                .set(self.scratch_stencil_clears_elided.get() + 1);
+        }
+        false
+    }
+
+    /// Inv 155 Patch C2: snapshots a freshly rendered external single-color framebuffer into a
+    /// connection-private `TexPrivate` shadow texture (2-entry LRU per connection, scoped to one
+    /// queue) so subsequent identical passes on any swapchain drawable can copy instead of shading.
+    fn capture_pass_shadow(
+        &mut self,
+        cb: &CommandBuffer,
+        dst_id: u64,
+        key: PassShadowKey,
+        alpha_state: TexAlphaState,
+    ) {
+        let Ok(dst_tex) = self.tex(dst_id).cloned() else {
+            return;
+        };
+        let td = *dst_tex.descriptor();
+        let reuse_pos = self
+            .pass_content_shadows
+            .iter()
+            .rposition(|s| {
+                s.key.queue == key.queue
+                    && s.key.width == key.width
+                    && s.key.height == key.height
+                    && s.key.format_raw == key.format_raw
+            })
+            .filter(|_| self.pass_content_shadows.len() >= MAX_PASS_SHADOW_SLOTS);
+        let (tex, index_guard) = if let Some(pos) = reuse_pos {
+            let old = self.pass_content_shadows.remove(pos);
+            (old.tex, old._index)
+        } else {
+            if self.pass_content_shadows.len() >= MAX_PASS_SHADOW_SLOTS {
+                self.pass_content_shadows.pop();
+            }
+            let mut sd = td;
+            sd.texture_type = TextureType::Type2D;
+            sd.depth = 1;
+            sd.mipmap_level_count = 1;
+            sd.sample_count = 1;
+            sd.array_length = 1;
+            sd.storage_mode = StorageMode::Private;
+            sd.usage = TextureUsage::RENDER_TARGET;
+            sd.swizzle = TextureSwizzleChannels::DEFAULT;
+            let idx = if texture_reached(sd.pixel_format, sd.usage) {
+                match take_index(IndexClass::Texture) {
+                    Ok(i) => Some(i),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            let tex = match self.device.new_texture(&sd, idx) {
+                Ok(t) => t,
+                Err(_) => {
+                    if let Some(i) = idx {
+                        release_unused_index(IndexClass::Texture, i);
+                    }
+                    return;
+                }
+            };
+            (tex, idx.map(|i| Arc::new(HeldIndex(IndexClass::Texture, i))))
+        };
+        let Ok(mut be) = cb.blit_command_encoder() else {
+            return;
+        };
+        let copy_res = be.copy_from_texture(
+            &dst_tex,
+            place(0, 0, [0; 3]),
+            [key.width, key.height, 1],
+            &tex,
+            place(0, 0, [0; 3]),
+        );
+        be.end_encoding();
+        if copy_res.is_ok() {
+            self.pass_content_shadows.insert(
+                0,
+                PassContentShadow {
+                    key,
+                    alpha_state,
+                    tex,
+                    _index: index_guard,
+                },
+            );
+        }
+    }
+
+    /// Computes a deterministic 128-bit digest of a pure single-color render pass (`LoadAction::Clear`
+    /// or `DontCare`, `StoreAction::Store`, optional scratch-only `Stencil8` with `StoreAction::DontCare`)
+    /// when every read input (buffers, vertex inputs, samplers, and non-external private textures) is
+    /// provably captured. Returns:
+    /// - `SameTarget` for private/shared non-external targets (zero-copy pass elision), or
+    /// - `ShadowCopy` for large (`>= 64x64`) external `CAMetalLayer` drawables (private-shadow copy).
     /// Returns `None` conservatively if any resource, command, or size limit cannot be proven pure.
     fn compute_subpass_elision_digest(
         &self,
+        queue: u64,
         pass: &RenderPassDescriptor,
         ap: &ActivePass,
         cmds: &[(u32, &[u8])],
         pass_idx: usize,
         end_idx: usize,
         dirty_bufs: &IdSet,
-    ) -> Option<((u64, u32, u32), [u64; 2])> {
-        const MAX_HASH_BYTES: usize = 16 * 1024;
+        stencil_used_by_draws: bool,
+    ) -> Option<SubpassElisionPlan> {
+        const MAX_HASH_BYTES: usize = 64 * 1024;
         let att0 = &pass.color_attachments[0];
+        let has_scratch_stencil = pass.stencil_attachment.texture.is_some();
+        if has_scratch_stencil {
+            let sa = &pass.stencil_attachment;
+            let load_ok = sa.load_action == LoadAction::Clear
+                || (!stencil_used_by_draws && sa.load_action == LoadAction::DontCare);
+            if sa.resolve_texture.is_some() || sa.store_action != StoreAction::DontCare || !load_ok {
+                return None;
+            }
+        }
         if att0.texture.is_none()
             || att0.resolve_texture.is_some()
             || att0.depth_plane != 0
@@ -6859,7 +7111,6 @@ impl State {
             || !matches!(att0.store_action, StoreAction::Store)
             || pass.color_attachments[1..].iter().any(|a| a.texture.is_some())
             || pass.depth_attachment.texture.is_some()
-            || pass.stencil_attachment.texture.is_some()
             || pass.render_target_array_length > 1
             || pass.default_raster_sample_count > 1
             || ap.color0_id == 0
@@ -6871,19 +7122,52 @@ impl State {
         }
         let tg = self.tex_gen_state.borrow();
         let dst_root = tg.root_of(ap.color0_id);
-        if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate | Kind::TexShared, _)))
-            || tg.external.contains(&dst_root)
-            || tg.gen_of_root(dst_root) == 0
-        {
-            return None;
-        }
-        let cache_key = (dst_root, att0.level, att0.slice);
+        let is_external = tg.external.contains(&dst_root);
         let mut h = Hash128::new();
-        h.write_u64(0x5355_4250_4153_5331); // "SUBPASS1"
-        h.write_u64(dst_root);
-        h.write_u64(tg.view_gen(ap.color0_id));
-        h.write_u64(((att0.level as u64) << 32) | (att0.slice as u64));
+        let shadow_meta = if !is_external {
+            if !matches!(self.kinds.get(&dst_root), Some((Kind::TexPrivate | Kind::TexShared, _)))
+                || tg.gen_of_root(dst_root) == 0
+            {
+                return None;
+            }
+            h.write_u64(0x5355_4250_4153_5331); // "SUBPASS1"
+            h.write_u64(dst_root);
+            h.write_u64(tg.view_gen(ap.color0_id));
+            h.write_u64(((att0.level as u64) << 32) | (att0.slice as u64));
+            None
+        } else {
+            if att0.level != 0 || att0.slice != 0 {
+                return None;
+            }
+            let dst_tex = att0.texture.as_ref()?;
+            let td = dst_tex.descriptor();
+            if td.texture_type != TextureType::Type2D
+                || td.sample_count != 1
+                || td.swizzle != TextureSwizzleChannels::DEFAULT
+                || ap.pass_w != td.width
+                || ap.pass_h != td.height
+                || ap.pass_w < MIN_PASS_SHADOW_DIM
+                || ap.pass_h < MIN_PASS_SHADOW_DIM
+                || tex_bytes(td) > MAX_PASS_SHADOW_BYTES
+            {
+                return None;
+            }
+            let fmt_raw = td.pixel_format.as_raw();
+            h.write_u64(0x5348_4144_4f57_3031); // "SHADOW01"
+            h.write_u64(fmt_raw as u64);
+            Some(fmt_raw)
+        };
         h.write_u64(((ap.pass_w as u64) << 32) | (ap.pass_h as u64));
+        h.write_u64(if has_scratch_stencil {
+            let st_load = match pass.stencil_attachment.load_action {
+                LoadAction::Clear => 2u64,
+                LoadAction::DontCare => 0u64,
+                _ => return None,
+            };
+            (1u64 << 48) | (st_load << 32) | (pass.stencil_attachment.clear_stencil as u64)
+        } else {
+            0
+        });
         match att0.load_action {
             LoadAction::Clear => {
                 h.write_u64(2);
@@ -6897,6 +7181,7 @@ impl State {
         }
 
         let mut cur_rps: u64 = 0;
+        let mut draw_count: u32 = 0;
         let mut vert_bufs = [BufSlot::None; 16];
         let mut frag_bufs = [BufSlot::None; 16];
         let mut vert_texs = [0u64; 16];
@@ -7015,6 +7300,7 @@ impl State {
                     }
                 }
                 C_RE_DRAW | C_RE_DRAW_INDEXED => {
+                    draw_count = draw_count.saturating_add(1);
                     let info = self.elision_pso.get(&cur_rps)?;
                     h.write_u64(kind as u64);
                     h.write_u64(info.pso_gen);
@@ -7174,7 +7460,27 @@ impl State {
                 _ => return None,
             }
         }
-        Some((cache_key, h.finish()))
+        let digest = h.finish();
+        if let Some(format_raw) = shadow_meta {
+            if att0.load_action == LoadAction::DontCare && draw_count == 0 {
+                return None;
+            }
+            Some(SubpassElisionPlan::ShadowCopy {
+                key: PassShadowKey {
+                    queue,
+                    digest,
+                    width: ap.pass_w,
+                    height: ap.pass_h,
+                    format_raw,
+                },
+                dst_id: ap.color0_id,
+            })
+        } else {
+            Some(SubpassElisionPlan::SameTarget {
+                cache_key: (dst_root, att0.level, att0.slice),
+                digest,
+            })
+        }
     }
 
     fn is_quad_fast_pass(&self, pass: &RenderPassDescriptor, ap: &ActivePass) -> bool {
@@ -8294,37 +8600,91 @@ impl State {
                         continue;
                     }
                 }
+                let pass_end_idx = if !render_debug {
+                    find_render_pass_end(&cmds, cmd_idx)
+                } else {
+                    None
+                };
+                let stencil_used_by_draws = if let Some(end_idx) = pass_end_idx {
+                    self.optimize_scratch_stencil(&mut pass, &cmds, cmd_idx, end_idx)
+                } else {
+                    pass.stencil_attachment.texture.is_some()
+                };
                 if KNOBS.elide_unchanged_subpass && !render_debug {
-                    if let Some(end_idx) = find_render_pass_end(&cmds, cmd_idx) {
+                    if let Some(end_idx) = pass_end_idx {
                         enc.end()?;
                         self.finalize_active_pass(&mut active_pass);
-                        if let Some((cache_key, digest)) = self.compute_subpass_elision_digest(
+                        if let Some(plan) = self.compute_subpass_elision_digest(
+                            queue,
                             &pass,
                             &ap,
                             &cmds,
                             cmd_idx,
                             end_idx,
                             &cb_gpu_written_bufs,
+                            stencil_used_by_draws,
                         ) {
-                            let hit = {
-                                let tg = self.tex_gen_state.borrow();
-                                let cur_dst_gen = tg.gen_of_root(cache_key.0);
-                                tg.subpass_cache
-                                    .get(&cache_key)
-                                    .is_some_and(|e| e.dst_gen == cur_dst_gen && e.digest == digest)
-                            };
-                            if hit {
-                                if let Some(s) = &mut sum {
-                                    for &(pk, pb) in &cmds[cmd_idx..=end_idx] {
-                                        self.summarize(s, pk, pb);
+                            match plan {
+                                SubpassElisionPlan::SameTarget { cache_key, digest } => {
+                                    let hit = {
+                                        let tg = self.tex_gen_state.borrow();
+                                        let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                        tg.subpass_cache
+                                            .get(&cache_key)
+                                            .is_some_and(|e| e.dst_gen == cur_dst_gen && e.digest == digest)
+                                    };
+                                    if hit {
+                                        if let Some(s) = &mut sum {
+                                            for &(pk, pb) in &cmds[cmd_idx..=end_idx] {
+                                                self.summarize(s, pk, pb);
+                                            }
+                                        }
+                                        self.unchanged_subpasses_elided
+                                            .set(self.unchanged_subpasses_elided.get() + 1);
+                                        cmd_idx = end_idx + 1;
+                                        continue;
                                     }
+                                    ap.pending_subpass_cache = Some((cache_key, digest));
                                 }
-                                self.unchanged_subpasses_elided
-                                    .set(self.unchanged_subpasses_elided.get() + 1);
-                                cmd_idx = end_idx + 1;
-                                continue;
+                                SubpassElisionPlan::ShadowCopy { key, dst_id } => {
+                                    if let Some(pos) =
+                                        self.pass_content_shadows.iter().position(|e| e.key == key)
+                                    {
+                                        let entry = self.pass_content_shadows.remove(pos);
+                                        let dst_tex = self.tex(dst_id)?.clone();
+                                        let mut be = cb.blit_command_encoder().map_err(err("shadow blit encoder"))?;
+                                        let copy_res = be
+                                            .copy_from_texture(
+                                                &entry.tex,
+                                                place(0, 0, [0; 3]),
+                                                [key.width, key.height, 1],
+                                                &dst_tex,
+                                                place(0, 0, [0; 3]),
+                                            )
+                                            .map_err(err("shadow copy"));
+                                        be.end_encoding();
+                                        let alpha_state = entry.alpha_state;
+                                        self.pass_content_shadows.insert(0, entry);
+                                        copy_res?;
+                                        cb_has_gpu_work = true;
+                                        for &(pk, pb) in &cmds[cmd_idx..=end_idx] {
+                                            if let Some(s) = &mut sum {
+                                                self.summarize(s, pk, pb);
+                                            }
+                                            if track_mirrors {
+                                                self.sync.record_command(&mut self.cb_access, pk, pb);
+                                            }
+                                        }
+                                        self.set_tex_alpha_state(dst_id, alpha_state);
+                                        self.tex_gen_state.borrow_mut().bump(dst_id);
+                                        self.shadow_passes_copied
+                                            .set(self.shadow_passes_copied.get() + 1);
+                                        cmd_idx = end_idx + 1;
+                                        continue;
+                                    }
+                                    ap.pending_shadow_capture = Some((key, dst_id));
+                                }
                             }
-                            ap.pending_subpass_cache = Some((cache_key, digest));
                         }
                     }
                 }
@@ -8491,7 +8851,12 @@ impl State {
                 }
                 C_RE_END => {
                     enc.end()?;
+                    let captured_alpha = active_pass.pass_alpha;
+                    let pending_shadow = active_pass.pending_shadow_capture.take();
                     self.finalize_active_pass(&mut active_pass);
+                    if let Some((shadow_key, dst_id)) = pending_shadow {
+                        self.capture_pass_shadow(&cb, dst_id, shadow_key, captured_alpha);
+                    }
                     if render_debug {
                         SAMPLED_MATCH.with(|c| c.set(false));
                         let sampled: Vec<(Texture, u64)> = SAMPLED.with(|v| v.borrow_mut().drain(..).collect());
@@ -9730,6 +10095,7 @@ impl State {
             secondary_written_colors,
             all_written_attachments,
             pending_subpass_cache: None,
+            pending_shadow_capture: None,
             writable_bound_tex: Vec::new(),
             pass_alpha,
             diag,
@@ -12494,10 +12860,152 @@ mod tests {
         s.cb_commit(1, 16, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
         assert_eq!(s.unchanged_subpasses_elided.get(), 3);
 
-        // Marking 201 external (IOSurface / BrokerPlane / TexOverBuf) must block elision.
+        // Marking 201 external (IOSurface / BrokerPlane / TexOverBuf) must block same-target elision.
         s.tex_gen_state.borrow_mut().external.insert(201);
         s.cb_commit(1, 17, &mut Rd::new(&build_clear_cb_body(201, 2, 0.5).0)).unwrap();
         assert_eq!(s.unchanged_subpasses_elided.get(), 3);
+    }
+
+    #[test]
+    fn inv155_scratch_stencil_optimization_and_external_shadow_copy_elision() {
+        let Ok((device, _)) = crate::open_device() else {
+            return;
+        };
+        let mut s = State::new(device.clone(), Arc::new(|_, _, _| {})).unwrap();
+        let make_tex_req = |id: u64, fmt: u32, w: u64, h: u64, usage: u64, opts: u64| {
+            let mut td = Wr::default();
+            td.u64(id)
+                .u32(2) // TextureType::Type2D
+                .u32(fmt)
+                .u64(w)
+                .u64(h)
+                .u64(1)
+                .u32(1)
+                .u32(1)
+                .u64(1)
+                .u64(opts)
+                .u64(usage)
+                .u32(0x05040302)
+                .u32(1);
+            td
+        };
+        // Two 64x64 BGRA8 swapchain drawables (300, 301) marked external, plus a 64x64 Stencil8 (302).
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(300, 80, 64, 64, 5, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(301, 80, 64, 64, 5, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        assert_eq!(&s.handle(TEX_NEW, &make_tex_req(302, 253, 64, 64, 4, 0x20).0, None).unwrap()[..4], &[0; 4]);
+        s.tex_gen_state.borrow_mut().external.insert(300);
+        s.tex_gen_state.borrow_mut().external.insert(301);
+
+        // Two queues (1 and 2) to verify strict queue isolation.
+        let mut q1 = Wr::default();
+        q1.u64(1);
+        assert!(s.handle(QUEUE_NEW, &q1.0, None).is_none());
+        let mut q2 = Wr::default();
+        q2.u64(2);
+        assert!(s.handle(QUEUE_NEW, &q2.0, None).is_none());
+
+        let build_clear_cb = |tex_id: u64, stencil_id: u64, clear_r: f64| {
+            let mut pass_body = Wr::default();
+            let write_att = |w: &mut Wr, tid: u64, ld: u32, st: u32, cr: f64| {
+                w.u64(tid)
+                    .u32(0)
+                    .u32(0)
+                    .u32(0)
+                    .u32(ld)
+                    .u32(st)
+                    .u32(0)
+                    .f64(cr)
+                    .f64(0.0)
+                    .f64(0.0)
+                    .f64(1.0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(0);
+            };
+            write_att(&mut pass_body, tex_id, 2, 1, clear_r); // Clear, Store
+            for _ in 1..MAX_COLOR {
+                write_att(&mut pass_body, 0, 0, 0, 0.0);
+            }
+            write_att(&mut pass_body, 0, 0, 0, 0.0); // depth
+            if stencil_id != 0 {
+                write_att(&mut pass_body, stencil_id, 2, 0, 0.0); // Clear, DontCare (scratch stencil)
+            } else {
+                write_att(&mut pass_body, 0, 0, 0, 0.0);
+            }
+            pass_body.u64(64).u64(64).u64(0).u64(1);
+            let mut cb = Wr::default();
+            cb.u32(2).u32(0);
+            cb.u32(C_RENDER_PASS).u32(pass_body.0.len() as u32);
+            cb.0.extend_from_slice(&pass_body.0);
+            cb.u32(C_RE_END).u32(0);
+            cb
+        };
+
+        // 1. First pass on external drawable 300 with scratch stencil 302: strips unused stencil and captures shadow.
+        s.cb_commit(1, 100, &mut Rd::new(&build_clear_cb(300, 302, 0.5).0)).unwrap();
+        assert_eq!(s.scratch_stencils_stripped.get(), 1);
+        assert_eq!(s.shadow_passes_copied.get(), 0);
+        assert_eq!(s.unchanged_subpasses_elided.get(), 0);
+
+        // 2. Identical pass targeting sibling swapchain drawable 301 on same queue 1 -> SHADOW COPY HIT!
+        s.cb_commit(1, 101, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
+        assert_eq!(s.shadow_passes_copied.get(), 1);
+        assert_eq!(s.unchanged_subpasses_elided.get(), 0);
+
+        // 3. Mutating clear_color to 0.25 misses and populates slot 2 of the 2-entry private shadow LRU.
+        s.cb_commit(1, 102, &mut Rd::new(&build_clear_cb(300, 302, 0.25).0)).unwrap();
+        assert_eq!(s.shadow_passes_copied.get(), 1);
+
+        // 4. Repeating 0.25 on drawable 301 hits slot 0, and returning to 0.5 on drawable 300 hits slot 1!
+        s.cb_commit(1, 103, &mut Rd::new(&build_clear_cb(301, 302, 0.25).0)).unwrap();
+        assert_eq!(s.shadow_passes_copied.get(), 2);
+        s.cb_commit(1, 104, &mut Rd::new(&build_clear_cb(300, 302, 0.5).0)).unwrap();
+        assert_eq!(s.shadow_passes_copied.get(), 3);
+
+        // 5. Different queue (queue 2) must NEVER alias queue 1's shadow texture (fail-closed miss).
+        s.cb_commit(2, 105, &mut Rd::new(&build_clear_cb(301, 302, 0.5).0)).unwrap();
+        assert_eq!(s.shadow_passes_copied.get(), 3);
+
+        // 6. Verify optimize_scratch_stencil: RPS with stencil format downgrades Clear->DontCare instead of stripping,
+        // and active stencil DSS preserves Clear fail-closed.
+        let mut pass = RenderPassDescriptor::default();
+        pass.stencil_attachment.texture = Some(s.tex(302).unwrap().clone());
+        pass.stencil_attachment.load_action = LoadAction::Clear;
+        pass.stencil_attachment.store_action = StoreAction::DontCare;
+        s.rps_has_stencil.insert(500, true);
+        s.dss_uses_stencil.insert(600, false);
+        s.dss_uses_stencil.insert(601, true);
+        let mut rps_body = Wr::default();
+        rps_body.u64(500);
+        let mut dss_off = Wr::default();
+        dss_off.u64(600);
+        let mut dss_on = Wr::default();
+        dss_on.u64(601);
+        let mut draw_body = Wr::default();
+        draw_body.u32(3).u32(0).u32(3).u32(1).u32(0);
+
+        let cmds_off: Vec<(u32, &[u8])> = vec![
+            (C_RENDER_PASS, &[]),
+            (C_RE_PIPELINE, &rps_body.0),
+            (C_RE_DSS, &dss_off.0),
+            (C_RE_DRAW, &draw_body.0),
+            (C_RE_END, &[]),
+        ];
+        assert!(!s.optimize_scratch_stencil(&mut pass, &cmds_off, 0, 4));
+        assert!(pass.stencil_attachment.texture.is_some());
+        assert_eq!(pass.stencil_attachment.load_action, LoadAction::DontCare);
+        assert_eq!(s.scratch_stencil_clears_elided.get(), 1);
+
+        pass.stencil_attachment.load_action = LoadAction::Clear;
+        let cmds_on: Vec<(u32, &[u8])> = vec![
+            (C_RENDER_PASS, &[]),
+            (C_RE_PIPELINE, &rps_body.0),
+            (C_RE_DSS, &dss_on.0),
+            (C_RE_DRAW, &draw_body.0),
+            (C_RE_END, &[]),
+        ];
+        assert!(s.optimize_scratch_stencil(&mut pass, &cmds_on, 0, 4));
+        assert_eq!(pass.stencil_attachment.load_action, LoadAction::Clear);
     }
 
     #[test]
