@@ -146,6 +146,7 @@ static const GuestFn kFns[] = {
     {"_pthread_mutex_lock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_unlock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_trylock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
+    {"__platform_memset", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
 };
 
 static const GuestFn *find(const std::string &n) {

@@ -4553,7 +4553,7 @@ pub struct State {
 }
 
 const MAX_TEX_POOL_SINGLE_BYTES: u64 = 16 << 20;
-const MAX_TEX_POOL_TOTAL_BYTES: u64 = 96 << 20;
+const MAX_TEX_POOL_TOTAL_BYTES: u64 = 192 << 20;
 const MAX_TEX_POOL_ENTRIES: usize = 384;
 
 const MAX_PASS_SHADOW_SLOTS: usize = 2;
