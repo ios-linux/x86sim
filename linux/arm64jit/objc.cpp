@@ -204,6 +204,7 @@ void native_objc_prepare(const std::string &cache_path) {
             "_objc_retain", "_objc_release", "_objc_opt_class", "_objc_opt_isKindOfClass",
             "_objc_autorelease", "_objc_opt_self", "_objc_opt_new", "_objc_alloc",
             "_objc_alloc_init", "_objc_allocWithZone", "_objc_rootAllocWithZone",
+            "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop", "_objc_rootAutorelease",
             "_object_remove_associations", "_objc_getAssociatedObject",
             "_objc_loadWeakRetained", "_objc_storeWeak",
         };

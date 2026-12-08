@@ -1139,8 +1139,12 @@ static void profile_tick() {
     if (const std::string bc = Dynarmic::A64::Jit::BlockCountHistogram(); !bc.empty()) logf("profile: %s", bc.c_str());
     std::string top;
     for (const auto &[n, pc] : Dynarmic::A64::Jit::TopThunkTargets(12)) {
-        char b[48];
-        snprintf(b, sizeof b, " %#llx:%llu", (unsigned long long)pc, (unsigned long long)n);
+        const std::string w = where(pc);
+        char b[160];
+        if (!w.empty() && w != "cache")
+            snprintf(b, sizeof b, " %#llx(%s):%llu", (unsigned long long)pc, w.c_str(), (unsigned long long)n);
+        else
+            snprintf(b, sizeof b, " %#llx:%llu", (unsigned long long)pc, (unsigned long long)n);
         top += b;
     }
     if (!top.empty()) logf("profile: dispatcher lookups by pc:%s", top.c_str());

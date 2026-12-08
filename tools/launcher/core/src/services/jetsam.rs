@@ -61,6 +61,7 @@ const BACKGROUND_CPU: &[&str] = &[
     // when stalled), and `assetsd` (foreground PHPicker asset-export XPC responder) at normal
     // SCHED_OTHER priority to avoid CFS SCHED_IDLE priority inversion.
     "mediaremoted", "iconservicesagent", "cloudd", "provjobd", "managedappdistr", "managedappdistributiond",
+    "nanotimekitcomp", "nanotimekitcompaniond",
 ];
 /// pure streaming-decompression XPC helpers (per-PID private XPC services owned by mobileassetd, never serving app
 /// MachServices) plus background telemetry/provisioning daemons (`biomed`, `provjobd*`, `managedappdistr*`) that can
@@ -73,6 +74,7 @@ const EXTRACTION_HELPERS: &[&str] = &[
     "StreamingUnzipService", "StreamingUnzipService.privileged", "StreamingUnzipS",
     "com.apple.StreamingUnzipService", "com.apple.StreamingUnzipService.privileged", "com.apple.Strea",
     "biomed", "provjobd", "managedappdistr", "managedappdistributiond",
+    "nanotimekitcomp", "nanotimekitcompaniond",
 ];
 /// Apple Pay / Wallet / FinanceKit daemons paused during foreground app runs in fast CI mode by default, but kept
 /// awake (under `BACKGROUND_CPU` SCHED_IDLE) when `--passkit` / `X86SIM_ENABLE_PASSKIT=1` / `X86SIM_KEEP_DAEMONS` is
@@ -622,6 +624,7 @@ pub fn is_background_cpu(exe: &str) -> bool {
         || name.starts_with("com.apple.siri.")
         || name.starts_with("provjobd")
         || name.starts_with("managedappdistr")
+        || name.starts_with("nanotimekitcomp")
 }
 
 /// True when `exe` is a private streaming-decompression XPC helper or background daemon safe to SIGSTOP while a foreground app runs.
@@ -630,6 +633,7 @@ pub fn is_extraction_helper(exe: &str) -> bool {
     EXTRACTION_HELPERS.contains(&name)
         || name.starts_with("provjobd")
         || name.starts_with("managedappdistr")
+        || name.starts_with("nanotimekitcomp")
 }
 
 /// True when `exe` is an Apple Pay / Wallet / FinanceKit daemon (`passd`, `financed`).
@@ -1596,6 +1600,9 @@ mod tests {
         assert!(!is_soft_background_cpu("/usr/libexec/backboardd"));
         assert!(!is_soft_background_cpu("/System/Library/TextInput/kbd"));
         assert!(!is_soft_background_cpu("/usr/libexec/diagnosticd"));
+    assert!(is_extraction_helper("/usr/libexec/nanotimekitcompaniond"));
+    assert!(is_extraction_helper("nanotimekitcomp"));
+    assert!(is_background_cpu("nanotimekitcomp"));
         assert!(!is_soft_background_cpu("/usr/libexec/runningboardd"));
         assert!(!is_soft_background_cpu("/var/containers/Bundle/Application/X/Qualification.app/Qualification"));
         assert!(is_soft_background_cpu("/usr/libexec/logd"));

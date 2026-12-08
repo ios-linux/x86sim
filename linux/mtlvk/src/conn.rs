@@ -2001,6 +2001,92 @@ impl<'a> SpirvView<'a> {
         (!vals.is_empty()).then_some(vals.as_slice())
     }
 
+    fn dump_fixed_lpf_branch2(&self, words: &[u32], id: u32) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static DUMPS: AtomicU32 = AtomicU32::new(0);
+        let peeled = self.peel_identity(id);
+        let Some(&(Self::OP_LOAD, linst)) = self.defs.get(&peeled) else {
+            return;
+        };
+        if linst.len() < 4 {
+            return;
+        }
+        let ptr = linst[3];
+        let Some(stores) = self.untainted_fn_stores(ptr) else {
+            return;
+        };
+        if stores.len() != 2 {
+            return;
+        }
+        let s1 = self.peel_identity(stores[0]);
+        let s2 = self.peel_identity(stores[1]);
+        let s1_is_sample = matches!(
+            self.defs.get(&s1),
+            Some(&(Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD, _))
+        );
+        let s2_is_rgb_a = matches!(
+            self.defs.get(&s2),
+            Some(&(Self::OP_VECTOR_SHUFFLE, sinst)) if sinst.len() == 9 && sinst[5..9] == [0, 1, 2, 7]
+        );
+        if !s1_is_sample || !s2_is_rgb_a {
+            return;
+        }
+        let seq = DUMPS.fetch_add(1, Ordering::Relaxed);
+        if seq >= 2 {
+            return;
+        }
+        let lo = s1.saturating_sub(4);
+        let hi = s2.saturating_add(6);
+        let mut consts: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut body_ops: Vec<(u16, Vec<u32>)> = Vec::new();
+        let mut ref_ids: HashSet<u32> = HashSet::new();
+        let mut i = 5usize;
+        let mut in_fn = false;
+        while i < words.len() {
+            let head = words[i];
+            let wc = (head >> 16) as usize;
+            let op = (head & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            let inst = &words[i..i + wc];
+            i += wc;
+            match op {
+                43 | 44 if wc >= 3 => {
+                    consts.insert(inst[2], inst[1..wc.min(10)].to_vec());
+                }
+                Self::OP_FUNCTION => in_fn = true,
+                Self::OP_FUNCTION_END => in_fn = false,
+                _ if in_fn => {
+                    let keep = matches!(op, 247 | 248 | 249 | 250)
+                        || (op == Self::OP_STORE && wc >= 3 && inst[1] == ptr)
+                        || (wc >= 3 && inst[2] >= lo && inst[2] <= hi);
+                    if keep {
+                        for &w in &inst[1..] {
+                            ref_ids.insert(w);
+                        }
+                        body_ops.push((op, inst[1..wc.min(10)].to_vec()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        eprintln!(
+            "mtlvk: fixed_lpf_branch2[{seq}] ptr={ptr} s1={s1} s2={s2} n_ops={}",
+            body_ops.len()
+        );
+        for (op, ops) in body_ops.iter().take(48) {
+            eprintln!("mtlvk:   op={op} words={ops:?}");
+        }
+        let mut ckeys: Vec<u32> = ref_ids.into_iter().filter(|k| consts.contains_key(k)).collect();
+        ckeys.sort_unstable();
+        for ck in ckeys.into_iter().take(24) {
+            if let Some(cw) = consts.get(&ck) {
+                eprintln!("mtlvk:   const id={ck} words={cw:?}");
+            }
+        }
+    }
+
     fn describe_def(&self, id: u32) -> String {
         match self.defs.get(&id) {
             Some(&(Self::OP_COMPOSITE_EXTRACT, inst)) if inst.len() >= 4 => {
@@ -2431,6 +2517,8 @@ fn verify_fixed_lpf_spirv_tex1(
                     .ok_or_else(|| "frag tex1 OpFMul lhs is not unmodified Input".to_string())?,
             )
         } else {
+            frag.dump_fixed_lpf_branch2(frag_words, a);
+            frag.dump_fixed_lpf_branch2(frag_words, b);
             return Err(format!(
                 "frag tex1 OpFMul does not multiply pure sample * Input (lhs=({}) rhs=({}))",
                 frag.describe_def(frag.peel_identity(a)),
@@ -2480,6 +2568,7 @@ fn verify_fixed_lpf_spirv_tex1(
                 .ok_or_else(|| "frag tex1 color base not Input".to_string())?,
         )
     } else {
+        frag.dump_fixed_lpf_branch2(frag_words, peeled);
         return Err(format!(
             "frag tex1 Output(0) is neither pure sample nor sample*Input ({})",
             frag.describe_def(peeled)
