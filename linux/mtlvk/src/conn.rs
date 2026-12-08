@@ -548,8 +548,7 @@ static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         || dump_sampled_by.is_some()
         || skip_resolve_draws
         || skip_frag.is_some()
-        || skip_pso.is_some()
-        || draw_stats;
+        || skip_pso.is_some();
     Knobs {
         log_passes,
         dump_compute: dump_dir.is_some() && !set("MTLVK_DUMP_IDS") && !set("MTLVK_DUMP_RESOLVES"),
@@ -1797,6 +1796,7 @@ fn verify_vfx_vertex_bounds_reflection(names: &str, desc: &RenderPipelineDescrip
 struct SpirvView<'a> {
     locations: HashMap<u32, u32>,
     vars: HashMap<u32, u32>, // var_id -> storage_class
+    struct_types: HashSet<u32>,
     defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
     stores: Vec<(u32, u32)>, // (ptr_id, val_id)
     ext_inst_glsl: Option<u32>,
@@ -1809,6 +1809,7 @@ impl<'a> SpirvView<'a> {
     const MAGIC: u32 = 0x0723_0203;
     const OP_EXT_INST_IMPORT: u16 = 11;
     const OP_EXT_INST: u16 = 12;
+    const OP_TYPE_STRUCT: u16 = 30;
     const OP_FUNCTION: u16 = 54;
     const OP_FUNCTION_END: u16 = 56;
     const OP_FUNCTION_CALL: u16 = 57;
@@ -1819,6 +1820,7 @@ impl<'a> SpirvView<'a> {
     const OP_VECTOR_SHUFFLE: u16 = 79;
     const OP_COMPOSITE_CONSTRUCT: u16 = 80;
     const OP_COMPOSITE_EXTRACT: u16 = 81;
+    const OP_COMPOSITE_INSERT: u16 = 82;
     const OP_COPY_OBJECT: u16 = 83;
     const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -1861,6 +1863,7 @@ impl<'a> SpirvView<'a> {
         let mut view = Self {
             locations: HashMap::new(),
             vars: HashMap::new(),
+            struct_types: HashSet::new(),
             defs: HashMap::new(),
             stores: Vec::new(),
             ext_inst_glsl: None,
@@ -1885,6 +1888,9 @@ impl<'a> SpirvView<'a> {
                     if Self::decode_literal_str(&inst[2..]) == "GLSL.std.450" {
                         view.ext_inst_glsl = Some(inst[1]);
                     }
+                }
+                Self::OP_TYPE_STRUCT if wc >= 2 => {
+                    view.struct_types.insert(inst[1]);
                 }
                 Self::OP_DECORATE if wc >= 4 && inst[2] == Self::DEC_LOCATION => {
                     view.locations.insert(inst[1], inst[3]);
@@ -1927,6 +1933,7 @@ impl<'a> SpirvView<'a> {
                             | Self::OP_VECTOR_SHUFFLE
                             | Self::OP_COMPOSITE_CONSTRUCT
                             | Self::OP_COMPOSITE_EXTRACT
+                            | Self::OP_COMPOSITE_INSERT
                             | Self::OP_COPY_OBJECT
                             | Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD
                             | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -1951,14 +1958,53 @@ impl<'a> SpirvView<'a> {
 
     fn describe_def(&self, id: u32) -> String {
         match self.defs.get(&id) {
-            Some(&(op, inst)) => format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(8)]),
+            Some(&(op, inst)) => {
+                let mut s = format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(8)]);
+                if op == Self::OP_COMPOSITE_EXTRACT && inst.len() >= 4 {
+                    let agg = inst[3];
+                    match self.defs.get(&agg) {
+                        Some(&(aop, ainst)) => {
+                            s.push_str(&format!(" agg=(id={agg} op={aop} words={:?})", &ainst[1..ainst.len().min(8)]));
+                        }
+                        None => s.push_str(&format!(" agg=(id={agg} op=<unrecorded>)")),
+                    }
+                }
+                s
+            }
             None => format!("id={id} op=<unrecorded>"),
         }
     }
 
+    /// Peels `OpCompositeExtract(agg, field)` strictly when `agg`'s result type is a recorded
+    /// `OpTypeStruct` (e.g. `metal2vulkan`'s `Returned::Struct` lowering for `struct FragOut`),
+    /// never peeling `OpTypeVector` so A8 `.aaaa` swizzles remain fail-closed rejected.
+    fn peel_struct_extract(&self, mut agg: u32, field: u32) -> Option<u32> {
+        for _ in 0..8 {
+            let &(op, inst) = self.defs.get(&agg)?;
+            match op {
+                Self::OP_COPY_OBJECT if inst.len() >= 4 => agg = inst[3],
+                // OpCompositeInsert: [head, res_ty, res_id, object, composite, idx0]
+                Self::OP_COMPOSITE_INSERT if inst.len() == 6 && self.struct_types.contains(&inst[1]) => {
+                    if inst[5] == field {
+                        return Some(inst[3]);
+                    }
+                    agg = inst[4];
+                }
+                // OpCompositeConstruct: [head, res_ty, res_id, constituent0, ...]
+                Self::OP_COMPOSITE_CONSTRUCT if self.struct_types.contains(&inst[1]) => {
+                    let idx = 3usize.checked_add(field as usize)?;
+                    return inst.get(idx).copied();
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Peels `OpCopyObject`, `OpFConvert`, `OpQuantizeToF16`, identity 4-lane `OpVectorShuffle`,
-    /// GLSL `UnpackHalf2x16(PackHalf2x16(x))`, and identity 4-lane `OpCompositeExtract(x, 0..3)` ->
-    /// `OpCompositeConstruct(c0, c1, c2, c3)` wrappers without allowing swizzles or constants.
+    /// `OpCompositeExtract` from `OpTypeStruct`, GLSL `UnpackHalf2x16(PackHalf2x16(x))`, and
+    /// identity 4-lane `OpCompositeExtract(x, 0..3)` -> `OpCompositeConstruct(c0, c1, c2, c3)`
+    /// wrappers without allowing swizzles or constants.
     fn peel_identity(&self, mut id: u32) -> u32 {
         for _ in 0..16 {
             let Some(&(op, inst)) = self.defs.get(&id) else {
@@ -1967,6 +2013,13 @@ impl<'a> SpirvView<'a> {
             match op {
                 Self::OP_COPY_OBJECT | Self::OP_FCONVERT | Self::OP_QUANTIZE_TO_F16 if inst.len() >= 4 => {
                     id = inst[3];
+                }
+                Self::OP_COMPOSITE_EXTRACT if inst.len() == 5 => {
+                    if let Some(val) = self.peel_struct_extract(inst[3], inst[4]) {
+                        id = val;
+                    } else {
+                        break;
+                    }
                 }
                 Self::OP_VECTOR_SHUFFLE
                     if inst.len() == 9 && inst[3] == inst[4] && inst[5..9] == [0, 1, 2, 3] =>
@@ -8805,19 +8858,19 @@ impl State {
                     let skip_named = SKIP_PASS_RESOLVES.with(|c| c.get())
                         && KNOBS.skip_frag.as_ref().is_some_and(|l| PIPE_NAMES.with(|p| p.borrow().get(&id).is_some_and(|n| l.split(',').any(|x| x == n))));
                     // x86Sim perf: MTLVK_SKIP_PSO=a,b skips the draws of pipelines whose name ("vertex/fragment")
-                    // holds any of them (what a pipeline costs the GPU, by leaving it out); MTLVK_DRAW_STATS=1
-                    // counts draws by pipeline name
+                    // holds any of them (what a pipeline costs the GPU, by leaving it out)
                     let mut skip_pso = false;
-                    if KNOBS.skip_pso.is_some() || KNOBS.draw_stats {
+                    if let Some(l) = &KNOBS.skip_pso {
                         let name: &str = self.pso_names.get(&id).map_or("?", |s| s);
-                        skip_pso = KNOBS.skip_pso.as_ref().is_some_and(|l| l.split(',').any(|x| !x.is_empty() && name.contains(x)));
-                        if KNOBS.draw_stats {
-                            CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
-                        }
+                        skip_pso = l.split(',').any(|x| !x.is_empty() && name.contains(x));
                     }
                     self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
                 } else {
                     self.skip_draws.set(failed);
+                }
+                if KNOBS.draw_stats {
+                    let name: &str = self.pso_names.get(&id).map_or("?", |s| s);
+                    CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
                 }
                 if !failed {
                     enc.set_render_pipeline_state(self.rps(id)?).map_err(e)?;
@@ -12441,6 +12494,85 @@ mod tests {
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
         assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_swizzle).is_err());
+
+        // 8. Inv 153 P0: Metal struct returns (`struct FragOut { half4 color [[color(0)]]; }`) lowered via
+        // OpTypeStruct (30) + OpCompositeInsert (82) / OpCompositeConstruct (80) + OpCompositeExtract (81).
+        let frag_solid_struct_insert = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_STRUCT, &[70, 6]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_COMPOSITE_INSERT, &[70, 21, 20, 99, 0]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[6, 22, 21, 0]),
+            inst(SpirvView::OP_STORE, &[11, 22]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_struct_insert).is_ok());
+
+        // 9. Multi-field struct with OpCompositeInsert(other, s0, 1) wrapping OpCompositeInsert(val, undef, 0).
+        let frag_tex1_struct_chain = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_STRUCT, &[70, 6, 6]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 31, 30, 20]),
+            inst(SpirvView::OP_QUANTIZE_TO_F16, &[6, 32, 31]),
+            inst(SpirvView::OP_COMPOSITE_INSERT, &[70, 33, 32, 99, 0]),
+            inst(SpirvView::OP_COMPOSITE_INSERT, &[70, 34, 98, 33, 1]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[6, 35, 34, 0]),
+            inst(SpirvView::OP_STORE, &[11, 35]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_chain).is_ok());
+
+        // 10. OpCompositeConstruct on OpTypeStruct + OpCompositeExtract(s, 0).
+        let frag_tex1_struct_construct = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_STRUCT, &[70, 6]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_COMPOSITE_CONSTRUCT, &[70, 31, 30]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[6, 32, 31, 0]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_construct).is_ok());
+
+        // 11. Safety invariant: OpCompositeExtract on an OpTypeVector (not in struct_types) followed by
+        // OpCompositeConstruct(vec4, a, a, a, a) (A8 .aaaa broadcast) MUST remain rejected!
+        let frag_a8_vector_extract = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[7, 31, 30, 3]),
+            inst(SpirvView::OP_COMPOSITE_CONSTRUCT, &[6, 32, 31, 31, 31, 31]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 33, 32, 20]),
+            inst(SpirvView::OP_STORE, &[11, 33]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_vector_extract).is_err());
     }
 
     #[test]
