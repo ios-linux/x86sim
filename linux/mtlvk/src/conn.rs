@@ -1799,6 +1799,8 @@ struct SpirvView<'a> {
     struct_types: HashSet<u32>,
     defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
     stores: Vec<(u32, u32)>, // (ptr_id, val_id)
+    fn_var_stores: HashMap<u32, Vec<u32>>,
+    tainted_fn_vars: HashSet<u32>,
     ext_inst_glsl: Option<u32>,
     label_count: usize,
     return_count: usize,
@@ -1841,6 +1843,7 @@ impl<'a> SpirvView<'a> {
 
     const SC_INPUT: u32 = 1;
     const SC_OUTPUT: u32 = 3;
+    const SC_FUNCTION: u32 = 7;
     const DEC_LOCATION: u32 = 30;
 
     fn decode_literal_str(words: &[u32]) -> String {
@@ -1866,6 +1869,8 @@ impl<'a> SpirvView<'a> {
             struct_types: HashSet::new(),
             defs: HashMap::new(),
             stores: Vec::new(),
+            fn_var_stores: HashMap::new(),
+            tainted_fn_vars: HashSet::new(),
             ext_inst_glsl: None,
             label_count: 0,
             return_count: 0,
@@ -1897,6 +1902,10 @@ impl<'a> SpirvView<'a> {
                 }
                 Self::OP_VARIABLE if wc >= 4 => {
                     view.vars.insert(inst[2], inst[3]);
+                    if inst[3] == Self::SC_FUNCTION && wc >= 5 {
+                        // Initializer present on Function variable (e.g., constant vec4) -> fail-closed taint.
+                        view.tainted_fn_vars.insert(inst[2]);
+                    }
                 }
                 Self::OP_FUNCTION => {
                     fn_count += 1;
@@ -1912,7 +1921,15 @@ impl<'a> SpirvView<'a> {
                     match op {
                         Self::OP_LABEL => view.label_count += 1,
                         Self::OP_RETURN => view.return_count += 1,
-                        Self::OP_STORE if wc >= 3 => view.stores.push((inst[1], inst[2])),
+                        Self::OP_STORE if wc >= 3 => {
+                            view.stores.push((inst[1], inst[2]));
+                            if view.vars.get(&inst[1]) == Some(&Self::SC_FUNCTION) {
+                                view.fn_var_stores.entry(inst[1]).or_default().push(inst[2]);
+                            }
+                            if view.vars.get(&inst[2]) == Some(&Self::SC_FUNCTION) {
+                                view.tainted_fn_vars.insert(inst[2]);
+                            }
+                        }
                         Self::OP_KILL
                         | Self::OP_DEMOTE_TO_HELPER
                         | Self::OP_TERMINATE_INVOCATION
@@ -1924,6 +1941,15 @@ impl<'a> SpirvView<'a> {
                             view.has_forbidden_op = true;
                         }
                         _ => {}
+                    }
+                    // Any body instruction other than OpLoad or OpStore referencing a Function variable ID
+                    // (OpAccessChain, OpCopyMemory, pointer OpSelect/OpPhi, atomics, etc.) taints it fail-closed.
+                    if op != Self::OP_LOAD && op != Self::OP_STORE {
+                        for &w in &inst[1..] {
+                            if view.vars.get(&w) == Some(&Self::SC_FUNCTION) {
+                                view.tainted_fn_vars.insert(w);
+                            }
+                        }
                     }
                     // Record SSA result definitions for instructions with `[head, res_ty, res_id, ...]`.
                     if matches!(
@@ -1956,21 +1982,65 @@ impl<'a> SpirvView<'a> {
         Some(view)
     }
 
+    fn untainted_fn_stores(&self, ptr: u32) -> Option<&[u32]> {
+        if self.vars.get(&ptr) != Some(&Self::SC_FUNCTION) || self.tainted_fn_vars.contains(&ptr) {
+            return None;
+        }
+        let vals = self.fn_var_stores.get(&ptr)?;
+        (!vals.is_empty()).then_some(vals.as_slice())
+    }
+
     fn describe_def(&self, id: u32) -> String {
         match self.defs.get(&id) {
-            Some(&(op, inst)) => {
-                let mut s = format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(8)]);
-                if op == Self::OP_COMPOSITE_EXTRACT && inst.len() >= 4 {
-                    let agg = inst[3];
-                    match self.defs.get(&agg) {
-                        Some(&(aop, ainst)) => {
-                            s.push_str(&format!(" agg=(id={agg} op={aop} words={:?})", &ainst[1..ainst.len().min(8)]));
-                        }
-                        None => s.push_str(&format!(" agg=(id={agg} op=<unrecorded>)")),
-                    }
-                }
-                s
+            Some(&(Self::OP_COMPOSITE_EXTRACT, inst)) if inst.len() >= 4 => {
+                let agg_desc = match self.defs.get(&inst[3]) {
+                    Some(&(aop, ainst)) => format!(
+                        "id={} op={aop} struct={} words={:?}",
+                        inst[3],
+                        ainst.get(1).is_some_and(|t| self.struct_types.contains(t)),
+                        &ainst[1..ainst.len().min(8)]
+                    ),
+                    None => format!("id={} op=<unrecorded>", inst[3]),
+                };
+                format!("id={id} op=81 words={:?} agg=({agg_desc})", &inst[1..inst.len().min(8)])
             }
+            Some(&(Self::OP_LOAD, inst)) if inst.len() >= 4 => {
+                let ptr = inst[3];
+                let sc = self.vars.get(&ptr).copied();
+                if sc == Some(Self::SC_FUNCTION) {
+                    let tainted = self.tainted_fn_vars.contains(&ptr);
+                    let stores: Vec<String> = self
+                        .fn_var_stores
+                        .get(&ptr)
+                        .map(|v| {
+                            v.iter()
+                                .take(2)
+                                .map(|&sv| {
+                                    let p = self.peel_identity(sv);
+                                    match self.defs.get(&p) {
+                                        Some(&(sop, sinst)) => {
+                                            format!("id={p} op={sop} words={:?}", &sinst[1..sinst.len().min(6)])
+                                        }
+                                        None => format!("id={p} op=<unrecorded>"),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "id={id} op=61 words={:?} fn_var(tainted={tainted} n_stores={} first={stores:?})",
+                        &inst[1..inst.len().min(8)],
+                        self.fn_var_stores.get(&ptr).map_or(0, Vec::len),
+                    )
+                } else {
+                    format!(
+                        "id={id} op=61 words={:?} sc={sc:?} loc={:?}",
+                        &inst[1..inst.len().min(8)],
+                        self.locations.get(&ptr).copied(),
+                    )
+                }
+            }
+            Some(&(op, inst)) => format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(8)]),
             None => format!("id={id} op=<unrecorded>"),
         }
     }
@@ -1983,6 +2053,13 @@ impl<'a> SpirvView<'a> {
             let &(op, inst) = self.defs.get(&agg)?;
             match op {
                 Self::OP_COPY_OBJECT if inst.len() >= 4 => agg = inst[3],
+                Self::OP_LOAD if inst.len() >= 4 => {
+                    if let Some(&[only]) = self.untainted_fn_stores(inst[3]) {
+                        agg = only;
+                    } else {
+                        return None;
+                    }
+                }
                 // OpCompositeInsert: [head, res_ty, res_id, object, composite, idx0]
                 Self::OP_COMPOSITE_INSERT if inst.len() == 6 && self.struct_types.contains(&inst[1]) => {
                     if inst[5] == field {
@@ -2001,10 +2078,11 @@ impl<'a> SpirvView<'a> {
         None
     }
 
-    /// Peels `OpCopyObject`, `OpFConvert`, `OpQuantizeToF16`, identity 4-lane `OpVectorShuffle`,
-    /// `OpCompositeExtract` from `OpTypeStruct`, GLSL `UnpackHalf2x16(PackHalf2x16(x))`, and
-    /// identity 4-lane `OpCompositeExtract(x, 0..3)` -> `OpCompositeConstruct(c0, c1, c2, c3)`
-    /// wrappers without allowing swizzles or constants.
+    /// Peels `OpCopyObject`, `OpFConvert`, `OpQuantizeToF16`, single-store untainted `SC_FUNCTION`
+    /// structurizer `OpLoad`, identity 4-lane `OpVectorShuffle`, `OpCompositeExtract` from
+    /// `OpTypeStruct`, GLSL `UnpackHalf2x16(PackHalf2x16(x))`, and identity 4-lane
+    /// `OpCompositeExtract(x, 0..3)` -> `OpCompositeConstruct(c0, c1, c2, c3)` wrappers without
+    /// allowing swizzles or constants.
     fn peel_identity(&self, mut id: u32) -> u32 {
         for _ in 0..16 {
             let Some(&(op, inst)) = self.defs.get(&id) else {
@@ -2013,6 +2091,16 @@ impl<'a> SpirvView<'a> {
             match op {
                 Self::OP_COPY_OBJECT | Self::OP_FCONVERT | Self::OP_QUANTIZE_TO_F16 if inst.len() >= 4 => {
                     id = inst[3];
+                }
+                Self::OP_LOAD if inst.len() >= 4 => {
+                    if let Some(&[only]) = self.untainted_fn_stores(inst[3]) {
+                        if only == id {
+                            break;
+                        }
+                        id = only;
+                    } else {
+                        break;
+                    }
                 }
                 Self::OP_COMPOSITE_EXTRACT if inst.len() == 5 => {
                     if let Some(val) = self.peel_struct_extract(inst[3], inst[4]) {
@@ -2092,49 +2180,114 @@ impl<'a> SpirvView<'a> {
         id
     }
 
-    /// Returns `Some(location)` iff `id` is an unmodified load of an `Input` variable at `location`.
+    /// Returns `Some(location)` iff `id` is an unmodified load of an `Input` variable at `location`,
+    /// optionally carried through `OpPhi` or untainted `SC_FUNCTION` structurizer variables.
     fn trace_input_location(&self, id: u32) -> Option<u32> {
-        let id = self.peel_identity(id);
-        let &(Self::OP_LOAD, inst) = self.defs.get(&id)? else {
-            return None;
-        };
-        if inst.len() < 4 {
-            return None;
-        }
-        let ptr = inst[3];
-        if self.vars.get(&ptr).copied() != Some(Self::SC_INPUT) {
-            return None;
-        }
-        self.locations.get(&ptr).copied()
+        let mut in_stack = IdSet::default();
+        self.trace_input_location_rec(id, &mut in_stack, 0)
     }
 
-    /// Returns `true` iff `id` traces strictly through identity wrappers and `OpPhi` reconvergence
-    /// (from `metal2vulkan`'s `SpecKey::SamplerState` lowering) directly to `OpImageSample*` /
-    /// `OpImageFetch`. Rejects swizzles (`.aaaa`), `a=1.0` inserts, premultiply, and sRGB curves.
-    fn trace_pure_sample(&self, id: u32, visited: &mut IdSet) -> bool {
-        let id = self.peel_identity(id);
-        if !visited.insert(id as u64) {
-            return false;
+    fn trace_input_location_rec(&self, id: u32, in_stack: &mut IdSet, depth: u8) -> Option<u32> {
+        if depth > 24 {
+            return None;
         }
-        let Some(&(op, inst)) = self.defs.get(&id) else {
-            return false;
-        };
-        match op {
-            Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD
-            | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD
-            | Self::OP_IMAGE_FETCH => true,
-            Self::OP_PHI if inst.len() >= 5 && (inst.len() - 3) % 2 == 0 => {
+        let id = self.peel_identity(id);
+        if !in_stack.insert(id as u64) {
+            return None;
+        }
+        let res = match self.defs.get(&id) {
+            Some(&(Self::OP_LOAD, inst)) if inst.len() >= 4 => {
+                let ptr = inst[3];
+                match self.vars.get(&ptr).copied() {
+                    Some(Self::SC_INPUT) => self.locations.get(&ptr).copied(),
+                    Some(Self::SC_FUNCTION) => {
+                        if let Some(vals) = self.untainted_fn_stores(ptr) {
+                            let mut loc: Option<u32> = None;
+                            let mut ok = true;
+                            for &sv in vals {
+                                match self.trace_input_location_rec(sv, in_stack, depth + 1) {
+                                    Some(l) if loc.is_none() || loc == Some(l) => loc = Some(l),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok { loc } else { None }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Some(&(Self::OP_PHI, inst)) if inst.len() >= 5 && (inst.len() - 3) % 2 == 0 => {
+                let mut loc: Option<u32> = None;
+                let mut ok = true;
                 let mut i = 3usize;
                 while i + 1 < inst.len() {
-                    if !self.trace_pure_sample(inst[i], visited) {
-                        return false;
+                    match self.trace_input_location_rec(inst[i], in_stack, depth + 1) {
+                        Some(l) if loc.is_none() || loc == Some(l) => loc = Some(l),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
                     }
                     i += 2;
                 }
-                true
+                if ok { loc } else { None }
+            }
+            _ => None,
+        };
+        in_stack.remove(&(id as u64));
+        res
+    }
+
+    /// Returns `true` iff `id` traces strictly through identity wrappers, `OpPhi`, and untainted
+    /// `SC_FUNCTION` structurizer variables directly to `OpImageSample*` / `OpImageFetch`.
+    /// Rejects swizzles (`.aaaa`), `a=1.0` inserts, premultiply, sRGB curves, and loop accumulators.
+    fn trace_pure_sample(&self, id: u32, in_stack: &mut IdSet) -> bool {
+        self.trace_pure_sample_rec(id, in_stack, 0)
+    }
+
+    fn trace_pure_sample_rec(&self, id: u32, in_stack: &mut IdSet, depth: u8) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let id = self.peel_identity(id);
+        if !in_stack.insert(id as u64) {
+            return false;
+        }
+        let ok = match self.defs.get(&id) {
+            Some(&(
+                Self::OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                | Self::OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                | Self::OP_IMAGE_FETCH,
+                _,
+            )) => true,
+            Some(&(Self::OP_LOAD, inst)) if inst.len() >= 4 => {
+                if let Some(vals) = self.untainted_fn_stores(inst[3]) {
+                    vals.iter().all(|&sv| self.trace_pure_sample_rec(sv, in_stack, depth + 1))
+                } else {
+                    false
+                }
+            }
+            Some(&(Self::OP_PHI, inst)) if inst.len() >= 5 && (inst.len() - 3) % 2 == 0 => {
+                let mut i = 3usize;
+                let mut all_ok = true;
+                while i + 1 < inst.len() {
+                    if !self.trace_pure_sample_rec(inst[i], in_stack, depth + 1) {
+                        all_ok = false;
+                        break;
+                    }
+                    i += 2;
+                }
+                all_ok
             }
             _ => false,
-        }
+        };
+        in_stack.remove(&(id as u64));
+        ok
     }
 
     /// Finds the unique `Output` variable store at `target_loc`, or `None` if 0 or >1 stores.
@@ -2159,8 +2312,13 @@ impl<'a> SpirvView<'a> {
 }
 
 /// Proves a specialized `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` solid-color pass writes
-/// `Output Location(0) = Input(color)` unmodified from vertex `Input Location(3)` (`Half4@32`).
-fn verify_fixed_lpf_spirv_solid(vert_words: &[u32], frag_words: &[u32]) -> Result<(), String> {
+/// `Output Location(0) = Input(color)` unmodified from vertex `Input Location(expected_color_loc)`
+/// (`Half4@32` in `rp.vertex_input`).
+fn verify_fixed_lpf_spirv_solid(
+    vert_words: &[u32],
+    frag_words: &[u32],
+    expected_color_loc: u32,
+) -> Result<(), String> {
     let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
     if frag.has_forbidden_op || frag.label_count != 1 || frag.return_count != 1 {
         return Err(format!(
@@ -2187,17 +2345,26 @@ fn verify_fixed_lpf_spirv_solid(vert_words: &[u32], frag_words: &[u32]) -> Resul
     let vout = vert
         .unique_output_store(color_loc, false)
         .ok_or_else(|| format!("vert solid missing Output Location({color_loc}) store"))?;
-    if vert.trace_input_location(vout) != Some(3) {
-        return Err(format!("vert Output Location({color_loc}) does not trace unmodified to attr[3]"));
+    let got = vert.trace_input_location(vout);
+    if got != Some(expected_color_loc) {
+        return Err(format!(
+            "vert Output Location({color_loc}) traced to {got:?} != attr[3] loc {expected_color_loc} ({})",
+            vert.describe_def(vert.peel_identity(vout))
+        ));
     }
     Ok(())
 }
 
 /// Proves a specialized `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` 1-texture pass writes
 /// `Output Location(0) = sample(Tex3) * in_color` (or `sample(Tex3)` alone), where `in_color`
-/// comes unmodified from vertex `Input Location(3)` (`Half4@32`) and `sample(Tex3)` has zero
-/// post-sample swizzles (`.aaaa`), force-opaque (`a=1.0`), premultiply, or transfer-curve ops.
-fn verify_fixed_lpf_spirv_tex1(vert_words: &[u32], frag_words: &[u32]) -> Result<(), String> {
+/// comes unmodified from vertex `Input Location(color_attr_loc)` (`Half4@32` in `rp.vertex_input`)
+/// and `sample(Tex3)` has zero post-sample swizzles (`.aaaa`), force-opaque (`a=1.0`), premultiply,
+/// or transfer-curve ops.
+fn verify_fixed_lpf_spirv_tex1(
+    vert_words: &[u32],
+    frag_words: &[u32],
+    color_attr_loc: Option<u32>,
+) -> Result<(), String> {
     let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
     if frag.has_forbidden_op || frag.return_count == 0 {
         return Err(format!(
@@ -2230,7 +2397,11 @@ fn verify_fixed_lpf_spirv_tex1(vert_words: &[u32], frag_words: &[u32]) -> Result
                     .ok_or_else(|| "frag tex1 OpFMul lhs is not unmodified Input".to_string())?,
             )
         } else {
-            return Err("frag tex1 OpFMul does not multiply pure sample * Input".into());
+            return Err(format!(
+                "frag tex1 OpFMul does not multiply pure sample * Input (lhs=({}) rhs=({}))",
+                frag.describe_def(frag.peel_identity(a)),
+                frag.describe_def(frag.peel_identity(b)),
+            ));
         }
     } else if let Some(&(SpirvView::OP_COMPOSITE_CONSTRUCT, inst)) = frag.defs.get(&peeled) {
         // Component-wise `vec4(s.0*c.0, s.1*c.1, s.2*c.2, s.3*c.3)` in exact [0, 1, 2, 3] order.
@@ -2281,6 +2452,8 @@ fn verify_fixed_lpf_spirv_tex1(vert_words: &[u32], frag_words: &[u32]) -> Result
         ));
     };
     if let Some(cloc) = color_loc {
+        let expected_color_loc = color_attr_loc
+            .ok_or_else(|| "missing Vulkan vertex attribute for tex1 attr[3] (Half4@32)".to_string())?;
         let vert = SpirvView::parse(vert_words).ok_or_else(|| "vert spirv parse failed".to_string())?;
         if vert.has_forbidden_op {
             return Err("vert tex1 has forbidden op".into());
@@ -2288,8 +2461,12 @@ fn verify_fixed_lpf_spirv_tex1(vert_words: &[u32], frag_words: &[u32]) -> Result
         let vout = vert
             .unique_output_store(cloc, false)
             .ok_or_else(|| format!("vert tex1 missing Output Location({cloc}) store"))?;
-        if vert.trace_input_location(vout) != Some(3) {
-            return Err(format!("vert Output Location({cloc}) does not trace unmodified to attr[3]"));
+        let got = vert.trace_input_location(vout);
+        if got != Some(expected_color_loc) {
+            return Err(format!(
+                "vert Output Location({cloc}) traced to {got:?} != attr[3] loc {expected_color_loc} ({})",
+                vert.describe_def(vert.peel_identity(vout))
+            ));
         }
     }
     Ok(())
@@ -2347,6 +2524,22 @@ fn verify_fixed_lpf_quad_rps(
         return Err("non-standard render stages".into());
     }
     let (vstage, fstage) = (&rp.stages[0], &rp.stages[1]);
+    if !rp.vertex_input.pulled.is_empty() {
+        return Err("pulled vertex attributes present".into());
+    }
+    let Some(b1) = rp.vertex_input.bindings.iter().find(|b| b.buffer_index == 1) else {
+        return Err("missing Vulkan vertex binding for buf 1".into());
+    };
+    let color_attr_loc = rp
+        .vertex_input
+        .attributes
+        .iter()
+        .find(|a| {
+            a.binding == b1.binding
+                && a.offset == 32
+                && a.format == metal2vulkan::vk::Format::R16G16B16A16_SFLOAT
+        })
+        .map(|a| a.location);
     if vstage.constant_blob.is_some() || fstage.constant_blob.is_some() || !fstage.rounded_colors.is_empty() {
         return Err("constant_blob or rounded_colors present".into());
     }
@@ -2410,12 +2603,14 @@ fn verify_fixed_lpf_quad_rps(
         if blend != RpsBlendKind::OpaqueOverwrite {
             return Err("solid non-opaque".into());
         }
-        verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv)?;
+        let expected_color_loc = color_attr_loc
+            .ok_or_else(|| "missing Vulkan vertex attribute for solid attr[3] (Half4@32)".to_string())?;
+        verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv, expected_color_loc)?;
         return Ok((QuadFastKind::VfxXc, false));
     }
     if frag_slot_count == 3 && has_vbuf3_16 && has_fbuf2_4 && has_ftex3 && has_fsam0 {
         check_attr(1, VertexFormat::Float2, 16)?;
-        verify_fixed_lpf_spirv_tex1(&vstage.spirv, &fstage.spirv)?;
+        verify_fixed_lpf_spirv_tex1(&vstage.spirv, &fstage.spirv, color_attr_loc)?;
         return Ok((QuadFastKind::TimgXcIsrc, true));
     }
     Err(format!(
@@ -12347,7 +12542,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_ok).is_ok());
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_ok, 3).is_ok());
 
         // 2. Pure 1-tex fragment (pso=0x12) with SpecKey OpPhi reconvergence of two OpImageSample* arms.
         let frag_tex1_ok = module(&[
@@ -12368,7 +12563,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_ok).is_ok());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_ok, Some(3)).is_ok());
 
         // 3. Reject A8Unorm alpha-broadcast glyph mask (pso=0x1150: .aaaa via OpCompositeConstruct(a,a,a,a)).
         let frag_a8_broadcast = module(&[
@@ -12387,7 +12582,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_broadcast).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_broadcast, Some(3)).is_err());
 
         // 4. Reject force-opaque a=1.0 (OpCompositeConstruct(s.0, s.1, s.2, Const(1.0))).
         let frag_force_opaque = module(&[
@@ -12406,7 +12601,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_force_opaque).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_force_opaque, Some(3)).is_err());
 
         // 5. Reject inline premultiply / extra OpFMul + reject OpKill.
         let frag_premul = module(&[
@@ -12424,7 +12619,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_premul).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_premul, Some(3)).is_err());
 
         let frag_kill = module(&[
             inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
@@ -12439,7 +12634,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_kill).is_err());
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_kill, 3).is_err());
 
         // 6. Inv 151 P0: metal2vulkan widens half4 loads/products to vec4<f32> + OpQuantizeToF16 (116).
         let frag_solid_q16 = module(&[
@@ -12455,7 +12650,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_q16).is_ok());
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_q16, 3).is_ok());
 
         let frag_tex1_q16 = module(&[
             inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
@@ -12475,7 +12670,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_q16).is_ok());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_q16, Some(3)).is_ok());
 
         // 7. Reject non-identity OpVectorShuffle (e.g. .aaaa broadcast swizzle).
         let frag_shuffle_swizzle = module(&[
@@ -12493,7 +12688,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_swizzle).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_shuffle_swizzle, Some(3)).is_err());
 
         // 8. Inv 153 P0: Metal struct returns (`struct FragOut { half4 color [[color(0)]]; }`) lowered via
         // OpTypeStruct (30) + OpCompositeInsert (82) / OpCompositeConstruct (80) + OpCompositeExtract (81).
@@ -12512,7 +12707,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_struct_insert).is_ok());
+        assert!(verify_fixed_lpf_spirv_solid(&vert_ok, &frag_solid_struct_insert, 3).is_ok());
 
         // 9. Multi-field struct with OpCompositeInsert(other, s0, 1) wrapping OpCompositeInsert(val, undef, 0).
         let frag_tex1_struct_chain = module(&[
@@ -12534,7 +12729,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_chain).is_ok());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_chain, Some(3)).is_ok());
 
         // 10. OpCompositeConstruct on OpTypeStruct + OpCompositeExtract(s, 0).
         let frag_tex1_struct_construct = module(&[
@@ -12552,7 +12747,7 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_construct).is_ok());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_tex1_struct_construct, None).is_ok());
 
         // 11. Safety invariant: OpCompositeExtract on an OpTypeVector (not in struct_types) followed by
         // OpCompositeConstruct(vec4, a, a, a, a) (A8 .aaaa broadcast) MUST remain rejected!
@@ -12572,7 +12767,204 @@ mod tests {
             inst(SpirvView::OP_RETURN, &[]),
             inst(SpirvView::OP_FUNCTION_END, &[]),
         ]);
-        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_vector_extract).is_err());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_a8_vector_extract, Some(3)).is_err());
+
+        // 12. Inv 154: SC_FUNCTION pure sample (pso=0x12 pattern: two OpImageSample* stores into
+        // Function phi_var -> OpLoad -> OpTypeStruct OpCompositeInsert -> OpCompositeExtract 0 -> Output(0)).
+        let frag_fn_var_pure_sample = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_TYPE_STRUCT, &[70, 6]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_EXPLICIT_LOD, &[6, 31, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 31]),
+            inst(SpirvView::OP_LABEL, &[7]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_COMPOSITE_INSERT, &[70, 33, 32, 99, 0]),
+            inst(SpirvView::OP_COMPOSITE_EXTRACT, &[6, 34, 33, 0]),
+            inst(SpirvView::OP_STORE, &[11, 34]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_pure_sample, None).is_ok());
+
+        // 13. Inv 154: SC_FUNCTION sample * Input + dense metal2vulkan vertex attr[3] Location(2) (tex1)
+        // and Location(1) (solid), plus single-store SC_FUNCTION demoted OpFMul result.
+        let vert_dense_loc1 = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 1]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_STORE, &[11, 20]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        let frag_solid_loc0 = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_STORE, &[11, 20]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_solid(&vert_dense_loc1, &frag_solid_loc0, 1).is_ok());
+        assert!(verify_fixed_lpf_spirv_solid(&vert_dense_loc1, &frag_solid_loc0, 3).is_err());
+
+        let vert_dense_loc2 = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 2]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_STORE, &[11, 20]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        let frag_fn_var_mul = module(&[
+            inst(SpirvView::OP_DECORATE, &[10, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 10, SpirvView::SC_INPUT]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_VARIABLE, &[9, 66, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_LOAD, &[6, 20, 10]),
+            inst(SpirvView::OP_FMUL, &[6, 33, 32, 20]),
+            inst(SpirvView::OP_STORE, &[66, 33]),
+            inst(SpirvView::OP_LABEL, &[7]),
+            inst(SpirvView::OP_LOAD, &[6, 34, 66]),
+            inst(SpirvView::OP_STORE, &[11, 34]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_dense_loc2, &frag_fn_var_mul, Some(2)).is_ok());
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_dense_loc2, &frag_fn_var_mul, None).is_err());
+
+        // 14. Inv 154: Diamond DAG (two branches store the same SSA sample ID into SC_FUNCTION var)
+        // must pass via DFS in_stack without false cycle rejection.
+        let frag_diamond_dag = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[7]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_diamond_dag, None).is_ok());
+
+        // 15. Inv 154 fail-closed: Tainted SC_FUNCTION partial-lane OpAccessChain (op=65, e.g. color.a = 1.0)
+        // MUST be rejected!
+        let frag_fn_var_access_chain = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(65, &[9, 66, 65, 98]), // OpAccessChain into fn_var 65
+            inst(SpirvView::OP_STORE, &[66, 99]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_access_chain, None).is_err());
+
+        // 16. Inv 154 fail-closed: mixed store (sample + const), initialized SC_FUNCTION variable,
+        // self-cycle (store(var, load(var))), and loop accumulator (OpFAdd = op 129) MUST all be rejected!
+        let frag_fn_var_mixed = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_STORE, &[65, 99]), // unrecorded const
+            inst(SpirvView::OP_LABEL, &[7]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_mixed, None).is_err());
+
+        let frag_fn_var_initialized = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION, 99]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_initialized, None).is_err());
+
+        let frag_fn_var_cycle = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_LOAD, &[6, 32, 65]),
+            inst(SpirvView::OP_STORE, &[65, 32]),
+            inst(SpirvView::OP_STORE, &[11, 32]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_cycle, None).is_err());
+
+        let frag_fn_var_accum = module(&[
+            inst(SpirvView::OP_DECORATE, &[11, SpirvView::DEC_LOCATION, 0]),
+            inst(SpirvView::OP_VARIABLE, &[1, 11, SpirvView::SC_OUTPUT]),
+            inst(SpirvView::OP_FUNCTION, &[2, 3, 0, 4]),
+            inst(SpirvView::OP_LABEL, &[5]),
+            inst(SpirvView::OP_VARIABLE, &[9, 65, SpirvView::SC_FUNCTION]),
+            inst(SpirvView::OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[6, 30, 50, 51]),
+            inst(SpirvView::OP_STORE, &[65, 30]),
+            inst(SpirvView::OP_LABEL, &[6]),
+            inst(SpirvView::OP_LOAD, &[6, 31, 65]),
+            inst(129, &[6, 32, 31, 30]), // OpFAdd(load(var), sample)
+            inst(SpirvView::OP_STORE, &[65, 32]),
+            inst(SpirvView::OP_LOAD, &[6, 33, 65]),
+            inst(SpirvView::OP_STORE, &[11, 33]),
+            inst(SpirvView::OP_RETURN, &[]),
+            inst(SpirvView::OP_FUNCTION_END, &[]),
+        ]);
+        assert!(verify_fixed_lpf_spirv_tex1(&vert_ok, &frag_fn_var_accum, None).is_err());
     }
 
     #[test]
