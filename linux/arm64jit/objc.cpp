@@ -240,9 +240,13 @@ void native_objc_prepare(const std::string &cache_path) {
         };
         arm_exc_from(objc_names, objc_addrs, "_objc_exception_throw", g_objc_exc_throw, g_objc_exc_w0);
         arm_exc_from(objc_names, objc_addrs, "_objc_exception_rethrow", g_objc_exc_rethrow, g_objc_exc_rethrow_w0);
-        std::vector<u64> cxxabi_addrs;
-        auto cxxabi_names = cache_exports(cache_path, "/usr/lib/libc++abi.dylib", &cxxabi_addrs);
-        arm_exc_from(cxxabi_names, cxxabi_addrs, "___cxa_throw", g_cxa_throw, g_cxa_throw_w0);
+        // Inv 163: caught C++ exceptions (ICU/Swift/CoreText) are frequent; trapping every ___cxa_throw into
+        // CallSVC + 6x process_vm_readv burns ~79 ms/min and pollutes last_objc_exception. Only arm when requested.
+        if (getenv("X86SIM_A64_LOG_EXCEPTIONS") && atoi(getenv("X86SIM_A64_LOG_EXCEPTIONS")) == 1) {
+            std::vector<u64> cxxabi_addrs;
+            auto cxxabi_names = cache_exports(cache_path, "/usr/lib/libc++abi.dylib", &cxxabi_addrs);
+            arm_exc_from(cxxabi_names, cxxabi_addrs, "___cxa_throw", g_cxa_throw, g_cxa_throw_w0);
+        }
     }
     if (dump_arc) {
         for (size_t i = 0; i < dyld_names.size(); i++)
