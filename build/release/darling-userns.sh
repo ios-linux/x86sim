@@ -25,19 +25,31 @@ holder() {
 mkdir -p "$O/x86sim"
 ln -sfn "$TREE" "$O/x86sim/darling"
 if ! p=$(holder); then
-	: > "$O/x86sim/.holder-$ID"
-	rm -f "$PIDF"
-	# the holder outlives this command: it must not keep what it inherited open. From the AppImage that is an fd on
-	# its FUSE mount (and the runtime's pipe), so the AppImage process and its /tmp/.mount_* stayed for as long as
-	# the holder lived. bash (cli/x86sim needs it anyway): sh may be dash, which cannot name fds above 9.
-	setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
-		mount --bind "$1" /opt && echo $$ > "$2" && exec sleep 2147483647' sh "$O" "$PIDF" \
-		< /dev/null > "$C/userns-$ID.log" 2>&1 &
-	i=0
-	until p=$(holder); do
-		i=$((i + 1))
-		[ $i -lt 50 ] || { echo "darling (userns): no namespace holder, see $C/userns-$ID.log" >&2; exit 1; }
-		sleep 0.1
-	done
+	# Serialize holder creation so concurrent `darling` invocations (e.g. parallel
+	# `CompileMetalFile` tasks) never spawn two competing user namespaces and overwrite
+	# $PIDF while another process already launched a container inside the first holder.
+	(
+		if command -v flock >/dev/null 2>&1; then
+			exec 9>"$C/userns-$ID.lock"
+			flock 9
+		fi
+		if ! holder >/dev/null; then
+			: > "$O/x86sim/.holder-$ID"
+			rm -f "$PIDF"
+			# the holder outlives this command: it must not keep what it inherited open. From the AppImage that is an fd on
+			# its FUSE mount (and the runtime's pipe), so the AppImage process and its /tmp/.mount_* stayed for as long as
+			# the holder lived. bash (cli/x86sim needs it anyway): sh may be dash, which cannot name fds above 9.
+			setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
+				mount --bind "$1" /opt && echo $$ > "$2" && exec sleep 2147483647' sh "$O" "$PIDF" \
+				< /dev/null > "$C/userns-$ID.log" 2>&1 &
+			i=0
+			until holder >/dev/null; do
+				i=$((i + 1))
+				[ $i -lt 50 ] || { echo "darling (userns): no namespace holder, see $C/userns-$ID.log" >&2; exit 1; }
+				sleep 0.1
+			done
+		fi
+	) || exit 1
+	p=$(holder) || { echo "darling (userns): no namespace holder, see $C/userns-$ID.log" >&2; exit 1; }
 fi
 exec nsenter --preserve-credentials -t "$p" -U -m -- /opt/x86sim/darling/bin/darling "$@"

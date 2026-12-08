@@ -2,7 +2,7 @@
 //!
 //! Executes macOS host build-phase tools (e.g., `nimbus-fml`, `swiftgen`, `sourcery`) inside a
 //! warm Darling prefix with `/Volumes/SystemRoot` cwd & absolute-path mapping.
-use super::metal::{darling_bin, darling_path, sh_quote, translate_single_arg};
+use super::metal::{darling_bin, darling_path, sh_quote, translate_single_arg, PrefixLock};
 use super::tools::strings;
 use super::var;
 use crate::aot::scratch;
@@ -81,6 +81,7 @@ pub fn run(argv: Vec<OsString>) -> Result<i32> {
     let translated: Vec<String> = rest.iter().map(|a| sh_quote(&translate_single_arg(a))).collect();
     let script = format!("cd {} && exec {} {}", sh_quote(&darling_path(&cwd)), sh_quote(&darling_path(&real_prog)), translated.join(" "));
     let dprefix = var("X86SIM_DARWIN_EXEC_DPREFIX").map(PathBuf::from).unwrap_or_else(|| scratch().join("darwin-exec-prefix"));
+    let _lock = PrefixLock::acquire(&dprefix)?;
     std::fs::create_dir_all(&dprefix)?;
     let st = Command::new(&darling).args(["shell", "/bin/sh", "-c", &script]).env("DPREFIX", &dprefix).status().context("darling shell failed")?;
     Ok(st.code().unwrap_or(1))
