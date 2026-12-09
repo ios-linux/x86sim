@@ -1121,6 +1121,25 @@ struct SkiaPixelQuadLayout {
     pos_offset: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkiaColorFormat {
+    UChar4Normalized,
+    UChar4NormalizedBGRA,
+    Half4,
+    Float4,
+}
+
+/// Compiler-proven Skia solid-color pixel-space quad layout (e.g. Skia `FillRectOp` draw-#0
+/// full-target background clear), verified via `PipelineInterface` + `verify_fixed_lpf_spirv_solid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SkiaSolidLayout {
+    vb_slot: u8,
+    stride: u32,
+    pos_offset: u32,
+    color_offset: u32,
+    color_format: SkiaColorFormat,
+}
+
 /// Compiler-proven live byte window of QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B),
 /// derived once at `rps_new` from `PipelineInterface::slots`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,6 +1165,7 @@ struct RpsMeta {
     color0_format: Option<PixelFormat>,
     single_color_only: bool,
     skia_quad: Option<SkiaPixelQuadLayout>,
+    skia_solid: Option<SkiaSolidLayout>,
     /// True unless `desc.slot_writes()` proves no vertex/fragment texture slot is writable.
     may_write_texture: bool,
     /// True unless `desc.slot_writes()` proves no vertex/fragment texture or buffer slot is writable.
@@ -1264,6 +1284,7 @@ fn classify_rps_meta_parts(
         color0_format,
         single_color_only,
         skia_quad: None,
+        skia_solid: None,
         may_write_texture: true,
         may_write_any_slot: true,
         frag_buf1: QuadFragBufCheck::Whole,
@@ -1641,6 +1662,395 @@ fn classify_skia_pixel_quad(desc: &RenderPipelineDescriptor) -> Result<SkiaPixel
         return Err("missing used vertex Buffer[0]".into());
     }
     Ok(sq)
+}
+
+/// Investigation 169 (`C-P2-1`): static `PipelineInterface` + SPIR-V SSA verifier for Skia solid
+/// pixel-space quad PSOs (`Float2` pos + constant color attr, `sk_RTAdjust` at vertex `Buffer[0]`,
+/// zero fragment textures/samplers/buffers). Allows folding draw #0 full-target opaque solid fills
+/// directly into `LoadAction::Clear`.
+fn verify_skia_solid_quad_rps(
+    desc: &RenderPipelineDescriptor,
+    translator: &metal2vulkan::device::Device,
+    blend: RpsBlendKind,
+    sq: SkiaPixelQuadLayout,
+) -> Result<SkiaSolidLayout, String> {
+    if !matches!(blend, RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver) {
+        return Err(format!("unsupported blend {blend:?}"));
+    }
+    let Some(vd) = desc.vertex_descriptor.as_ref() else {
+        return Err("missing vertex_descriptor".into());
+    };
+    let active_attrs: Vec<(u32, &VertexAttributeDescriptor)> = vd
+        .attributes
+        .iter()
+        .filter(|(_, a)| a.format != VertexFormat::Invalid)
+        .map(|(&idx, a)| (idx, a))
+        .collect();
+    if active_attrs.len() != 2 {
+        return Err(format!("expected 2 active attrs, got {}", active_attrs.len()));
+    }
+    let Some(layout) = vd.layouts.get(&(sq.vb_slot as u32)) else {
+        return Err(format!("missing layout[{}]", sq.vb_slot));
+    };
+    if layout.step_function != VertexStepFunction::PerVertex || layout.step_rate != 1 {
+        return Err(format!(
+            "invalid layout[{}] step={:?} rate={}",
+            sq.vb_slot, layout.step_function, layout.step_rate
+        ));
+    }
+    let Some((_, color_attr)) = active_attrs.iter().find(|(idx, _)| *idx != 0) else {
+        return Err("missing color attribute".into());
+    };
+    if color_attr.buffer_index != sq.vb_slot as u32 {
+        return Err(format!(
+            "color attr buf {} != vb_slot {}",
+            color_attr.buffer_index, sq.vb_slot
+        ));
+    }
+    let (color_format, color_bytes, vk_color_fmt) = match color_attr.format {
+        VertexFormat::UChar4Normalized => (
+            SkiaColorFormat::UChar4Normalized,
+            4u32,
+            metal2vulkan::vk::Format::R8G8B8A8_UNORM,
+        ),
+        VertexFormat::UChar4NormalizedBGRA => (
+            SkiaColorFormat::UChar4NormalizedBGRA,
+            4u32,
+            metal2vulkan::vk::Format::B8G8R8A8_UNORM,
+        ),
+        VertexFormat::Half4 => (
+            SkiaColorFormat::Half4,
+            8u32,
+            metal2vulkan::vk::Format::R16G16B16A16_SFLOAT,
+        ),
+        VertexFormat::Float4 => (
+            SkiaColorFormat::Float4,
+            16u32,
+            metal2vulkan::vk::Format::R32G32B32A32_SFLOAT,
+        ),
+        other => return Err(format!("unsupported color attr format {other:?}")),
+    };
+    if color_attr.offset.saturating_add(color_bytes) > sq.stride {
+        return Err(format!(
+            "color attr off {} + {} > stride {}",
+            color_attr.offset, color_bytes, sq.stride
+        ));
+    }
+
+    let rp = translator
+        .compile_render_pipeline(desc, &Budget::default())
+        .map_err(|e| format!("compile_render_pipeline failed: {e}"))?;
+    let iface = &rp.interface;
+    if iface.reads_unbound_resources
+        || iface.writes_unbound_resources
+        || iface.writes_memory
+        || !iface.texture_writing_stages.is_empty()
+        || iface.needs_handle_translation
+        || iface.reaches_command_buffers
+    {
+        return Err("unsafe live interface".into());
+    }
+    if rp.stages.len() != 2
+        || rp.stages[0].stage != metal2vulkan::vk::ShaderStage::VERTEX
+        || rp.stages[1].stage != metal2vulkan::vk::ShaderStage::FRAGMENT
+    {
+        return Err("non-standard render stages".into());
+    }
+    let (vstage, fstage) = (&rp.stages[0], &rp.stages[1]);
+    if !rp.vertex_input.pulled.is_empty() || rp.vertex_input.attributes.len() != 2 {
+        return Err(format!(
+            "pulled={} vk_attrs={}",
+            rp.vertex_input.pulled.len(),
+            rp.vertex_input.attributes.len()
+        ));
+    }
+    if vstage.constant_blob.is_some()
+        || fstage.constant_blob.is_some()
+        || !fstage.rounded_colors.is_empty()
+    {
+        return Err("constant_blob or rounded_colors present".into());
+    }
+    let mut has_vbuf0 = false;
+    for (slot, si) in &iface.slots {
+        match (slot.stage, slot.class, slot.index) {
+            (Stage::Vertex, SlotClass::Buffer, 0) => {
+                let SlotInterface::Buffer(bs) = si else {
+                    return Err("V:Buf0 not buffer".into());
+                };
+                if !matches!(bs.window, Window::Bounded { start: 0, len: 16 }) || bs.access.write {
+                    return Err(format!("V:Buf0 window={:?} write={}", bs.window, bs.access.write));
+                }
+                has_vbuf0 = true;
+            }
+            (Stage::Vertex, SlotClass::Buffer, idx) if idx == sq.vb_slot as u32 => {
+                let SlotInterface::Buffer(bs) = si else {
+                    return Err("V:vb_slot not buffer".into());
+                };
+                if bs.access.write {
+                    return Err("V:vb_slot writable".into());
+                }
+            }
+            _ => return Err(format!("unexpected live slot {slot:?}")),
+        }
+    }
+    if !has_vbuf0 {
+        return Err("missing V:Buf0(0..16)".into());
+    }
+    let Some(vb_binding) = rp
+        .vertex_input
+        .bindings
+        .iter()
+        .find(|b| b.buffer_index == sq.vb_slot as u32)
+    else {
+        return Err("missing Vulkan vertex binding for vb_slot".into());
+    };
+    let Some(color_attr_loc) = rp
+        .vertex_input
+        .attributes
+        .iter()
+        .find(|a| {
+            a.binding == vb_binding.binding
+                && a.offset == color_attr.offset
+                && a.format == vk_color_fmt
+        })
+        .map(|a| a.location)
+    else {
+        return Err("missing Vulkan color vertex attribute".into());
+    };
+    verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv, color_attr_loc)?;
+    Ok(SkiaSolidLayout {
+        vb_slot: sq.vb_slot,
+        stride: sq.stride,
+        pos_offset: sq.pos_offset,
+        color_offset: color_attr.offset,
+        color_format,
+    })
+}
+
+/// Decodes a full-target opaque Skia solid-color quad (`C_RE_DRAW` or `C_RE_DRAW_INDEXED`) into an
+/// exact `ClearColor` for folding draw #0 into `LoadAction::Clear`.
+#[allow(clippy::too_many_arguments)]
+fn decode_skia_fullscreen_clear_quad(
+    rt_bytes: &[u8],
+    vb_bytes: &[u8],
+    ib: Option<(&[u8], IndexType, i32)>,
+    prim: PrimitiveType,
+    start: u32,
+    count: u32,
+    layout: SkiaSolidLayout,
+    blend: RpsBlendKind,
+    vp: Viewport,
+    scissor: Option<(u32, u32, u32, u32)>,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<ClearColor> {
+    if rt_bytes.len() < 16 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if let Some((sx0, sy0, sx1, sy1)) = scissor {
+        if sx0 != 0 || sy0 != 0 || sx1 < dst_w || sy1 < dst_h {
+            return None;
+        }
+    }
+    if vp.origin_x.abs() > 1e-4
+        || vp.origin_y.abs() > 1e-4
+        || (vp.width - dst_w as f64).abs() > 1e-4
+        || (vp.height - dst_h as f64).abs() > 1e-4
+    {
+        return None;
+    }
+    let rt = [
+        read_f32_le(rt_bytes, 0),
+        read_f32_le(rt_bytes, 4),
+        read_f32_le(rt_bytes, 8),
+        read_f32_le(rt_bytes, 12),
+    ];
+    if rt.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let exp_sx = 2.0f32 / (dst_w as f32);
+    let exp_sy = 2.0f32 / (dst_h as f32);
+    if (rt[0] - exp_sx).abs() > 1e-4
+        || (rt[1] + 1.0).abs() > 1e-4
+        || (rt[2].abs() - exp_sy).abs() > 1e-4
+        || (rt[3].abs() - 1.0).abs() > 1e-4
+        || rt[2] * rt[3] >= 0.0
+    {
+        return None;
+    }
+    let expected_n = match prim {
+        PrimitiveType::TriangleStrip if count == 4 => 4usize,
+        PrimitiveType::Triangle if count == 6 => 6usize,
+        _ => return None,
+    };
+    let mut vidxs = [0usize; 6];
+    if let Some((ib_bytes, it, base_vertex)) = ib {
+        let step = match it {
+            IndexType::UInt16 => 2usize,
+            IndexType::UInt32 => 4usize,
+        };
+        if ib_bytes.len() < expected_n * step {
+            return None;
+        }
+        for (i, slot) in vidxs[..expected_n].iter_mut().enumerate() {
+            let raw = match it {
+                IndexType::UInt16 => {
+                    u16::from_le_bytes(ib_bytes[i * 2..i * 2 + 2].try_into().ok()?) as i64
+                }
+                IndexType::UInt32 => {
+                    u32::from_le_bytes(ib_bytes[i * 4..i * 4 + 4].try_into().ok()?) as i64
+                }
+            };
+            let idx = raw.checked_add(base_vertex as i64)?;
+            if idx < 0 {
+                return None;
+            }
+            *slot = idx as usize;
+        }
+    } else {
+        for (i, slot) in vidxs[..expected_n].iter_mut().enumerate() {
+            *slot = (start as usize).checked_add(i)?;
+        }
+    }
+    let stride = layout.stride as usize;
+    let pos_off = layout.pos_offset as usize;
+    let col_off = layout.color_offset as usize;
+    let mut pts = [(0.0f64, 0.0f64); 6];
+    let mut first_rgba: Option<[f64; 4]> = None;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..expected_n {
+        let base = vidxs[i].checked_mul(stride)?;
+        let po = base.checked_add(pos_off)?;
+        let co = base.checked_add(col_off)?;
+        if po.checked_add(8)? > vb_bytes.len() {
+            return None;
+        }
+        let vx = read_f32_le(vb_bytes, po) as f64;
+        let vy = read_f32_le(vb_bytes, po + 4) as f64;
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let ndc_x = vx * (rt[0] as f64) + (rt[1] as f64);
+        let ndc_y = vy * (rt[2] as f64) + (rt[3] as f64);
+        let px = (ndc_x * 0.5 + 0.5) * vp.width + vp.origin_x;
+        let py = (0.5 - ndc_y * 0.5) * vp.height + vp.origin_y;
+        pts[i] = (px, py);
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+
+        let rgba = match layout.color_format {
+            SkiaColorFormat::UChar4Normalized => {
+                if co.checked_add(4)? > vb_bytes.len() {
+                    return None;
+                }
+                [
+                    vb_bytes[co] as f64 / 255.0,
+                    vb_bytes[co + 1] as f64 / 255.0,
+                    vb_bytes[co + 2] as f64 / 255.0,
+                    vb_bytes[co + 3] as f64 / 255.0,
+                ]
+            }
+            SkiaColorFormat::UChar4NormalizedBGRA => {
+                if co.checked_add(4)? > vb_bytes.len() {
+                    return None;
+                }
+                [
+                    vb_bytes[co + 2] as f64 / 255.0,
+                    vb_bytes[co + 1] as f64 / 255.0,
+                    vb_bytes[co] as f64 / 255.0,
+                    vb_bytes[co + 3] as f64 / 255.0,
+                ]
+            }
+            SkiaColorFormat::Half4 => {
+                if co.checked_add(8)? > vb_bytes.len() {
+                    return None;
+                }
+                let r = f16_to_f32(u16::from_le_bytes(vb_bytes[co..co + 2].try_into().ok()?)) as f64;
+                let g = f16_to_f32(u16::from_le_bytes(vb_bytes[co + 2..co + 4].try_into().ok()?)) as f64;
+                let b = f16_to_f32(u16::from_le_bytes(vb_bytes[co + 4..co + 6].try_into().ok()?)) as f64;
+                let a = f16_to_f32(u16::from_le_bytes(vb_bytes[co + 6..co + 8].try_into().ok()?)) as f64;
+                [r, g, b, a]
+            }
+            SkiaColorFormat::Float4 => {
+                if co.checked_add(16)? > vb_bytes.len() {
+                    return None;
+                }
+                [
+                    read_f32_le(vb_bytes, co) as f64,
+                    read_f32_le(vb_bytes, co + 4) as f64,
+                    read_f32_le(vb_bytes, co + 8) as f64,
+                    read_f32_le(vb_bytes, co + 12) as f64,
+                ]
+            }
+        };
+        if rgba.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        if let Some(prev) = first_rgba {
+            if prev != rgba {
+                return None;
+            }
+        } else {
+            first_rgba = Some(rgba);
+        }
+    }
+    let rgba = first_rgba?;
+    if blend == RpsBlendKind::PremulSrcOver && rgba[3] < 1.0 - 1e-6 {
+        return None;
+    }
+    if min_x > QUAD_PIXEL_EPS
+        || min_y > QUAD_PIXEL_EPS
+        || max_x < dst_w as f64 - QUAD_PIXEL_EPS
+        || max_y < dst_h as f64 - QUAD_PIXEL_EPS
+    {
+        return None;
+    }
+    // Every vertex must lie at one of the 4 bounding-box corners, and all 4 corners must be hit.
+    let mut corner_mask = 0u8;
+    for &(px, py) in &pts[..expected_n] {
+        let on_x0 = (px - min_x).abs() <= QUAD_PIXEL_EPS;
+        let on_x1 = (px - max_x).abs() <= QUAD_PIXEL_EPS;
+        let on_y0 = (py - min_y).abs() <= QUAD_PIXEL_EPS;
+        let on_y1 = (py - max_y).abs() <= QUAD_PIXEL_EPS;
+        if !(on_x0 || on_x1) || !(on_y0 || on_y1) {
+            return None;
+        }
+        let bit = (u8::from(on_x1)) | (u8::from(on_y1) << 1);
+        corner_mask |= 1u8 << bit;
+    }
+    if corner_mask != 0b1111 {
+        return None;
+    }
+    // Prove the two triangles actually tile the full rectangle (sum of areas == rect area, each > 0).
+    let tri_area = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+        0.5 * ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs()
+    };
+    let (a0, a1) = match prim {
+        PrimitiveType::TriangleStrip => (
+            tri_area(pts[0], pts[1], pts[2]),
+            tri_area(pts[1], pts[2], pts[3]),
+        ),
+        PrimitiveType::Triangle => (
+            tri_area(pts[0], pts[1], pts[2]),
+            tri_area(pts[3], pts[4], pts[5]),
+        ),
+        _ => return None,
+    };
+    let rect_area = (max_x - min_x) * (max_y - min_y);
+    if a0 <= 0.25 * rect_area || a1 <= 0.25 * rect_area || (a0 + a1 - rect_area).abs() > rect_area * 1e-3 {
+        return None;
+    }
+    Some(ClearColor::new(
+        rgba[0].clamp(0.0, 1.0),
+        rgba[1].clamp(0.0, 1.0),
+        rgba[2].clamp(0.0, 1.0),
+        rgba[3].clamp(0.0, 1.0),
+    ))
 }
 
 /// Decodes a small `TriangleStrip`/`Triangle` Skia pixel-space cutout (`count in 3..=6`) using
@@ -6884,27 +7294,79 @@ impl State {
                     }
                 }
             }
-            if meta.single_color_only && !meta.preserves_opaque_alpha {
+            if meta.single_color_only
+                && meta.quad_kind == QuadFastKind::None
+                && (!meta.preserves_opaque_alpha
+                    || (!meta.may_write_texture
+                        && matches!(
+                            meta.blend,
+                            RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver
+                        )
+                        && desc.vertex_descriptor.is_some()
+                        && !names.starts_with("fixed_vert_lpf_")
+                        && !names.starts_with("Vfx")))
+            {
                 match classify_skia_pixel_quad(&desc) {
                     Ok(sq) => {
-                        meta.skia_quad = Some(sq);
-                        let n = self.skia_quad_logs.get();
-                        if n < 4 {
-                            self.skia_quad_logs.set(n + 1);
-                            eprintln!(
-                                "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
-                                self.conn, id
-                            );
+                        if !meta.preserves_opaque_alpha {
+                            meta.skia_quad = Some(sq);
+                            let n = self.skia_quad_logs.get();
+                            if n < 4 {
+                                self.skia_quad_logs.set(n + 1);
+                                eprintln!(
+                                    "mtlvk: skia_quad classified conn{} pso={:#x} ({names}): {sq:?}",
+                                    self.conn, id
+                                );
+                            }
+                        }
+                        if !meta.may_write_texture
+                            && matches!(
+                                meta.blend,
+                                RpsBlendKind::OpaqueOverwrite | RpsBlendKind::PremulSrcOver
+                            )
+                        {
+                            static SKIA_SOLID_LOGS: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            match verify_skia_solid_quad_rps(
+                                &desc,
+                                self.device.translator(),
+                                meta.blend,
+                                sq,
+                            ) {
+                                Ok(ss) => {
+                                    meta.skia_solid = Some(ss);
+                                    if SKIA_SOLID_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        < 16
+                                    {
+                                        eprintln!(
+                                            "mtlvk: skia_solid verified conn{} pso={:#x} ({names}): blend={:?} {ss:?}",
+                                            self.conn, id, meta.blend
+                                        );
+                                    }
+                                }
+                                Err(reason) => {
+                                    if SKIA_SOLID_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        < 16
+                                    {
+                                        eprintln!(
+                                            "mtlvk: skia_solid rejected conn{} pso={:#x} ({names}): blend={:?} {reason}",
+                                            self.conn, id, meta.blend
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(reason) => {
-                        let n = self.skia_quad_logs.get();
-                        if desc.vertex_descriptor.is_some() && n < 4 {
-                            self.skia_quad_logs.set(n + 1);
-                            eprintln!(
-                                "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
-                                self.conn, id
-                            );
+                        if !meta.preserves_opaque_alpha {
+                            let n = self.skia_quad_logs.get();
+                            if desc.vertex_descriptor.is_some() && n < 4 {
+                                self.skia_quad_logs.set(n + 1);
+                                eprintln!(
+                                    "mtlvk: skia_quad rejected conn{} pso={:#x} ({names}): {reason}",
+                                    self.conn, id
+                                );
+                            }
                         }
                     }
                 }
@@ -8309,13 +8771,12 @@ impl State {
         &self,
         qstate: &PassQuadState<'a>,
         active_pass: &ActivePass,
+        kind: u32,
         body: &[u8],
         dirty_bufs: &IdSet,
     ) -> Option<ClearColor> {
         let meta = self.rps_meta.get(&qstate.rps_id)?;
-        if meta.quad_kind != QuadFastKind::VfxXc
-            || meta.blend != RpsBlendKind::OpaqueOverwrite
-            || qstate.cull != 0
+        if qstate.cull != 0
             || qstate.fill != 0
             || qstate.dss != 0
             || qstate.multi_viewport
@@ -8325,6 +8786,75 @@ impl State {
         }
         let dst_desc = self.tex(active_pass.color0_id).ok()?.descriptor();
         if active_pass.pass_w != dst_desc.width || active_pass.pass_h != dst_desc.height {
+            return None;
+        }
+        let vp = qstate.viewport.unwrap_or(Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: dst_desc.width as f64,
+            height: dst_desc.height as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        if let Some(skia_solid) = meta.skia_solid {
+            let rt_bytes = self.slot_bytes(qstate.s0_bufs[0], dirty_bufs)?;
+            let vb_bytes = self.slot_bytes(qstate.s0_bufs[skia_solid.vb_slot as usize], dirty_bufs)?;
+            return match kind {
+                C_RE_DRAW => {
+                    let mut c = Rd::new(body);
+                    let (p, start, count, inst, base_inst) =
+                        (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+                    if c.short || inst != 1 || base_inst != 0 {
+                        return None;
+                    }
+                    let prim = PrimitiveType::try_from(p).ok()?;
+                    decode_skia_fullscreen_clear_quad(
+                        rt_bytes,
+                        vb_bytes,
+                        None,
+                        prim,
+                        start,
+                        count,
+                        skia_solid,
+                        meta.blend,
+                        vp,
+                        active_pass.scissor,
+                        dst_desc.width,
+                        dst_desc.height,
+                    )
+                }
+                C_RE_DRAW_INDEXED => {
+                    let mut c = Rd::new(body);
+                    let (p, count, it, inst) = (c.u32(), c.u32(), c.u32(), c.u32());
+                    let (ib, off, base_vertex, base_inst) = (c.u64(), c.u64(), c.i32(), c.u32());
+                    if c.short || inst != 1 || base_inst != 0 {
+                        return None;
+                    }
+                    let prim = PrimitiveType::try_from(p).ok()?;
+                    let it = IndexType::try_from(it).ok()?;
+                    let ib_bytes = self.host_buf_bytes(ib, off, dirty_bufs)?;
+                    decode_skia_fullscreen_clear_quad(
+                        rt_bytes,
+                        vb_bytes,
+                        Some((ib_bytes, it, base_vertex)),
+                        prim,
+                        0,
+                        count,
+                        skia_solid,
+                        meta.blend,
+                        vp,
+                        active_pass.scissor,
+                        dst_desc.width,
+                        dst_desc.height,
+                    )
+                }
+                _ => None,
+            };
+        }
+        if kind != C_RE_DRAW_INDEXED
+            || meta.quad_kind != QuadFastKind::VfxXc
+            || meta.blend != RpsBlendKind::OpaqueOverwrite
+        {
             return None;
         }
         let mut c = Rd::new(body);
@@ -8340,14 +8870,6 @@ impl State {
         let vb = self.slot_bytes(qstate.s0_bufs[1], dirty_bufs)?;
         let mat = self.slot_bytes(qstate.s0_bufs[2], dirty_bufs)?;
         let ib_bytes = self.host_buf_bytes(ib, off, dirty_bufs)?;
-        let vp = qstate.viewport.unwrap_or(Viewport {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            width: dst_desc.width as f64,
-            height: dst_desc.height as f64,
-            znear: 0.0,
-            zfar: 1.0,
-        });
         let cc = decode_fullscreen_clear_quad(
             vb,
             ib_bytes,
@@ -9041,10 +9563,11 @@ impl State {
             if qstate.rps_failed {
                 continue;
             }
-            // Step 1: fold consecutive leading full-target opaque `Vfx/Xc` draws into LoadAction::Clear.
-            if !any_emitted && !pass_opened && kind == C_RE_DRAW_INDEXED {
+            // Step 1: fold consecutive leading full-target opaque `Vfx/Xc` or verified `SkiaSolid`
+            // draws into LoadAction::Clear.
+            if !any_emitted && !pass_opened && matches!(kind, C_RE_DRAW | C_RE_DRAW_INDEXED) {
                 if let Some(clear_color) =
-                    self.try_decode_fullscreen_clear(&qstate, active_pass, body, dirty_bufs)
+                    self.try_decode_fullscreen_clear(&qstate, active_pass, kind, body, dirty_bufs)
                 {
                     pass.color_attachments[0].load_action = LoadAction::Clear;
                     pass.color_attachments[0].clear_color = clear_color;
@@ -13389,6 +13912,82 @@ mod tests {
         let uv_norm: Vec<u8> = [1.0f32, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, false, vp402, None, 402, 484, 402, 874, 131_072).is_some());
         assert!(decode_1to1_blit_quad(&vb_kb, &ib16, IndexType::UInt16, &mat402, &uv_norm, false, vp402, None, 402, 484, 402, 874, 200_000).is_none());
+    }
+
+    #[test]
+    fn inv169_skia_fullscreen_clear_quad_decode_and_guards() {
+        let w = 804u32;
+        let h = 1748u32;
+        let vp = Viewport { origin_x: 0.0, origin_y: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 };
+        let rt: Vec<u8> = [2.0f32 / w as f32, -1.0, -2.0 / h as f32, 1.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let layout = SkiaSolidLayout {
+            vb_slot: 1,
+            stride: 12,
+            pos_offset: 0,
+            color_offset: 8,
+            color_format: SkiaColorFormat::UChar4Normalized,
+        };
+        let pack_vb = |verts: &[([f32; 2], [u8; 4])]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(verts.len() * 12);
+            for (p, c) in verts {
+                out.extend_from_slice(&p[0].to_le_bytes());
+                out.extend_from_slice(&p[1].to_le_bytes());
+                out.extend_from_slice(c);
+            }
+            out
+        };
+        // Full-target opaque TriangleStrip (4 verts) -> folds under both OpaqueOverwrite & PremulSrcOver.
+        let strip_vb = pack_vb(&[
+            ([0.0, 0.0], [255, 250, 240, 255]),
+            ([w as f32, 0.0], [255, 250, 240, 255]),
+            ([0.0, h as f32], [255, 250, 240, 255]),
+            ([w as f32, h as f32], [255, 250, 240, 255]),
+        ]);
+        let cc = decode_skia_fullscreen_clear_quad(
+            &rt, &strip_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).unwrap();
+        assert!((cc.red - 1.0).abs() < 1e-6 && (cc.green - 250.0 / 255.0).abs() < 1e-6 && (cc.alpha - 1.0).abs() < 1e-6);
+
+        // Non-opaque PremulSrcOver must reject, while OpaqueOverwrite accepts.
+        let trans_vb = pack_vb(&[
+            ([0.0, 0.0], [10, 20, 30, 128]),
+            ([w as f32, 0.0], [10, 20, 30, 128]),
+            ([0.0, h as f32], [10, 20, 30, 128]),
+            ([w as f32, h as f32], [10, 20, 30, 128]),
+        ]);
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &trans_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_none());
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &trans_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::OpaqueOverwrite, vp, None, w, h,
+        ).is_some());
+
+        // Indexed 6-vertex Triangle quad must fold; duplicate-triangle index buffer must reject.
+        let ib_ok: Vec<u8> = [0u16, 1, 2, 1, 3, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &strip_vb, Some((&ib_ok, IndexType::UInt16, 0)), PrimitiveType::Triangle, 0, 6, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_some());
+        let ib_dup: Vec<u8> = [0u16, 1, 2, 0, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &strip_vb, Some((&ib_dup, IndexType::UInt16, 0)), PrimitiveType::Triangle, 0, 6, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_none());
+
+        // Restrictive scissor and partial quad must reject.
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &strip_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::PremulSrcOver, vp, Some((0, 0, w - 1, h)), w, h,
+        ).is_none());
+        let partial_vb = pack_vb(&[
+            ([0.0, 0.0], [255, 255, 255, 255]),
+            ([(w - 2) as f32, 0.0], [255, 255, 255, 255]),
+            ([0.0, h as f32], [255, 255, 255, 255]),
+            ([(w - 2) as f32, h as f32], [255, 255, 255, 255]),
+        ]);
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &partial_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_none());
     }
 
     #[test]
