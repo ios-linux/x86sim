@@ -218,6 +218,7 @@ void dump_crash_info();
 void a64_image_list(std::vector<std::pair<u64, std::string>> &out);
 void dyldapi_prepare(const std::string &cache_path);
 void dyldapi_install(GuestThread &t);
+const u64 *dyldapi_main_sdk_ptr();
 std::optional<u32> dyldapi_read_code(u64 a);
 void dyldapi_step(GuestThread &t, u32 swi);
 void dyldapi_stats();
