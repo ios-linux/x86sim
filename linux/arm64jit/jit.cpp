@@ -870,6 +870,12 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
             c.unsafe_optimizations = true;
             c.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
         }
+        // Inv 169 Wave D: skip ARM default-NaN canonicalization / payload propagation on x86-64 SSE/AVX
+        // FP ops (matches Rosetta 2 / QEMU user-mode; isnan() semantics preserved). Opt-out: X86SIM_A64_STRICT_NAN=1.
+        if (!(getenv("X86SIM_A64_STRICT_NAN") && atoi(getenv("X86SIM_A64_STRICT_NAN")) == 1)) {
+            c.unsafe_optimizations = true;
+            c.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN;
+        }
         c.recompile_on_fastmem_failure = false;
         c.recompile_on_exclusive_fastmem_failure = false;
         // Per process (reserved; only emitted pages are resident). Stage 2's per-thread 8 MB is too small here.
@@ -973,11 +979,11 @@ GuestThread::GuestThread() {
     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
     // Perf 9: forward block links skip the halt check (X86SIM_A64_HALT_ALL=1: every link checks; code-shaping, debug only)
     c.halt_check_all_links = getenv("X86SIM_A64_HALT_ALL") && atoi(getenv("X86SIM_A64_HALT_ALL")) == 1;
-    // Perf 14: guest registers kept in r12/r13/r14/rbp across blocks (X86SIM_A64_PIN="32,0,8": NZCV, x0, x8; up to 4;
-    // "-1": none; code-shaping, so the image builder must use the same)
+    // Perf 14 / Inv 169 Wave D: guest registers kept in r12/r13/r14/rbp across blocks
+    // (X86SIM_A64_PIN="32,0,8,31": NZCV, x0, x8, sp; up to 4; "-1": none; code-shaping).
     {
         const char *pin = getenv("X86SIM_A64_PIN");
-        if (!pin) pin = "32,0,8";  // NZCV (32), then the most loaded/stored guest registers in a cold Settings launch
+        if (!pin) pin = "32,0,8,31";  // NZCV (32), x0 (0), x8 (8), SP (31) in r12/r13/r14/rbp
         int i = 0;
         for (const char *q = pin; *q && i < 4;) {
             c.pinned_regs[i++] = (int8_t)atoi(q);
