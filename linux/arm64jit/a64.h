@@ -364,6 +364,9 @@ extern thread_local bool g_log_linux_path;      // with it: logf also to the log
 struct FixedData {
     alignas(64) unsigned char callbacks[256];  // the shared code's UserCallbacks object
     alignas(64) u64 objc_hits = 0, objc_misses = 0;
+    // x86Sim Inv 170 (E2): fixed-address SharedCode::invalidate_gen for RIP-relative 1-load checks
+    // in PopRSBHint, EmitObjcCallSiteIC, and EmitInlineObjCMsgSend (within rel32 reach of code cache).
+    alignas(64) u64 invalidate_gen = 0;
 };
 FixedData &fixed_data();
 void native_objc_configure_jit(Dynarmic::A64::UserConfig &c);  // wire inline_* into a new Jit's config
