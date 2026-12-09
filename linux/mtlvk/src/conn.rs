@@ -4581,7 +4581,7 @@ pub struct State {
     /// Rejection histogram for same-target Load pass coalescing:
     /// [0]=shadow_capture, [1]=first_hazard, [2]=not_adjacent_rp,
     /// [3]=peek_mismatch, [4]=next_hazard, [5]=ra_budget
-    coalesce_rej: [Cell<u64>; 6],
+    coalesce_rej: [Cell<u64>; 8],
     /// Sub-buckets for coalesce hazard rejections: [0]=rps_write, [1]=self_sample, [2]=use_write, [3]=indirect
     coalesce_haz: [Cell<u64>; 4],
     /// Sub-buckets for coalesce peek rejections: [0]=diff_tex, [1]=non_load, [2]=ds, [3]=other
@@ -4793,7 +4793,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} coalesce_rej={}/{}/{}/{}/{}/{} coalesce_haz={}/{}/{}/{} coalesce_peek={}/{}/{}/{} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} coalesce_rej={}/{}/{}/{}/{}/{}/{}/{} coalesce_haz={}/{}/{}/{} coalesce_peek={}/{}/{}/{} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4811,6 +4811,8 @@ impl State {
             self.coalesce_rej[3].get(),
             self.coalesce_rej[4].get(),
             self.coalesce_rej[5].get(),
+            self.coalesce_rej[6].get(),
+            self.coalesce_rej[7].get(),
             self.coalesce_haz[0].get(),
             self.coalesce_haz[1].get(),
             self.coalesce_haz[2].get(),
@@ -8833,27 +8835,78 @@ impl State {
         None
     }
 
-    /// Returns true if any draw in `cmds[start + 1..end]` uses a `QuadFastKind::TimgXcIsrc`
-    /// PSO (eligible for `quad_blit` / `quad_hole_blit`, which closes the active Vulkan RP and
-    /// switches `load_action` to `LoadAction::Load`).
-    fn pass_slice_has_blit_candidate(&self, cmds: &[(u32, &[u8])], start: usize, end: usize) -> bool {
-        let mut cur_timg = false;
+    /// Returns true if any `C_RE_DRAW_INDEXED` in `cmds[start + 1..end]` can plausibly trigger
+    /// `try_decode_1to1_blit` (`quad_blit` / `quad_hole_blit`, which closes the active Vulkan RP
+    /// and switches `load_action` to `LoadAction::Load`).
+    ///
+    /// Inv 166: filters out `C_RE_DRAW`, `RpsBlendKind::Other`, and `NonOpaque` `PremulSrcOver`
+    /// draws when `!allow_non_opaque_premul` (as well as `opaque_only_sample` over `NonOpaque`),
+    /// preventing tiny/translucent `TimgXcIsrc` overlays from spuriously aborting coalescing.
+    fn pass_slice_has_blit_candidate(
+        &self,
+        cmds: &[(u32, &[u8])],
+        start: usize,
+        end: usize,
+        allow_non_opaque_premul: bool,
+    ) -> bool {
+        let mut cur_meta: Option<&RpsMeta> = None;
+        let mut cur_s1_tex3: u64 = 0;
         for &(kind, body) in &cmds[start + 1..end] {
             match kind {
                 C_RE_PIPELINE => {
                     let mut c = Rd::new(body);
                     let rps_id = c.u64();
-                    cur_timg = !c.short
-                        && self
-                            .rps_meta
+                    cur_meta = if c.short {
+                        None
+                    } else {
+                        self.rps_meta
                             .get(&rps_id)
-                            .is_some_and(|m| m.quad_kind == QuadFastKind::TimgXcIsrc);
+                            .filter(|m| m.quad_kind == QuadFastKind::TimgXcIsrc && m.blend != RpsBlendKind::Other)
+                    };
                 }
-                C_RE_DRAW | C_RE_DRAW_INDEXED if cur_timg => return true,
+                C_RE_TEXTURE => {
+                    let mut c = Rd::new(body);
+                    let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if !c.short && stage == 1 && index == 3 {
+                        cur_s1_tex3 = tid;
+                    }
+                }
+                C_RE_DRAW_INDEXED => {
+                    let Some(meta) = cur_meta else {
+                        continue;
+                    };
+                    if cur_s1_tex3 == 0 {
+                        continue;
+                    }
+                    let src_alpha = self.tex_alpha_state(cur_s1_tex3);
+                    let src_opaque_or_hole =
+                        matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..));
+                    let eligible = if meta.opaque_only_sample {
+                        src_opaque_or_hole
+                    } else {
+                        match meta.blend {
+                            RpsBlendKind::OpaqueOverwrite => true,
+                            RpsBlendKind::PremulSrcOver => allow_non_opaque_premul || src_opaque_or_hole,
+                            RpsBlendKind::Other => false,
+                        }
+                    };
+                    if eligible {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }
         false
+    }
+
+    /// Returns true if a pass with bounding `renderArea` `ra` (`None` = unbounded) can reach
+    /// `try_decode_1to1_blit`'s minimum pixel threshold (`min_blit_px`).
+    fn render_area_can_reach_blit_min_px(ra: Option<[u32; 4]>, min_blit_px: u64) -> bool {
+        match ra {
+            Some([_, _, w, h]) => (w as u64).saturating_mul(h as u64) >= min_blit_px,
+            None => true,
+        }
     }
 
     /// Bounding union of two `[x, y, w, h]` rects, returning `Some(union)` iff coalescing does not
@@ -9567,11 +9620,12 @@ impl State {
                                             (d.width.max(1), d.height.max(1))
                                         })
                                         .unwrap_or((ap.pass_w, ap.pass_h));
+                                    let head_has_draws = has_remaining_draws(&cmds, cmd_idx + 1, first_end);
                                     let mut accum_ra: Option<[u32; 4]> =
                                         if KNOBS.scoped_render_area
                                             && pass.color_attachments[0].load_action == LoadAction::Load
                                         {
-                                            if has_remaining_draws(&cmds, cmd_idx + 1, first_end) {
+                                            if head_has_draws {
                                                 self.compute_load_render_area(
                                                     &PassQuadState::default(),
                                                     &cmds,
@@ -9587,7 +9641,7 @@ impl State {
                                         } else {
                                             None
                                         };
-                                    // Inv 165: if Pass 0 is a Clear or unbounded Load pass that may
+                                    // Inv 165/166: if Pass 0 is a Clear or unbounded Load pass that may
                                     // split via quad_blit / quad_hole_blit (closing `enc` and switching
                                     // load_action to Load), do NOT coalesce trailing passes onto Pass 0:
                                     // it saves 0 RPs across the blit and previously left `accum_ra=None`,
@@ -9596,10 +9650,11 @@ impl State {
                                     // preserves full budget-checked coalescing across Pass 1..N.
                                     let head_splits_unbounded = KNOBS.scoped_render_area
                                         && accum_ra.is_none()
-                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end);
+                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end, true);
+                                    let mut chain_has_draws = head_has_draws;
                                     let mut next_idx = first_end + 1;
                                     if head_splits_unbounded {
-                                        self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                        self.coalesce_rej[6].set(self.coalesce_rej[6].get() + 1);
                                     } else if next_idx >= cmds.len() || cmds[next_idx].0 != C_RENDER_PASS {
                                         self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
                                     }
@@ -9683,40 +9738,60 @@ impl State {
                                             self.coalesce_haz[hb].set(self.coalesce_haz[hb].get() + 1);
                                             break;
                                         }
-                                        if KNOBS.scoped_render_area {
-                                            // Inv 165: stop coalescing before any trailing pass with a
-                                            // blit-bypass candidate (its blit closes `enc` anyway and its
-                                            // pre-bypass quad would inflate `compute_coalesced_load_render_area`).
-                                            if self.pass_slice_has_blit_candidate(&cmds, next_idx, next_end) {
-                                                self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                        let next_has_draws = has_remaining_draws(&cmds, next_idx + 1, next_end);
+                                        if KNOBS.scoped_render_area && next_has_draws {
+                                            // Inv 166: compute `next_ra` BEFORE the blit guard! Any trailing
+                                            // pass whose bounding renderArea is smaller than `min_blit_px`
+                                            // (65,536 px once the chain has draws, or 16,384 px if idle CPU
+                                            // premul could run) can NEVER trigger `try_decode_1to1_blit`, so
+                                            // skip the blit guard and let `rect_union_within_budget` decide.
+                                            let next_ra = self.compute_load_render_area(
+                                                &PassQuadState::default(),
+                                                &cmds,
+                                                next_idx + 1,
+                                                next_end,
+                                                ap.pass_w,
+                                                ap.pass_h,
+                                                &cb_gpu_written_bufs,
+                                            );
+                                            let min_blit_px: u64 =
+                                                if chain_has_draws || !KNOBS.cpu_premul_blit {
+                                                    65_536
+                                                } else {
+                                                    16_384
+                                                };
+                                            let allow_non_opaque_premul =
+                                                !chain_has_draws && KNOBS.cpu_premul_blit;
+                                            if Self::render_area_can_reach_blit_min_px(next_ra, min_blit_px)
+                                                && self.pass_slice_has_blit_candidate(
+                                                    &cmds,
+                                                    next_idx,
+                                                    next_end,
+                                                    allow_non_opaque_premul,
+                                                )
+                                            {
+                                                self.coalesce_rej[7].set(self.coalesce_rej[7].get() + 1);
                                                 break;
                                             }
                                             if let Some(a) = accum_ra {
-                                                if has_remaining_draws(&cmds, next_idx + 1, next_end) {
-                                                    if let Some(b) = self.compute_load_render_area(
-                                                        &PassQuadState::default(),
-                                                        &cmds,
-                                                        next_idx + 1,
-                                                        next_end,
-                                                        ap.pass_w,
-                                                        ap.pass_h,
-                                                        &cb_gpu_written_bufs,
-                                                    ) {
-                                                        if a[2] == 0 || a[3] == 0 {
-                                                            accum_ra = Some(b);
-                                                        } else if let Some(u) = Self::rect_union_within_budget(a, b) {
-                                                            accum_ra = Some(u);
-                                                        } else {
-                                                            self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
-                                                            break;
-                                                        }
+                                                if let Some(b) = next_ra {
+                                                    if a[2] == 0 || a[3] == 0 {
+                                                        accum_ra = Some(b);
+                                                    } else if let Some(u) = Self::rect_union_within_budget(a, b) {
+                                                        accum_ra = Some(u);
                                                     } else {
-                                                        // Next pass is truly unbounded non-blit full-screen:
-                                                        // coalescing saves 1 RP with <= pixels.
-                                                        accum_ra = None;
+                                                        self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                                        break;
                                                     }
+                                                } else {
+                                                    // Next pass is truly unbounded non-blit full-screen:
+                                                    // coalescing saves 1 RP with <= pixels.
+                                                    accum_ra = None;
                                                 }
                                             }
+                                        }
+                                        if next_has_draws {
+                                            chain_has_draws = true;
                                         }
                                         pass_ranges.push((next_idx, next_end));
                                         next_idx = next_end + 1;
@@ -14762,6 +14837,14 @@ mod tests {
             State::rect_union_within_budget([0, 0, 200, 200], [300, 0, 200, 200]),
             None
         );
+
+        // Inv 166: small overlays (< 65,536 px) can never hit `try_decode_1to1_blit` and skip the blit guard.
+        assert!(!State::render_area_can_reach_blit_min_px(Some([10, 20, 200, 60]), 65_536));
+        assert!(!State::render_area_can_reach_blit_min_px(Some([0, 0, 255, 256]), 65_536));
+        assert!(State::render_area_can_reach_blit_min_px(Some([0, 0, 256, 256]), 65_536));
+        assert!(State::render_area_can_reach_blit_min_px(None, 65_536));
+        assert!(!State::render_area_can_reach_blit_min_px(Some([0, 0, 128, 127]), 16_384));
+        assert!(State::render_area_can_reach_blit_min_px(Some([0, 0, 128, 128]), 16_384));
 
         let build_rp_body = |color0_tex: u64, load: u32, store: u32, color1_tex: u64, depth_tex: u64, w: u64, h: u64| {
             let mut out = Vec::new();

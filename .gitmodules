@@ -1,7 +1,7 @@
 [submodule "external/darling"]
 	path = external/darling
-	url = git@github.com:x86sim/darling.git
-	branch = x86sim
+	url = https://github.com/ios-linux/darling.git
+	branch = x86sim-eeca5e9e
 [submodule "external/metal2vulkan"]
 	path = external/metal2vulkan
 	url = https://github.com/ios-linux/metal2vulkan.git
