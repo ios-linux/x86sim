@@ -1235,13 +1235,114 @@ static IosurfShmTable* iosurf_shm_get(void)
 	return cur;
 }
 
+extern mach_port_t xpc_dictionary_copy_mach_send(xpc_object_t xdict, const char* key);
+extern void xpc_dictionary_set_mach_send(xpc_object_t xdict, const char* key, mach_port_t value);
+
+// x86Sim Inv 167 (C-P0-1): Per-process 32-entry LRU send-right cache for IOSurface Method 14
+// (CreateMachPortWithOptions). iosurfaced reuses one receive right (s->port) per surface; caching
+// a send right avoids 60 Hz XPC round-trips on swapchain IOSurfaces while evicting + deallocating
+// before Method 3 (Release) preserves MACH_NOTIFY_NO_SENDERS semantics.
+enum { IOSURF_PORT_CACHE_N = 32 };
+typedef struct {
+	uint32_t sid;
+	uint32_t allocSize;
+	uint32_t width;
+	uint32_t height;
+	mach_port_t port;
+	uint64_t tick;
+} IosurfPortCacheEntry;
+static IosurfPortCacheEntry g_iosurf_port_cache[IOSURF_PORT_CACHE_N];
+static uint64_t g_iosurf_port_tick = 0;
+static pthread_mutex_t g_iosurf_port_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void iosurf_port_cache_evict(uint32_t sid)
+{
+	if (!sid)
+		return;
+	mach_port_t old = MACH_PORT_NULL;
+	pthread_mutex_lock(&g_iosurf_port_lock);
+	for (int i = 0; i < IOSURF_PORT_CACHE_N; i++) {
+		if (g_iosurf_port_cache[i].sid == sid) {
+			old = g_iosurf_port_cache[i].port;
+			memset(&g_iosurf_port_cache[i], 0, sizeof g_iosurf_port_cache[i]);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_iosurf_port_lock);
+	if (MACH_PORT_VALID(old))
+		mach_port_deallocate(mach_task_self(), old);
+}
+
+static mach_port_t iosurf_port_cache_lookup(uint32_t sid, const SurfaceState* st)
+{
+	mach_port_t out = MACH_PORT_NULL;
+	mach_port_t dead = MACH_PORT_NULL;
+	pthread_mutex_lock(&g_iosurf_port_lock);
+	for (int i = 0; i < IOSURF_PORT_CACHE_N; i++) {
+		IosurfPortCacheEntry* e = &g_iosurf_port_cache[i];
+		if (e->sid == sid) {
+			if (e->allocSize == st->allocSize && e->width == st->width && e->height == st->height &&
+			    MACH_PORT_VALID(e->port) &&
+			    mach_port_mod_refs(mach_task_self(), e->port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
+				e->tick = ++g_iosurf_port_tick;
+				out = e->port;
+			} else {
+				dead = e->port;
+				memset(e, 0, sizeof *e);
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_iosurf_port_lock);
+	if (MACH_PORT_VALID(dead))
+		mach_port_deallocate(mach_task_self(), dead);
+	return out;
+}
+
+static void iosurf_port_cache_insert(uint32_t sid, const SurfaceState* st, mach_port_t port)
+{
+	if (!sid || !MACH_PORT_VALID(port))
+		return;
+	mach_port_t evicted = MACH_PORT_NULL;
+	pthread_mutex_lock(&g_iosurf_port_lock);
+	int slot = -1;
+	uint64_t oldest = UINT64_MAX;
+	for (int i = 0; i < IOSURF_PORT_CACHE_N; i++) {
+		if (g_iosurf_port_cache[i].sid == sid) {
+			slot = i;
+			break;
+		}
+		if (g_iosurf_port_cache[i].sid == 0 && oldest > 0) {
+			slot = i;
+			oldest = 0;
+		} else if (oldest > 0 && g_iosurf_port_cache[i].tick < oldest) {
+			oldest = g_iosurf_port_cache[i].tick;
+			slot = i;
+		}
+	}
+	if (slot >= 0) {
+		evicted = g_iosurf_port_cache[slot].port;
+		g_iosurf_port_cache[slot].sid = sid;
+		g_iosurf_port_cache[slot].allocSize = st->allocSize;
+		g_iosurf_port_cache[slot].width = st->width;
+		g_iosurf_port_cache[slot].height = st->height;
+		g_iosurf_port_cache[slot].port = port;
+		g_iosurf_port_cache[slot].tick = ++g_iosurf_port_tick;
+	} else {
+		evicted = port;
+	}
+	pthread_mutex_unlock(&g_iosurf_port_lock);
+	if (MACH_PORT_VALID(evicted))
+		mach_port_deallocate(mach_task_self(), evicted);
+}
+
 static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 {
 	if (!msg || xpc_get_type(msg) != XPC_TYPE_DICTIONARY)
 		return NULL;
 	uint64_t method = xpc_dictionary_get_uint64(msg, "Method");
 	switch (method) {
-	case 4: case 5: case 6: case 7: case 8: case 10: case 13:
+	case 4: case 5: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
 	case 15: case 16: case 17: case 18: case 19: case 21:
 	case 22: case 23: case 24: case 25: case 26:
 		break;
@@ -1298,6 +1399,78 @@ static xpc_object_t iosurf_shm_fast_reply(xpc_object_t msg)
 		if (!reply)
 			return NULL;
 		xpc_dictionary_set_data(reply, "PropertiesDictionary", propsBuf, propsLen);
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+		return reply;
+	}
+	if (method == 11) {
+		const char* propKey = xpc_dictionary_get_string(msg, "PropertyKey");
+		if (!propKey)
+			return NULL;
+		size_t keyLen = strlen(propKey);
+		bool ascii = keyLen > 0;
+		for (size_t i = 0; i < keyLen; i++) {
+			unsigned char ch = (unsigned char)propKey[i];
+			if (ch < 0x20u || ch > 0x7eu) {
+				ascii = false;
+				break;
+			}
+		}
+		if (!ascii)
+			return NULL;
+		SurfaceState st;
+		uint8_t propsBuf[IOSURF_PROPS_MAX];
+		uint32_t propsLen = 0, seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_props(tbl, sid, &st, propsBuf, sizeof propsBuf, &propsLen, &seq);
+		if (!slot)
+			return NULL;
+		// IOCFSerialize(s->values, 1) stores CFString keys verbatim as raw UTF-8 bytes;
+		// if propKey does not appear anywhere in propsBuf, RemoveValue is a provable no-op.
+		if (memmem(propsBuf, propsLen, propKey, keyLen) != NULL)
+			return NULL;
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply)
+			return NULL;
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+		return reply;
+	}
+	if (method == 12) {
+		SurfaceState st;
+		uint8_t propsBuf[IOSURF_PROPS_MAX];
+		uint32_t propsLen = 0, seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_props(tbl, sid, &st, propsBuf, sizeof propsBuf, &propsLen, &seq);
+		if (!slot || propsLen > 8)
+			return NULL;
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply)
+			return NULL;
+		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
+		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
+		return reply;
+	}
+	if (method == 14) {
+		SurfaceState st;
+		uint32_t seq = 0;
+		IosurfShmSlot* slot = iosurf_shm_read_snapshot(tbl, sid, &st, -1, NULL, &seq);
+		if (!slot)
+			return NULL;
+		mach_port_t p = iosurf_port_cache_lookup(sid, &st);
+		if (!MACH_PORT_VALID(p))
+			return NULL;
+		if (atomic_load_explicit(&slot->seq, memory_order_acquire) != seq ||
+		    atomic_load_explicit(&slot->alive, memory_order_acquire) == 0) {
+			mach_port_deallocate(mach_task_self(), p);
+			iosurf_port_cache_evict(sid);
+			return NULL;
+		}
+		xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+		if (!reply) {
+			mach_port_deallocate(mach_task_self(), p);
+			return NULL;
+		}
+		xpc_dictionary_set_mach_send(reply, "MachPort", p);
+		mach_port_deallocate(mach_task_self(), p);
 		xpc_dictionary_set_data(reply, "SurfaceState", &st, sizeof st);
 		xpc_dictionary_set_uint64(reply, "ErrorCode", 0);
 		return reply;
@@ -1519,18 +1692,22 @@ static void iosurf_deliver_async_reply(void* raw)
 
 static void shim_xpc_send_with_reply(xpc_connection_t c, xpc_object_t msg, dispatch_queue_t q, xpc_handler_t handler)
 {
-	if (handler && is_iosurf_conn(c)) {
-		xpc_object_t fast = iosurf_shm_fast_reply(msg);
-		if (fast) {
-			iosurf_async_reply_ctx* ctx = (iosurf_async_reply_ctx*)malloc(sizeof *ctx);
-			if (ctx) {
-				ctx->handler = (xpc_handler_t)Block_copy(handler);
-				ctx->reply = fast;
-				dispatch_queue_t target = q ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
-				dispatch_async_f(target, ctx, iosurf_deliver_async_reply);
-				return;
+	if (is_iosurf_conn(c) && msg && xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
+		if (xpc_dictionary_get_uint64(msg, "Method") == 3)
+			iosurf_port_cache_evict((uint32_t)xpc_dictionary_get_uint64(msg, "SurfaceID"));
+		if (handler) {
+			xpc_object_t fast = iosurf_shm_fast_reply(msg);
+			if (fast) {
+				iosurf_async_reply_ctx* ctx = (iosurf_async_reply_ctx*)malloc(sizeof *ctx);
+				if (ctx) {
+					ctx->handler = (xpc_handler_t)Block_copy(handler);
+					ctx->reply = fast;
+					dispatch_queue_t target = q ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+					dispatch_async_f(target, ctx, iosurf_deliver_async_reply);
+					return;
+				}
+				xpc_release(fast);
 			}
-			xpc_release(fast);
 		}
 	}
 	xpc_connection_send_message_with_reply(c, msg, q, handler);
@@ -1539,12 +1716,39 @@ DYLD_INTERPOSE(shim_xpc_send_with_reply, xpc_connection_send_message_with_reply)
 
 static xpc_object_t shim_xpc_send_sync(xpc_connection_t c, xpc_object_t msg)
 {
-	if (is_iosurf_conn(c)) {
-		xpc_object_t fast = iosurf_shm_fast_reply(msg);
-		if (fast)
-			return fast;
+	uint64_t method = 0;
+	uint32_t sid = 0;
+	bool is_iosurf = is_iosurf_conn(c);
+	if (is_iosurf && msg && xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
+		method = xpc_dictionary_get_uint64(msg, "Method");
+		sid = (uint32_t)xpc_dictionary_get_uint64(msg, "SurfaceID");
+		if (method == 3 && sid) {
+			iosurf_port_cache_evict(sid);
+		} else {
+			xpc_object_t fast = iosurf_shm_fast_reply(msg);
+			if (fast)
+				return fast;
+		}
 	}
-	return xpc_connection_send_message_with_reply_sync(c, msg);
+	xpc_object_t reply = xpc_connection_send_message_with_reply_sync(c, msg);
+	if (is_iosurf && method == 14 && sid && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY &&
+	    xpc_dictionary_get_uint64(reply, "ErrorCode") == 0) {
+		IosurfShmTable* tbl = iosurf_shm_get();
+		if (tbl) {
+			SurfaceState st;
+			uint32_t seq = 0;
+			if (iosurf_shm_read_snapshot(tbl, sid, &st, -1, NULL, &seq)) {
+				mach_port_t cached = xpc_dictionary_copy_mach_send(reply, "MachPort");
+				if (MACH_PORT_VALID(cached)) {
+					if (iosurf_shm_is_alive(tbl, sid))
+						iosurf_port_cache_insert(sid, &st, cached);
+					else
+						mach_port_deallocate(mach_task_self(), cached);
+				}
+			}
+		}
+	}
+	return reply;
 }
 DYLD_INTERPOSE(shim_xpc_send_sync, xpc_connection_send_message_with_reply_sync)
 
