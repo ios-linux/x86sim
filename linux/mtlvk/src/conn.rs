@@ -2430,6 +2430,7 @@ impl<'a> SpirvView<'a> {
     const OP_TYPE_VECTOR: u16 = 23;
     const OP_TYPE_STRUCT: u16 = 30;
     const OP_CONSTANT: u16 = 43;
+    const OP_CONSTANT_NULL: u16 = 46;
     const OP_FUNCTION: u16 = 54;
     const OP_FUNCTION_END: u16 = 56;
     const OP_FUNCTION_CALL: u16 = 57;
@@ -2450,9 +2451,22 @@ impl<'a> SpirvView<'a> {
     const OP_IMAGE_WRITE: u16 = 99;
     const OP_FCONVERT: u16 = 115;
     const OP_QUANTIZE_TO_F16: u16 = 116;
+    const OP_BITCAST: u16 = 124;
+    const OP_FNEGATE: u16 = 127;
+    const OP_FADD: u16 = 129;
+    const OP_FSUB: u16 = 131;
     const OP_FMUL: u16 = 133;
     const OP_FDIV: u16 = 136;
     const OP_VECTOR_TIMES_SCALAR: u16 = 142;
+    const OP_SELECT: u16 = 169;
+    const OP_FORD_LT: u16 = 184;
+    const OP_FUNORD_LT: u16 = 185;
+    const OP_FORD_GT: u16 = 186;
+    const OP_FUNORD_GT: u16 = 187;
+    const OP_FORD_LE: u16 = 188;
+    const OP_FUNORD_LE: u16 = 189;
+    const OP_FORD_GE: u16 = 190;
+    const OP_FUNORD_GE: u16 = 191;
     const OP_DEMOTE_TO_HELPER: u16 = 238;
     const OP_PHI: u16 = 245;
     const OP_LABEL: u16 = 248;
@@ -2551,6 +2565,11 @@ impl<'a> SpirvView<'a> {
                 Self::OP_CONSTANT if wc == 4 && view.f16_types.contains(&inst[1]) => {
                     view.f32_consts.insert(inst[2], f16_to_f32((inst[3] & 0xffff) as u16));
                 }
+                Self::OP_CONSTANT_NULL
+                    if wc == 3 && (view.f32_types.contains(&inst[1]) || view.f16_types.contains(&inst[1])) =>
+                {
+                    view.f32_consts.insert(inst[2], 0.0);
+                }
                 Self::OP_CONSTANT if wc == 4 && view.int_types.contains(&inst[1]) => {
                     view.int_consts.insert(inst[2], inst[3]);
                 }
@@ -2631,9 +2650,15 @@ impl<'a> SpirvView<'a> {
                             | Self::OP_IMAGE_FETCH
                             | Self::OP_FCONVERT
                             | Self::OP_QUANTIZE_TO_F16
+                            | Self::OP_BITCAST
+                            | Self::OP_FNEGATE
+                            | Self::OP_FADD
+                            | Self::OP_FSUB
                             | Self::OP_FMUL
                             | Self::OP_FDIV
                             | Self::OP_VECTOR_TIMES_SCALAR
+                            | Self::OP_SELECT
+                            | 180..=191
                             | Self::OP_PHI
                     ) && wc >= 3
                     {
@@ -2810,8 +2835,54 @@ impl<'a> SpirvView<'a> {
                     )
                 }
             }
-            Some(&(op, inst)) => format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(8)]),
-            None => format!("id={id} op=<unrecorded>"),
+            Some(&(op, inst)) => format!("id={id} op={op} words={:?}", &inst[1..inst.len().min(12)]),
+            None => {
+                if let Some(&v) = self.f32_consts.get(&id) {
+                    format!("id={id} f32={v}")
+                } else if let Some(&v) = self.int_consts.get(&id) {
+                    format!("id={id} int={v}")
+                } else {
+                    format!("id={id} op=<unrecorded>")
+                }
+            }
+        }
+    }
+
+    /// Bounded recursive SSA DAG summary for self-diagnosing rejected shader patterns.
+    fn describe_chain(&self, id: u32, max_depth: u8) -> String {
+        let mut out = Vec::new();
+        let mut seen = IdSet::default();
+        self.describe_chain_rec(id, max_depth, &mut seen, &mut out);
+        out.join(" -> ")
+    }
+
+    fn describe_chain_rec(&self, id: u32, depth: u8, seen: &mut IdSet, out: &mut Vec<String>) {
+        if out.len() >= 14 || !seen.insert(id as u64) {
+            return;
+        }
+        out.push(self.describe_def(id));
+        if depth == 0 {
+            return;
+        }
+        let Some(&(op, inst)) = self.defs.get(&id) else {
+            return;
+        };
+        let child_start = match op {
+            Self::OP_EXT_INST => 5,
+            Self::OP_VECTOR_SHUFFLE => 3,
+            _ => 3,
+        };
+        let child_end = match op {
+            Self::OP_VECTOR_SHUFFLE => inst.len().min(5),
+            Self::OP_COMPOSITE_INSERT => inst.len().min(5),
+            Self::OP_COMPOSITE_EXTRACT => inst.len().min(4),
+            Self::OP_LOAD => inst.len().min(4),
+            _ => inst.len().min(8),
+        };
+        for &cid in &inst[child_start.min(inst.len())..child_end] {
+            if self.defs.contains_key(&cid) || self.f32_consts.contains_key(&cid) {
+                self.describe_chain_rec(cid, depth - 1, seen, out);
+            }
         }
     }
 
@@ -2955,61 +3026,121 @@ impl<'a> SpirvView<'a> {
                 Self::OP_COPY_OBJECT | Self::OP_FCONVERT | Self::OP_QUANTIZE_TO_F16 if inst.len() >= 4 => {
                     id = inst[3]
                 }
+                Self::OP_LOAD if inst.len() >= 4 => {
+                    if let Some(&[only]) = self.untainted_fn_stores(inst[3]) {
+                        id = only;
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             }
         }
         id
     }
 
-    /// Inv 174 (`J1`): peels scalar identity wrappers plus unit-interval clamps
-    /// (`GLSL.{FClamp,NClamp}(x, 0.0, 1.0)` or `FMin/NMin(FMax/NMax(x, 0.0), 1.0)`),
-    /// which are exact identities at `cov == 1.0`.
+    /// Inv 174 (`J1`) + Inv 176 (`L1`): peels scalar identity wrappers plus unit-interval clamps
+    /// (`FClamp`/`NClamp(x,0,1)`, `FMin`/`NMin(x,1)`, `FMax`/`NMax(x,0)`, `OpSelect` unit-clamps,
+    /// and `FMul(x,x)`), all of which are exact identities at `cov == 1.0`.
     fn peel_unit_clamped_scalar(&self, mut id: u32) -> u32 {
         let is_const = |cid: u32, want: f32| -> bool {
             let cid = self.peel_scalar_identity(cid);
             self.f32_consts.get(&cid).is_some_and(|&v| v == want)
         };
-        for _ in 0..8 {
+        for _ in 0..12 {
             id = self.peel_scalar_identity(id);
-            let Some(&(Self::OP_EXT_INST, inst)) = self.defs.get(&id) else {
+            let Some(&(op, inst)) = self.defs.get(&id) else {
                 break;
             };
-            if self.ext_inst_glsl != Some(inst[3]) {
-                break;
-            }
-            if inst.len() == 8
-                && matches!(inst[4], Self::GLSL_FCLAMP | Self::GLSL_NCLAMP)
-                && is_const(inst[6], 0.0)
-                && is_const(inst[7], 1.0)
-            {
-                id = inst[5];
-                continue;
-            }
-            if inst.len() == 7 && matches!(inst[4], Self::GLSL_FMIN | Self::GLSL_NMIN) {
-                let inner = if is_const(inst[6], 1.0) {
-                    Some(inst[5])
-                } else if is_const(inst[5], 1.0) {
-                    Some(inst[6])
-                } else {
-                    None
-                };
-                if let Some(in_id) = inner {
-                    let in_id = self.peel_scalar_identity(in_id);
-                    if let Some(&(Self::OP_EXT_INST, inner_inst)) = self.defs.get(&in_id) {
-                        if inner_inst.len() == 7
-                            && self.ext_inst_glsl == Some(inner_inst[3])
-                            && matches!(inner_inst[4], Self::GLSL_FMAX | Self::GLSL_NMAX)
-                        {
-                            if is_const(inner_inst[6], 0.0) {
-                                id = inner_inst[5];
-                                continue;
+            if op == Self::OP_EXT_INST && self.ext_inst_glsl == Some(inst[3]) {
+                if inst.len() == 8
+                    && matches!(inst[4], Self::GLSL_FCLAMP | Self::GLSL_NCLAMP)
+                    && is_const(inst[6], 0.0)
+                    && is_const(inst[7], 1.0)
+                {
+                    id = inst[5];
+                    continue;
+                }
+                if inst.len() == 7 && matches!(inst[4], Self::GLSL_FMIN | Self::GLSL_NMIN) {
+                    if is_const(inst[6], 1.0) {
+                        id = inst[5];
+                        continue;
+                    }
+                    if is_const(inst[5], 1.0) {
+                        id = inst[6];
+                        continue;
+                    }
+                }
+                if inst.len() == 7 && matches!(inst[4], Self::GLSL_FMAX | Self::GLSL_NMAX) {
+                    if is_const(inst[6], 0.0) {
+                        id = inst[5];
+                        continue;
+                    }
+                    if is_const(inst[5], 0.0) {
+                        id = inst[6];
+                        continue;
+                    }
+                }
+            } else if op == Self::OP_SELECT && inst.len() == 6 {
+                // OpSelect(cond, obj1=true_val, obj2=false_val) unit-interval clamp idioms.
+                let cond_id = inst[3];
+                let t_val = self.peel_scalar_identity(inst[4]);
+                let f_val = self.peel_scalar_identity(inst[5]);
+                if let Some(&(cop, cinst)) = self.defs.get(&cond_id) {
+                    if cinst.len() == 5 {
+                        let cl = self.peel_scalar_identity(cinst[3]);
+                        let cr = self.peel_scalar_identity(cinst[4]);
+                        let x_cand = match cop {
+                            // x < 0.0 ? 0.0 : x  or  x <= 0.0 ? 0.0 : x
+                            Self::OP_FORD_LT | Self::OP_FUNORD_LT | Self::OP_FORD_LE | Self::OP_FUNORD_LE
+                                if is_const(cr, 0.0) && is_const(t_val, 0.0) && f_val == cl =>
+                            {
+                                Some(cl)
                             }
-                            if is_const(inner_inst[5], 0.0) {
-                                id = inner_inst[6];
-                                continue;
+                            // 0.0 < x ? x : 0.0  or  0.0 <= x ? x : 0.0
+                            Self::OP_FORD_LT | Self::OP_FUNORD_LT | Self::OP_FORD_LE | Self::OP_FUNORD_LE
+                                if is_const(cl, 0.0) && is_const(f_val, 0.0) && t_val == cr =>
+                            {
+                                Some(cr)
                             }
+                            // x > 0.0 ? x : 0.0  or  x >= 0.0 ? x : 0.0
+                            Self::OP_FORD_GT | Self::OP_FUNORD_GT | Self::OP_FORD_GE | Self::OP_FUNORD_GE
+                                if is_const(cr, 0.0) && is_const(f_val, 0.0) && t_val == cl =>
+                            {
+                                Some(cl)
+                            }
+                            // x > 1.0 ? 1.0 : x  or  x >= 1.0 ? 1.0 : x
+                            Self::OP_FORD_GT | Self::OP_FUNORD_GT | Self::OP_FORD_GE | Self::OP_FUNORD_GE
+                                if is_const(cr, 1.0) && is_const(t_val, 1.0) && f_val == cl =>
+                            {
+                                Some(cl)
+                            }
+                            // x < 1.0 ? x : 1.0  or  x <= 1.0 ? x : 1.0
+                            Self::OP_FORD_LT | Self::OP_FUNORD_LT | Self::OP_FORD_LE | Self::OP_FUNORD_LE
+                                if is_const(cr, 1.0) && is_const(f_val, 1.0) && t_val == cl =>
+                            {
+                                Some(cl)
+                            }
+                            // 1.0 < x ? 1.0 : x  or  1.0 <= x ? 1.0 : x
+                            Self::OP_FORD_LT | Self::OP_FUNORD_LT | Self::OP_FORD_LE | Self::OP_FUNORD_LE
+                                if is_const(cl, 1.0) && is_const(t_val, 1.0) && f_val == cr =>
+                            {
+                                Some(cr)
+                            }
+                            _ => None,
+                        };
+                        if let Some(x) = x_cand {
+                            id = x;
+                            continue;
                         }
                     }
+                }
+            } else if op == Self::OP_FMUL && inst.len() == 5 {
+                let a = self.peel_scalar_identity(inst[3]);
+                let b = self.peel_scalar_identity(inst[4]);
+                if a == b {
+                    id = a;
+                    continue;
                 }
             }
             break;
@@ -3325,13 +3456,18 @@ impl<'a> SpirvView<'a> {
             }
             Some(&(Self::OP_VECTOR_SHUFFLE, inst))
                 if inst.len() == 9
-                    && inst[5] < 4
+                    && inst[5] < 8
                     && inst[6] == inst[5]
                     && inst[7] == inst[5]
                     && inst[8] == inst[5] =>
             {
-                let lane = inst[5];
-                let v = self.peel_identity(inst[3]);
+                let raw_lane = inst[5];
+                let (v_raw, lane) = if raw_lane < 4 {
+                    (inst[3], raw_lane)
+                } else {
+                    (inst[4], raw_lane - 4)
+                };
+                let v = self.peel_identity(v_raw);
                 match self.defs.get(&v) {
                     Some(&(Self::OP_COMPOSITE_INSERT, ci)) if ci.len() == 6 && ci[5] == lane => {
                         self.trace_input_location(self.peel_unit_clamped_scalar(ci[3]))
@@ -3417,8 +3553,8 @@ fn verify_skia_solid_spirv(
                     return Err(format!(
                         "frag skia_solid OpFMul not color*cov ({}; lhs=[{}]; rhs=[{}])",
                         frag.describe_def(peeled),
-                        frag.describe_def(frag.peel_identity(inst[3])),
-                        frag.describe_def(frag.peel_identity(inst[4])),
+                        frag.describe_chain(frag.peel_identity(inst[3]), 6),
+                        frag.describe_chain(frag.peel_identity(inst[4]), 3),
                     ));
                 }
             }
@@ -9441,6 +9577,64 @@ impl State {
         true
     }
 
+    /// Inv 176 (`L2-A`): executes the 4 opaque strips `D \ H` of a `quad_hole_blit` directly on
+    /// host-mapped linear `BrokerPlane` memory (`premul=false`), eliminating `vkCmdCopyImage` and
+    /// both `blit_barriers` while leaving the tiny scoped Hole RenderPass (`renderArea = H`) on Vulkan.
+    fn try_execute_cpu_broker_strips(
+        &self,
+        dst_id: u64,
+        plan: &QuadBlitPlan,
+        strips: &[Option<(u32, u32, u32, u32)>],
+    ) -> bool {
+        if !self.pair_eligible_for_cpu_broker_blit(plan.src_id, dst_id) {
+            return false;
+        }
+        let (Some(sp), Some(dp)) = (self.broker_planes.get(&plan.src_id), self.broker_planes.get(&dst_id)) else {
+            return false;
+        };
+        let (Some(src_ptr), Some(dst_ptr)) = (sp.buffer.contents(), dp.buffer.contents()) else {
+            return false;
+        };
+        let (sx, sy) = (plan.src_origin[0] as u64, plan.src_origin[1] as u64);
+        let (dx, dy) = (plan.dst_origin[0] as u64, plan.dst_origin[1] as u64);
+        let (w, h) = (plan.extent[0] as u64, plan.extent[1] as u64);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let src_ok = sx.checked_add(w).and_then(|v| v.checked_mul(4)).is_some_and(|b| b <= sp.pitch)
+            && sy.checked_add(h).and_then(|r| r.checked_mul(sp.pitch)).is_some_and(|b| b <= sp.buffer.length());
+        let dst_ok = dx.checked_add(w).and_then(|v| v.checked_mul(4)).is_some_and(|b| b <= dp.pitch)
+            && dy.checked_add(h).and_then(|r| r.checked_mul(dp.pitch)).is_some_and(|b| b <= dp.buffer.length());
+        if !src_ok || !dst_ok {
+            return false;
+        }
+        let src_pitch = sp.pitch as usize;
+        let dst_pitch = dp.pitch as usize;
+        let dx0 = plan.dst_origin[0];
+        let dy0 = plan.dst_origin[1];
+        // SAFETY: non-aliasing BrokerPlanes (sp.key != dp.key), bounds checked above, caller verified
+        // no in-flight GPU CBs, no unsignaled waits, and neither src nor dst touched by earlier GPU work in this CB.
+        unsafe {
+            for &(sx_dst, sy_dst, ex_dst, ey_dst) in strips.iter().flatten() {
+                linear_rect_blit(
+                    dst_ptr.as_ptr(),
+                    dst_pitch,
+                    sx_dst,
+                    sy_dst,
+                    src_ptr.as_ptr(),
+                    src_pitch,
+                    plan.src_origin[0] + (sx_dst - dx0),
+                    plan.src_origin[1] + (sy_dst - dy0),
+                    ex_dst - sx_dst,
+                    ey_dst - sy_dst,
+                    false,
+                );
+            }
+        }
+        self.cpu_copy_blits.set(self.cpu_copy_blits.get() + 1);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_decode_1to1_blit<'a>(
         &self,
@@ -9989,6 +10183,8 @@ impl State {
         dirty_bufs: &IdSet,
         cb_has_gpu_work: &mut bool,
         cb_has_unsignaled_wait: bool,
+        cb_gpu_touched_roots: &mut IdSet,
+        cb_gpu_touched_all: bool,
     ) -> Res<()> {
         let mut enc = Enc::None;
         let mut pass_opened = false;
@@ -10175,33 +10371,56 @@ impl State {
                         // `renderArea`, preserving D \ H and eliminating ~3.7-5.2 GB of wasted
                         // full-screen Lavapipe clears on 2x!).
                         let strip_first = !pass_opened && plan.is_full_target;
+                        let (src_root, dst_root) = {
+                            let tg = self.tex_gen_state.borrow();
+                            (tg.root_of(plan.src_id), tg.root_of(active_pass.color0_id))
+                        };
                         if strip_first && n_strips > 0 {
-                            let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
-                            let src_tex = self.tex(plan.src_id)?;
-                            let dst_tex = self.tex(active_pass.color0_id)?;
-                            let mut copy_res = Ok(());
-                            for strip in strips.iter().take(n_strips).flatten() {
-                                let &(sx_dst, sy_dst, ex_dst, ey_dst) = strip;
-                                let src_o = [
-                                    plan.src_origin[0] + (sx_dst - dx0),
-                                    plan.src_origin[1] + (sy_dst - dy0),
-                                    0,
-                                ];
-                                let dst_o = [sx_dst, sy_dst, 0];
-                                let ext = [ex_dst - sx_dst, ey_dst - sy_dst, 1];
-                                if let Err(e) = be
-                                    .copy_from_texture(src_tex, place(0, 0, src_o), ext, dst_tex, place(0, 0, dst_o))
-                                    .map_err(err("quad hole strip copy"))
-                                {
-                                    copy_res = Err(e);
-                                    break;
+                            let cpu_strips_ok = self.is_cpu
+                                && KNOBS.cpu_premul_blit
+                                && !cb_has_unsignaled_wait
+                                && !cb_gpu_touched_all
+                                && self.in_flight_gpu_cbs.load(std::sync::atomic::Ordering::Acquire) == 0
+                                && !cb_gpu_touched_roots.contains(&src_root)
+                                && !cb_gpu_touched_roots.contains(&dst_root);
+                            if !(cpu_strips_ok
+                                && self.try_execute_cpu_broker_strips(
+                                    active_pass.color0_id,
+                                    &plan,
+                                    &strips[..n_strips],
+                                ))
+                            {
+                                let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+                                let src_tex = self.tex(plan.src_id)?;
+                                let dst_tex = self.tex(active_pass.color0_id)?;
+                                let mut copy_res = Ok(());
+                                for strip in strips.iter().take(n_strips).flatten() {
+                                    let &(sx_dst, sy_dst, ex_dst, ey_dst) = strip;
+                                    let src_o = [
+                                        plan.src_origin[0] + (sx_dst - dx0),
+                                        plan.src_origin[1] + (sy_dst - dy0),
+                                        0,
+                                    ];
+                                    let dst_o = [sx_dst, sy_dst, 0];
+                                    let ext = [ex_dst - sx_dst, ey_dst - sy_dst, 1];
+                                    if let Err(e) = be
+                                        .copy_from_texture(src_tex, place(0, 0, src_o), ext, dst_tex, place(0, 0, dst_o))
+                                        .map_err(err("quad hole strip copy"))
+                                    {
+                                        copy_res = Err(e);
+                                        break;
+                                    }
                                 }
+                                be.end_encoding();
+                                copy_res?;
+                                *cb_has_gpu_work = true;
+                                cb_gpu_touched_roots.insert(src_root);
+                                cb_gpu_touched_roots.insert(dst_root);
                             }
-                            be.end_encoding();
-                            copy_res?;
-                            *cb_has_gpu_work = true;
                         }
                         if !pass_opened {
+                            cb_gpu_touched_roots.insert(src_root);
+                            cb_gpu_touched_roots.insert(dst_root);
                             if KNOBS.scoped_render_area
                                 && (strip_first || pass.color_attachments[0].load_action == LoadAction::Load)
                             {
@@ -10447,9 +10666,12 @@ impl State {
         let cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
         let mut cb_has_gpu_work = false;
         let mut cb_has_unsignaled_wait = false;
+        let mut cb_gpu_touched_roots = IdSet::default();
+        let mut cb_gpu_touched_all = false;
         if let Some(wait_epoch) = helper_wait_epoch(&mut self.queue_helper_epoch, queue, self.helper_epoch) {
             cb.encode_wait_for_event(&self.helper_event, wait_epoch).map_err(err("helper wait"))?;
             cb_has_gpu_work = true;
+            cb_gpu_touched_all = true;
         }
         let mut enc = Enc::None;
         // x86Sim: diagnostics, MTLVK_DUMP_PASSES=<dir>: every render pass's colour attachments are copied out
@@ -10577,6 +10799,7 @@ impl State {
                                         self.pass_content_shadows.insert(0, entry);
                                         copy_res?;
                                         cb_has_gpu_work = true;
+                                        cb_gpu_touched_all = true;
                                         for &(pk, pb) in &cmds[cmd_idx..=end_idx] {
                                             if let Some(s) = &mut sum {
                                                 self.summarize(s, pk, pb);
@@ -10679,17 +10902,33 @@ impl State {
                                             head_dst_clear_zero,
                                             head_allow_cpu_premul,
                                         );
+                                    // Inv 176 (`L2-B`): when a single-draw head pass splits via quad/hole
+                                    // blit, it closes `enc` (`pass_opened = false`, `LoadAction::Load`)
+                                    // after its tiny scoped Hole RP, and `execute_quad_fast_pass` recomputes
+                                    // a tight `compute_coalesced_load_render_area` for any trailing passes.
+                                    // Allow trailing same-target `Load` passes to coalesce under a fresh
+                                    // empty `accum_ra` budget instead of aborting with `coalesce_rej[6]`.
+                                    let head_single_draw = head_splits_unbounded
+                                        && cmds[cmd_idx + 1..first_end]
+                                            .iter()
+                                            .filter(|&&(k, _)| is_draw_cmd(k))
+                                            .count()
+                                            == 1;
+                                    let head_blocks_coalesce = head_splits_unbounded && !head_single_draw;
+                                    if head_single_draw {
+                                        accum_ra = Some([0, 0, 0, 0]);
+                                    }
                                     let mut chain_has_draws = head_has_draws;
                                     let mut chain_read_roots: IdSet = IdSet::default();
                                     let mut hoisted_written_roots: IdSet = IdSet::default();
                                     self.collect_pass_read_roots(&cmds, cmd_idx, first_end, &mut chain_read_roots);
                                     let mut next_idx = first_end + 1;
-                                    if head_splits_unbounded {
+                                    if head_blocks_coalesce {
                                         self.coalesce_rej[6].set(self.coalesce_rej[6].get() + 1);
                                     } else if next_idx >= cmds.len() || cmds[next_idx].0 != C_RENDER_PASS {
                                         self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
                                     }
-                                    while !head_splits_unbounded
+                                    while !head_blocks_coalesce
                                         && next_idx < cmds.len()
                                         && cmds[next_idx].0 == C_RENDER_PASS
                                     {
@@ -10890,10 +11129,49 @@ impl State {
                                     .set(self.unchanged_subpasses_elided.get() + 1);
                             }
                         }
-                        // Inv 172 (E3-C): execute hoisted Private offscreen Clear/DontCare passes in
-                        // exact original order BEFORE the coalesced `pass_ranges` chain so `tex_gen_state`
-                        // and `tex_alpha_state` are up-to-date when any trailing pass samples them.
+                        // Inv 172 (E3-C) + Inv 176 (L2-C): execute hoisted Private offscreen passes in
+                        // exact original order BEFORE the coalesced `pass_ranges` chain, checking
+                        // unchanged-subpass elision & populating `pending_subpass_cache` as each
+                        // earlier hoisted pass finalizes `tex_gen_state`.
                         for &(hs, he) in &hoisted_before {
+                            let (mut hp, mut hap) = self
+                                .pass(&mut Rd::new(cmds[hs].1), false)
+                                .map_err(|e| format!("hoisted render pass: {e}"))?;
+                            let (h_du, h_su) = self.optimize_scratch_depth_stencil(&mut hp, &cmds, hs, he);
+                            if KNOBS.elide_unchanged_subpass {
+                                if let Some(SubpassElisionPlan::SameTarget { cache_key, digest }) =
+                                    self.compute_subpass_elision_digest(
+                                        queue,
+                                        &hp,
+                                        &hap,
+                                        &cmds,
+                                        hs,
+                                        he,
+                                        &cb_gpu_written_bufs,
+                                        h_du,
+                                        h_su,
+                                    )
+                                {
+                                    let hit = {
+                                        let tg = self.tex_gen_state.borrow();
+                                        let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                        tg.subpass_cache
+                                            .get(&cache_key)
+                                            .is_some_and(|e| e.dst_gen == cur_dst_gen && e.digest == digest)
+                                    };
+                                    if hit {
+                                        if let Some(s) = &mut sum {
+                                            for &(pk, pb) in &cmds[hs..=he] {
+                                                self.summarize(s, pk, pb);
+                                            }
+                                        }
+                                        self.unchanged_subpasses_elided
+                                            .set(self.unchanged_subpasses_elided.get() + 1);
+                                        continue;
+                                    }
+                                    hap.pending_subpass_cache = Some((cache_key, digest));
+                                }
+                            }
                             for &(pk, pb) in &cmds[hs..=he] {
                                 if let Some(s) = &mut sum {
                                     self.summarize(s, pk, pb);
@@ -10902,10 +11180,6 @@ impl State {
                                     self.sync.record_command(&mut self.cb_access, pk, pb);
                                 }
                             }
-                            let (mut hp, mut hap) = self
-                                .pass(&mut Rd::new(cmds[hs].1), false)
-                                .map_err(|e| format!("hoisted render pass: {e}"))?;
-                            self.optimize_scratch_depth_stencil(&mut hp, &cmds, hs, he);
                             self.execute_quad_fast_pass(
                                 &cb,
                                 id,
@@ -10917,7 +11191,14 @@ impl State {
                                 &cb_gpu_written_bufs,
                                 &mut cb_has_gpu_work,
                                 cb_has_unsignaled_wait,
+                                &mut cb_gpu_touched_roots,
+                                cb_gpu_touched_all,
                             )?;
+                            if hap.color0_id != 0 {
+                                let hroot = self.tex_gen_state.borrow().root_of(hap.color0_id);
+                                cb_gpu_touched_roots.insert(hroot);
+                            }
+                            self.collect_pass_read_roots(&cmds, hs, he, &mut cb_gpu_touched_roots);
                             self.finalize_active_pass(&mut hap);
                         }
                         for &(ps, pe) in &pass_ranges {
@@ -10942,12 +11223,22 @@ impl State {
                             &cb_gpu_written_bufs,
                             &mut cb_has_gpu_work,
                             cb_has_unsignaled_wait,
+                            &mut cb_gpu_touched_roots,
+                            cb_gpu_touched_all,
                         )?;
+                        if active_pass.color0_id != 0 {
+                            let proot = self.tex_gen_state.borrow().root_of(active_pass.color0_id);
+                            cb_gpu_touched_roots.insert(proot);
+                        }
+                        for &(ps, pe) in &pass_ranges {
+                            self.collect_pass_read_roots(&cmds, ps, pe, &mut cb_gpu_touched_roots);
+                        }
                         cmd_idx = last_end + 1;
                         continue;
                     }
                 }
                 cb_has_gpu_work = true;
+                cb_gpu_touched_all = true;
                 if let Some(s) = &mut sum {
                     self.summarize(s, kind, body);
                 }
@@ -11031,6 +11322,7 @@ impl State {
             match kind {
                 C_COPY_BB | C_COPY_BT | C_COPY_TB | C_COPY_TT | C_FILL | C_MIPMAPS => {
                     cb_has_gpu_work = true;
+                    cb_gpu_touched_all = true;
                     if !matches!(enc, Enc::Blit(_)) {
                         enc.end()?;
                         self.finalize_active_pass(&mut active_pass);
@@ -11041,6 +11333,7 @@ impl State {
                 }
                 C_CS_BEGIN => {
                     cb_has_gpu_work = true;
+                    cb_gpu_touched_all = true;
                     enc.end()?;
                     self.finalize_active_pass(&mut active_pass);
                     let dt = if c.u32() == 1 { DispatchType::Concurrent } else { DispatchType::Serial };
@@ -11116,6 +11409,7 @@ impl State {
                     if kind == C_SIGNAL {
                         cb.encode_signal_event(ev.as_event(), v).map_err(err("signal"))?;
                         cb_has_gpu_work = true;
+                        cb_gpu_touched_all = true;
                     } else {
                         if ev.signaled_value() < v {
                             cb_has_unsignaled_wait = true;
