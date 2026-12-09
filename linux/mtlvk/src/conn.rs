@@ -9808,7 +9808,7 @@ impl State {
                             let (p, n_or_s, c_or_it) = (c.u32(), c.u32(), c.u32());
                             eprintln!(
                                 "mtlvk: skia_clear_miss conn{} pso={:#x} kind={} p={} a={} b={} solid={} cull={} fill={} sc={:?} load={:?}",
-                                self.idx, qstate.rps_id, kind, p, n_or_s, c_or_it,
+                                self.conn, qstate.rps_id, kind, p, n_or_s, c_or_it,
                                 meta.skia_solid.is_some(), qstate.cull, qstate.fill,
                                 active_pass.scissor, pass.color_attachments[0].load_action
                             );
