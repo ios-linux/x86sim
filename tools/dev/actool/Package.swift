@@ -18,7 +18,9 @@ let package = Package(
         // tvOS .brandassets: layered App Icon image stacks (flattened and radiosity images,
         // App Store icon) and Top Shelf images, as actool 27.2 (x86sim/AssetKit
         // omarchy/tvos-brandassets, on top of the revision above).
-        .package(url: "https://github.com/x86sim/AssetKit", revision: "ef657de4db8f395d5510efe997cecec8f94e2cea"),
+        // actool 27.2 parity: multi-page FACETKEYS B-tree split (>510 facets), JPEG-under-PNG,
+        // loose Contents.json info, and Icon Composer image-name-specializations.
+        .package(url: "https://github.com/x86sim/AssetKit", revision: "171ecb22b222cc4efb151e925a9dfd1539813808"),
         .package(url: "https://github.com/tayloraswift/swift-png", from: "4.5.0"),
     ],
     targets: [
