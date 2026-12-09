@@ -10015,8 +10015,7 @@ impl State {
             }
 
         for k in (pass_idx + 1)..end_idx {
-            let mut patched_draw_buf = [0u8; 40];
-            let (kind, mut body) = cmds[k];
+            let (kind, body) = cmds[k];
             if self.log {
                 eprintln!("mtlvk: cb {cb_id:#x}: command {kind} ({} bytes)", body.len());
             }
@@ -10032,11 +10031,13 @@ impl State {
             if qstate.rps_failed {
                 continue;
             }
+            let mut patched_draw_buf = [0u8; 40];
+            let mut draw_body: &[u8] = body;
             // Step 1: fold consecutive leading full-target opaque `Vfx/Xc` or verified `SkiaSolid`
             // draws (including batched leading quad #0) into LoadAction::Clear.
             if !any_emitted && !pass_opened && matches!(kind, C_RE_DRAW | C_RE_DRAW_INDEXED) {
                 if let Some((clear_color, remainder)) =
-                    self.try_decode_fullscreen_clear(&qstate, active_pass, kind, body, dirty_bufs)
+                    self.try_decode_fullscreen_clear(&qstate, active_pass, kind, draw_body, dirty_bufs)
                 {
                     pass.color_attachments[0].load_action = LoadAction::Clear;
                     pass.color_attachments[0].clear_color = clear_color;
@@ -10051,10 +10052,10 @@ impl State {
                     }
                     self.quad_clears_folded.set(self.quad_clears_folded.get() + 1);
                     if let Some((rem_count, rem_off)) = remainder {
-                        patched_draw_buf.copy_from_slice(&body[..40]);
+                        patched_draw_buf.copy_from_slice(&draw_body[..40]);
                         patched_draw_buf[4..8].copy_from_slice(&rem_count.to_le_bytes());
                         patched_draw_buf[24..32].copy_from_slice(&rem_off.to_le_bytes());
-                        body = &patched_draw_buf[..40];
+                        draw_body = &patched_draw_buf[..40];
                     } else {
                         continue;
                     }
@@ -10103,7 +10104,7 @@ impl State {
                 if let Some(plan) = self.try_decode_1to1_blit(
                     &qstate,
                     active_pass,
-                    body,
+                    draw_body,
                     dirty_bufs,
                     effective_min_pixels,
                     dst_is_clear_zero,
@@ -10249,7 +10250,7 @@ impl State {
                             width: (hx1 - hx0) as u64,
                             height: (hy1 - hy0) as u64,
                         });
-                        self.render_command(re, kind, &mut Rd::new(body), active_pass, dirty_bufs, false)
+                        self.render_command(re, kind, &mut Rd::new(draw_body), active_pass, dirty_bufs, false)
                             .map_err(|e| format!("render command {kind}: {e}"))?;
                         enc.end()?;
                         pass_opened = false;
@@ -10414,7 +10415,7 @@ impl State {
                 pass_opened = true;
             }
             let Enc::Render(re) = &mut enc else { unreachable!() };
-            self.render_command(re, kind, &mut Rd::new(body), active_pass, dirty_bufs, false)
+            self.render_command(re, kind, &mut Rd::new(draw_body), active_pass, dirty_bufs, false)
                 .map_err(|e| format!("render command {kind}: {e}"))?;
             any_emitted = true;
         }
