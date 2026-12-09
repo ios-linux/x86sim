@@ -988,6 +988,8 @@ GuestThread::GuestThread() {
     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
     // Perf 9: forward block links skip the halt check (X86SIM_A64_HALT_ALL=1: every link checks; code-shaping, debug only)
     c.halt_check_all_links = getenv("X86SIM_A64_HALT_ALL") && atoi(getenv("X86SIM_A64_HALT_ALL")) == 1;
+    // Inv 174 (J2): iOS Simulator guest PCs are canonical Linux x86-64 userland addresses (< 2^48, top byte 0).
+    c.canonical_user_pc = !(getenv("X86SIM_A64_CANONICAL_PC") && atoi(getenv("X86SIM_A64_CANONICAL_PC")) == 0);
     // Perf 14 / Inv 169 Wave D: guest registers kept in r12/r13/r14/rbp across blocks
     // (X86SIM_A64_PIN="32,0,8,31": NZCV, x0, x8, sp; up to 4; "-1": none; code-shaping).
     {

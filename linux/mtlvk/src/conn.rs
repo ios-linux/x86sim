@@ -1741,16 +1741,20 @@ fn verify_skia_solid_quad_rps(
         return Err("constant_blob or rounded_colors present".into());
     }
     let mut has_vbuf0 = false;
+    let mut has_vbuf0_extra = false;
     for (slot, si) in &iface.slots {
         match (slot.stage, slot.class, slot.index) {
             (Stage::Vertex, SlotClass::Buffer, 0) => {
                 let SlotInterface::Buffer(bs) = si else {
                     return Err("V:Buf0 not buffer".into());
                 };
-                if !matches!(bs.window, Window::Bounded { start: 0, len: 16 }) || bs.access.write {
-                    return Err(format!("V:Buf0 window={:?} write={}", bs.window, bs.access.write));
+                match bs.window {
+                    Window::Bounded { start: 0, len } if (16..=64).contains(&len) && !bs.access.write => {
+                        has_vbuf0 = true;
+                        has_vbuf0_extra = len > 16;
+                    }
+                    _ => return Err(format!("V:Buf0 window={:?} write={}", bs.window, bs.access.write)),
                 }
-                has_vbuf0 = true;
             }
             (Stage::Vertex, SlotClass::Buffer, idx) if idx == sq.vb_slot as u32 => {
                 let SlotInterface::Buffer(bs) = si else {
@@ -1775,7 +1779,7 @@ fn verify_skia_solid_quad_rps(
         return Err("missing Vulkan vertex binding for vb_slot".into());
     };
 
-    let (vert_color_loc, vert_cov_loc) = verify_skia_solid_spirv(&vstage.spirv, &fstage.spirv)?;
+    let (vert_color_loc, vert_cov_loc) = verify_skia_solid_spirv(&vstage.spirv, &fstage.spirv, has_vbuf0_extra)?;
     let Some(vk_color_attr) = rp
         .vertex_input
         .attributes
@@ -1887,13 +1891,14 @@ fn decode_skia_fullscreen_clear_quad(
     {
         return None;
     }
+    let is_aa_mesh = prim == PrimitiveType::Triangle && ib.is_some() && matches!(count, 18 | 24 | 30);
     let expected_n = match prim {
         PrimitiveType::TriangleStrip if count == 4 => 4usize,
         PrimitiveType::Triangle if count == 6 => 6usize,
-        // Inv 172 (H1-A): Skia GrQuadPerEdgeAA indexed inset+skirt mesh (18/24/30 indices).
-        // indices[0..6] form the inner quad; if they cover [0, dst_w] x [0, dst_h] with cov==1.0,
-        // the outer AA skirt triangles lie strictly outside the target and are viewport-clipped.
-        PrimitiveType::Triangle if ib.is_some() && matches!(count, 18 | 24 | 30) => 6usize,
+        // Inv 172/174 (H1-A v2): Skia GrQuadPerEdgeAA indexed inset+skirt mesh (18/24/30 indices).
+        // indices[0..6] form the cov==1.0 inner quad (which Skia insets by 0.5 px to exact pixel-center
+        // bounds [0.5, dst_w-0.5] x [0.5, dst_h-0.5] with an outer skirt covering [-0.5, dst_w+0.5]).
+        PrimitiveType::Triangle if is_aa_mesh => 6usize,
         _ => return None,
     };
     let mut vidxs = [0usize; 6];
@@ -2042,12 +2047,120 @@ fn decode_skia_fullscreen_clear_quad(
     if blend == RpsBlendKind::PremulSrcOver && rgba[3] < 1.0 - 1e-6 {
         return None;
     }
-    if min_x > QUAD_PIXEL_EPS
-        || min_y > QUAD_PIXEL_EPS
-        || max_x < dst_w as f64 - QUAD_PIXEL_EPS
-        || max_y < dst_h as f64 - QUAD_PIXEL_EPS
-    {
-        return None;
+    let inner_covers_full = min_x <= QUAD_PIXEL_EPS
+        && min_y <= QUAD_PIXEL_EPS
+        && max_x >= dst_w as f64 - QUAD_PIXEL_EPS
+        && max_y >= dst_h as f64 - QUAD_PIXEL_EPS;
+    if !inner_covers_full {
+        // Inv 174 (J1): for Skia GrQuadPerEdgeAA (18/24/30-index meshes), accept the 0.5 px-inset
+        // inner quad covering all pixel centers [0.5, dst_w-0.5] x [0.5, dst_h-0.5] provided all
+        // outer-skirt vertices share the exact same color `rgba` and enclose [0, dst_w] x [0, dst_h].
+        if !is_aa_mesh
+            || min_x > 0.5 + QUAD_PIXEL_EPS
+            || min_y > 0.5 + QUAD_PIXEL_EPS
+            || max_x < dst_w as f64 - 0.5 - QUAD_PIXEL_EPS
+            || max_y < dst_h as f64 - 0.5 - QUAD_PIXEL_EPS
+        {
+            return None;
+        }
+        let (ib_bytes, it, base_vertex) = ib?;
+        let step = match it {
+            IndexType::UInt16 => 2usize,
+            IndexType::UInt32 => 4usize,
+        };
+        let total_n = count as usize;
+        if ib_bytes.len() < total_n * step {
+            return None;
+        }
+        let mut s_min_x = min_x;
+        let mut s_min_y = min_y;
+        let mut s_max_x = max_x;
+        let mut s_max_y = max_y;
+        for i in expected_n..total_n {
+            let raw = match it {
+                IndexType::UInt16 => u16::from_le_bytes(ib_bytes[i * 2..i * 2 + 2].try_into().ok()?) as i64,
+                IndexType::UInt32 => u32::from_le_bytes(ib_bytes[i * 4..i * 4 + 4].try_into().ok()?) as i64,
+            };
+            let idx = raw.checked_add(base_vertex as i64)?;
+            if idx < 0 {
+                return None;
+            }
+            let base = (idx as usize).checked_mul(stride)?;
+            let po = base.checked_add(pos_off)?;
+            let co = base.checked_add(col_off)?;
+            if po.checked_add(8)? > vb_bytes.len() {
+                return None;
+            }
+            let vx = read_f32_le(vb_bytes, po) as f64;
+            let vy = read_f32_le(vb_bytes, po + 4) as f64;
+            if !vx.is_finite() || !vy.is_finite() {
+                return None;
+            }
+            let ndc_x = vx * (rt[0] as f64) + (rt[1] as f64);
+            let ndc_y = vy * (rt[2] as f64) + (rt[3] as f64);
+            let px = (ndc_x * 0.5 + 0.5) * vp.width + vp.origin_x;
+            let py = (0.5 - ndc_y * 0.5) * vp.height + vp.origin_y;
+            s_min_x = s_min_x.min(px);
+            s_min_y = s_min_y.min(py);
+            s_max_x = s_max_x.max(px);
+            s_max_y = s_max_y.max(py);
+            let s_rgba = match layout.color_format {
+                SkiaColorFormat::UChar4Normalized => {
+                    if co.checked_add(4)? > vb_bytes.len() {
+                        return None;
+                    }
+                    [
+                        vb_bytes[co] as f64 / 255.0,
+                        vb_bytes[co + 1] as f64 / 255.0,
+                        vb_bytes[co + 2] as f64 / 255.0,
+                        vb_bytes[co + 3] as f64 / 255.0,
+                    ]
+                }
+                SkiaColorFormat::UChar4NormalizedBGRA => {
+                    if co.checked_add(4)? > vb_bytes.len() {
+                        return None;
+                    }
+                    [
+                        vb_bytes[co + 2] as f64 / 255.0,
+                        vb_bytes[co + 1] as f64 / 255.0,
+                        vb_bytes[co] as f64 / 255.0,
+                        vb_bytes[co + 3] as f64 / 255.0,
+                    ]
+                }
+                SkiaColorFormat::Half4 => {
+                    if co.checked_add(8)? > vb_bytes.len() {
+                        return None;
+                    }
+                    [
+                        f16_to_f32(u16::from_le_bytes(vb_bytes[co..co + 2].try_into().ok()?)) as f64,
+                        f16_to_f32(u16::from_le_bytes(vb_bytes[co + 2..co + 4].try_into().ok()?)) as f64,
+                        f16_to_f32(u16::from_le_bytes(vb_bytes[co + 4..co + 6].try_into().ok()?)) as f64,
+                        f16_to_f32(u16::from_le_bytes(vb_bytes[co + 6..co + 8].try_into().ok()?)) as f64,
+                    ]
+                }
+                SkiaColorFormat::Float4 => {
+                    if co.checked_add(16)? > vb_bytes.len() {
+                        return None;
+                    }
+                    [
+                        read_f32_le(vb_bytes, co) as f64,
+                        read_f32_le(vb_bytes, co + 4) as f64,
+                        read_f32_le(vb_bytes, co + 8) as f64,
+                        read_f32_le(vb_bytes, co + 12) as f64,
+                    ]
+                }
+            };
+            if s_rgba != rgba {
+                return None;
+            }
+        }
+        if s_min_x > QUAD_PIXEL_EPS
+            || s_min_y > QUAD_PIXEL_EPS
+            || s_max_x < dst_w as f64 - QUAD_PIXEL_EPS
+            || s_max_y < dst_h as f64 - QUAD_PIXEL_EPS
+        {
+            return None;
+        }
     }
     // Every vertex must lie at one of the 4 bounding-box corners, and all 4 corners must be hit.
     let mut corner_mask = 0u8;
@@ -2292,8 +2405,11 @@ struct SpirvView<'a> {
     vars: HashMap<u32, u32>, // var_id -> storage_class
     struct_types: HashSet<u32>,
     vec_len: HashMap<u32, u32>, // OpTypeVector result_id -> component_count
+    f16_types: HashSet<u32>,
     f32_types: HashSet<u32>,
+    int_types: HashSet<u32>,
     f32_consts: HashMap<u32, f32>,
+    int_consts: HashMap<u32, u32>,
     defs: HashMap<u32, (u16, &'a [u32])>, // result_id -> (opcode, full instruction words)
     stores: Vec<(u32, u32)>, // (ptr_id, val_id)
     fn_var_stores: HashMap<u32, Vec<u32>>,
@@ -2302,12 +2418,14 @@ struct SpirvView<'a> {
     label_count: usize,
     return_count: usize,
     has_forbidden_op: bool,
+    has_nonzero_uniform_member: bool,
 }
 
 impl<'a> SpirvView<'a> {
     const MAGIC: u32 = 0x0723_0203;
     const OP_EXT_INST_IMPORT: u16 = 11;
     const OP_EXT_INST: u16 = 12;
+    const OP_TYPE_INT: u16 = 21;
     const OP_TYPE_FLOAT: u16 = 22;
     const OP_TYPE_VECTOR: u16 = 23;
     const OP_TYPE_STRUCT: u16 = 30;
@@ -2318,6 +2436,8 @@ impl<'a> SpirvView<'a> {
     const OP_VARIABLE: u16 = 59;
     const OP_LOAD: u16 = 61;
     const OP_STORE: u16 = 62;
+    const OP_ACCESS_CHAIN: u16 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
     const OP_DECORATE: u16 = 71;
     const OP_VECTOR_SHUFFLE: u16 = 79;
     const OP_COMPOSITE_CONSTRUCT: u16 = 80;
@@ -2340,12 +2460,17 @@ impl<'a> SpirvView<'a> {
     const OP_RETURN: u16 = 253;
     const OP_TERMINATE_INVOCATION: u16 = 4416;
 
+    const GLSL_FMIN: u32 = 37;
     const GLSL_FMAX: u32 = 40;
+    const GLSL_FCLAMP: u32 = 43;
     const GLSL_PACK_HALF_2X16: u32 = 55;
     const GLSL_UNPACK_HALF_2X16: u32 = 62;
+    const GLSL_NMIN: u32 = 79;
     const GLSL_NMAX: u32 = 80;
+    const GLSL_NCLAMP: u32 = 81;
 
     const SC_INPUT: u32 = 1;
+    const SC_UNIFORM: u32 = 2;
     const SC_OUTPUT: u32 = 3;
     const SC_FUNCTION: u32 = 7;
     const DEC_LOCATION: u32 = 30;
@@ -2372,8 +2497,11 @@ impl<'a> SpirvView<'a> {
             vars: HashMap::new(),
             struct_types: HashSet::new(),
             vec_len: HashMap::new(),
+            f16_types: HashSet::new(),
             f32_types: HashSet::new(),
+            int_types: HashSet::new(),
             f32_consts: HashMap::new(),
+            int_consts: HashMap::new(),
             defs: HashMap::new(),
             stores: Vec::new(),
             fn_var_stores: HashMap::new(),
@@ -2382,6 +2510,7 @@ impl<'a> SpirvView<'a> {
             label_count: 0,
             return_count: 0,
             has_forbidden_op: false,
+            has_nonzero_uniform_member: false,
         };
         let mut i = 5usize;
         let mut in_fn = false;
@@ -2401,6 +2530,12 @@ impl<'a> SpirvView<'a> {
                         view.ext_inst_glsl = Some(inst[1]);
                     }
                 }
+                Self::OP_TYPE_INT if wc >= 4 && inst[2] <= 32 => {
+                    view.int_types.insert(inst[1]);
+                }
+                Self::OP_TYPE_FLOAT if wc >= 3 && inst[2] == 16 => {
+                    view.f16_types.insert(inst[1]);
+                }
                 Self::OP_TYPE_FLOAT if wc >= 3 && inst[2] == 32 => {
                     view.f32_types.insert(inst[1]);
                 }
@@ -2412,6 +2547,12 @@ impl<'a> SpirvView<'a> {
                 }
                 Self::OP_CONSTANT if wc == 4 && view.f32_types.contains(&inst[1]) => {
                     view.f32_consts.insert(inst[2], f32::from_bits(inst[3]));
+                }
+                Self::OP_CONSTANT if wc == 4 && view.f16_types.contains(&inst[1]) => {
+                    view.f32_consts.insert(inst[2], f16_to_f32((inst[3] & 0xffff) as u16));
+                }
+                Self::OP_CONSTANT if wc == 4 && view.int_types.contains(&inst[1]) => {
+                    view.int_consts.insert(inst[2], inst[3]);
                 }
                 Self::OP_DECORATE if wc >= 4 && inst[2] == Self::DEC_LOCATION => {
                     view.locations.insert(inst[1], inst[3]);
@@ -2445,6 +2586,14 @@ impl<'a> SpirvView<'a> {
                             if view.vars.get(&inst[2]) == Some(&Self::SC_FUNCTION) {
                                 view.tainted_fn_vars.insert(inst[2]);
                             }
+                        }
+                        Self::OP_ACCESS_CHAIN | Self::OP_IN_BOUNDS_ACCESS_CHAIN if wc >= 5 => {
+                            if view.vars.get(&inst[3]) == Some(&Self::SC_UNIFORM)
+                                && view.int_consts.get(&inst[4]).copied() != Some(0)
+                            {
+                                view.has_nonzero_uniform_member = true;
+                            }
+                            view.defs.insert(inst[2], (op, inst));
                         }
                         Self::OP_KILL
                         | Self::OP_DEMOTE_TO_HELPER
@@ -2812,6 +2961,62 @@ impl<'a> SpirvView<'a> {
         id
     }
 
+    /// Inv 174 (`J1`): peels scalar identity wrappers plus unit-interval clamps
+    /// (`GLSL.{FClamp,NClamp}(x, 0.0, 1.0)` or `FMin/NMin(FMax/NMax(x, 0.0), 1.0)`),
+    /// which are exact identities at `cov == 1.0`.
+    fn peel_unit_clamped_scalar(&self, mut id: u32) -> u32 {
+        let is_const = |cid: u32, want: f32| -> bool {
+            let cid = self.peel_scalar_identity(cid);
+            self.f32_consts.get(&cid).is_some_and(|&v| v == want)
+        };
+        for _ in 0..8 {
+            id = self.peel_scalar_identity(id);
+            let Some(&(Self::OP_EXT_INST, inst)) = self.defs.get(&id) else {
+                break;
+            };
+            if self.ext_inst_glsl != Some(inst[3]) {
+                break;
+            }
+            if inst.len() == 8
+                && matches!(inst[4], Self::GLSL_FCLAMP | Self::GLSL_NCLAMP)
+                && is_const(inst[6], 0.0)
+                && is_const(inst[7], 1.0)
+            {
+                id = inst[5];
+                continue;
+            }
+            if inst.len() == 7 && matches!(inst[4], Self::GLSL_FMIN | Self::GLSL_NMIN) {
+                let inner = if is_const(inst[6], 1.0) {
+                    Some(inst[5])
+                } else if is_const(inst[5], 1.0) {
+                    Some(inst[6])
+                } else {
+                    None
+                };
+                if let Some(in_id) = inner {
+                    let in_id = self.peel_scalar_identity(in_id);
+                    if let Some(&(Self::OP_EXT_INST, inner_inst)) = self.defs.get(&in_id) {
+                        if inner_inst.len() == 7
+                            && self.ext_inst_glsl == Some(inner_inst[3])
+                            && matches!(inner_inst[4], Self::GLSL_FMAX | Self::GLSL_NMAX)
+                        {
+                            if is_const(inner_inst[6], 0.0) {
+                                id = inner_inst[5];
+                                continue;
+                            }
+                            if is_const(inner_inst[5], 0.0) {
+                                id = inner_inst[6];
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        self.peel_scalar_identity(id)
+    }
+
     /// Returns `Some(location)` iff `id` is an unmodified load of an `Input` variable at `location`,
     /// optionally carried through `OpPhi` or untainted `SC_FUNCTION` structurizer variables.
     fn trace_input_location(&self, id: u32) -> Option<u32> {
@@ -3099,18 +3304,19 @@ impl<'a> SpirvView<'a> {
         ok
     }
 
-    /// Traces a scalar or splatted-vec4 expression back to a single unmodified `Input` location.
+    /// Traces a scalar or splatted-vec4 expression (including unit-clamped `[0,1]` coverage)
+    /// back to a single unmodified `Input` location.
     fn trace_splat_input_location(&self, id: u32) -> Option<u32> {
         let p = self.peel_identity(id);
-        if let Some(loc) = self.trace_input_location(p) {
+        if let Some(loc) = self.trace_input_location(self.peel_unit_clamped_scalar(p)) {
             return Some(loc);
         }
         match self.defs.get(&p) {
             Some(&(Self::OP_COMPOSITE_CONSTRUCT, inst)) if inst.len() == 7 => {
-                let first = self.trace_input_location(self.peel_scalar_identity(inst[3]))?;
+                let first = self.trace_input_location(self.peel_unit_clamped_scalar(inst[3]))?;
                 if inst[4..7]
                     .iter()
-                    .all(|&c| self.trace_input_location(self.peel_scalar_identity(c)) == Some(first))
+                    .all(|&c| self.trace_input_location(self.peel_unit_clamped_scalar(c)) == Some(first))
                 {
                     Some(first)
                 } else {
@@ -3118,14 +3324,23 @@ impl<'a> SpirvView<'a> {
                 }
             }
             Some(&(Self::OP_VECTOR_SHUFFLE, inst))
-                if inst.len() == 9 && inst[5..9] == [0, 0, 0, 0] =>
+                if inst.len() == 9
+                    && inst[5] < 4
+                    && inst[6] == inst[5]
+                    && inst[7] == inst[5]
+                    && inst[8] == inst[5] =>
             {
+                let lane = inst[5];
                 let v = self.peel_identity(inst[3]);
                 match self.defs.get(&v) {
-                    Some(&(Self::OP_COMPOSITE_INSERT, ci)) if ci.len() == 6 && ci[5] == 0 => {
-                        self.trace_input_location(self.peel_scalar_identity(ci[3]))
+                    Some(&(Self::OP_COMPOSITE_INSERT, ci)) if ci.len() == 6 && ci[5] == lane => {
+                        self.trace_input_location(self.peel_unit_clamped_scalar(ci[3]))
                     }
-                    _ => self.trace_input_location(v),
+                    Some(&(Self::OP_COMPOSITE_CONSTRUCT, ci)) if (3 + lane as usize) < ci.len() => {
+                        self.trace_input_location(self.peel_unit_clamped_scalar(ci[3 + lane as usize]))
+                    }
+                    _ if lane == 0 => self.trace_input_location(self.peel_unit_clamped_scalar(v)),
+                    _ => None,
                 }
             }
             _ => None,
@@ -3158,7 +3373,11 @@ impl<'a> SpirvView<'a> {
 /// - `Output(0) = Input(color) * splat(Input(cov))` (`OpVectorTimesScalar` or `OpFMul`, e.g.
 ///   Skia `GrQuadPerEdgeAA` 3/4-attr fills),
 /// and traces both inputs unmodified through the vertex shader back to vertex `Input` locations.
-fn verify_skia_solid_spirv(vert_words: &[u32], frag_words: &[u32]) -> Result<(u32, Option<u32>), String> {
+fn verify_skia_solid_spirv(
+    vert_words: &[u32],
+    frag_words: &[u32],
+    has_vbuf0_extra: bool,
+) -> Result<(u32, Option<u32>), String> {
     let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
     if frag.has_forbidden_op || frag.label_count != 1 || frag.return_count != 1 {
         return Err(format!(
@@ -3179,8 +3398,8 @@ fn verify_skia_solid_spirv(vert_words: &[u32], frag_words: &[u32]) -> Result<(u3
                     .trace_input_location(inst[3])
                     .ok_or_else(|| format!("frag VectorTimesScalar color not Input ({})", frag.describe_def(frag.peel_identity(inst[3]))))?;
                 let cov_loc = frag
-                    .trace_input_location(frag.peel_scalar_identity(inst[4]))
-                    .ok_or_else(|| format!("frag VectorTimesScalar cov not Input ({})", frag.describe_def(frag.peel_scalar_identity(inst[4]))))?;
+                    .trace_input_location(frag.peel_unit_clamped_scalar(inst[4]))
+                    .ok_or_else(|| format!("frag VectorTimesScalar cov not Input ({})", frag.describe_def(frag.peel_unit_clamped_scalar(inst[4]))))?;
                 (col_loc, Some(cov_loc))
             }
             Some(&(SpirvView::OP_FMUL, inst)) if inst.len() == 5 => {
@@ -3196,8 +3415,10 @@ fn verify_skia_solid_spirv(vert_words: &[u32], frag_words: &[u32]) -> Result<(u3
                     (col_loc, Some(cov_loc))
                 } else {
                     return Err(format!(
-                        "frag skia_solid OpFMul not color*cov ({})",
-                        frag.describe_def(peeled)
+                        "frag skia_solid OpFMul not color*cov ({}; lhs=[{}]; rhs=[{}])",
+                        frag.describe_def(peeled),
+                        frag.describe_def(frag.peel_identity(inst[3])),
+                        frag.describe_def(frag.peel_identity(inst[4])),
                     ));
                 }
             }
@@ -3212,6 +3433,9 @@ fn verify_skia_solid_spirv(vert_words: &[u32], frag_words: &[u32]) -> Result<(u3
     let vert = SpirvView::parse(vert_words).ok_or_else(|| "vert spirv parse failed".to_string())?;
     if vert.has_forbidden_op {
         return Err("vert skia_solid has forbidden op".into());
+    }
+    if has_vbuf0_extra && vert.has_nonzero_uniform_member {
+        return Err("vert skia_solid reads V:Buf0 member != 0".into());
     }
     let vout_col = vert
         .unique_output_store(frag_color_loc, false)
@@ -8928,7 +9152,7 @@ impl State {
         kind: u32,
         body: &[u8],
         dirty_bufs: &IdSet,
-    ) -> Option<ClearColor> {
+    ) -> Option<(ClearColor, Option<(u32, u64)>)> {
         let meta = self.rps_meta.get(&qstate.rps_id)?;
         if qstate.cull != 0
             || qstate.fill != 0
@@ -8975,6 +9199,7 @@ impl State {
                         dst_desc.width,
                         dst_desc.height,
                     )
+                    .map(|cc| (cc, None))
                 }
                 C_RE_DRAW_INDEXED => {
                     let mut c = Rd::new(body);
@@ -8986,13 +9211,40 @@ impl State {
                     let prim = PrimitiveType::try_from(p).ok()?;
                     let it = IndexType::try_from(it).ok()?;
                     let ib_bytes = self.host_buf_bytes(ib, off, dirty_bufs)?;
+                    // Inv 174 (J1): support both single-quad draws (4/6/18/24/30) and batched
+                    // leading full-screen background quad #0 (`count = 6*N` non-AA or `30*N` AA).
+                    let (probe_count, remainder) = if prim == PrimitiveType::Triangle
+                        && body.len() >= 40
+                        && skia_solid.cov_attr.is_none()
+                        && count > 6
+                        && count % 6 == 0
+                    {
+                        let step = match it {
+                            IndexType::UInt16 => 2u64,
+                            IndexType::UInt32 => 4u64,
+                        };
+                        (6u32, Some((count - 6, off.checked_add(6 * step)?)))
+                    } else if prim == PrimitiveType::Triangle
+                        && body.len() >= 40
+                        && skia_solid.cov_attr.is_some()
+                        && count > 30
+                        && count % 30 == 0
+                    {
+                        let step = match it {
+                            IndexType::UInt16 => 2u64,
+                            IndexType::UInt32 => 4u64,
+                        };
+                        (30u32, Some((count - 30, off.checked_add(30 * step)?)))
+                    } else {
+                        (count, None)
+                    };
                     decode_skia_fullscreen_clear_quad(
                         rt_bytes,
                         vb_bytes,
                         Some((ib_bytes, it, base_vertex)),
                         prim,
                         0,
-                        count,
+                        probe_count,
                         skia_solid,
                         meta.blend,
                         vp,
@@ -9000,6 +9252,7 @@ impl State {
                         dst_desc.width,
                         dst_desc.height,
                     )
+                    .map(|cc| (cc, remainder))
                 }
                 _ => None,
             };
@@ -9037,7 +9290,7 @@ impl State {
         if !self.check_quad_frag_uniforms(meta, qstate, alpha_is_one, dirty_bufs) {
             return None;
         }
-        Some(cc)
+        Some((cc, None))
     }
 
     /// Returns true iff `src_id` and `dst_id` are non-aliasing, host-mapped linear UNORM8
@@ -9433,9 +9686,8 @@ impl State {
     }
 
     /// Read-only check: returns `Some(color0_tex)` iff raw `C_RENDER_PASS` targets a Private
-    /// (non-proxy) texture other than `target_color0` with non-Load action so speculative
-    /// `self.pass()` has zero `mark_rect` side effects when probing whether it is an elidable
-    /// unchanged subpass or a hoistable offscreen pass (`E3-C`).
+    /// (non-proxy) texture other than `target_color0` so speculative `self.pass()` has zero
+    /// `mark_rect` side effects when probing unchanged-subpass elision or offscreen hoisting (`E3-C` v2).
     fn peek_private_offscreen_color0(&self, body: &[u8], target_color0: u64) -> Option<u64> {
         let mut c = Rd::new(body);
         let Ok(colors) = decode_color_atts(&mut c, |rd| Ok(read_att(rd))) else {
@@ -9444,7 +9696,7 @@ impl State {
         let Some(att0) = colors[0].as_ref() else {
             return None;
         };
-        if att0.tex == 0 || att0.tex == target_color0 || att0.load == 1 || att0.resolve_tex != 0 {
+        if att0.tex == 0 || att0.tex == target_color0 || att0.resolve_tex != 0 {
             return None;
         }
         if !colors[1..].iter().all(|slot| slot.as_ref().is_none_or(|a| a.tex == 0)) {
@@ -9763,7 +10015,8 @@ impl State {
             }
 
         for k in (pass_idx + 1)..end_idx {
-            let (kind, body) = cmds[k];
+            let mut patched_draw_buf = [0u8; 40];
+            let (kind, mut body) = cmds[k];
             if self.log {
                 eprintln!("mtlvk: cb {cb_id:#x}: command {kind} ({} bytes)", body.len());
             }
@@ -9780,9 +10033,9 @@ impl State {
                 continue;
             }
             // Step 1: fold consecutive leading full-target opaque `Vfx/Xc` or verified `SkiaSolid`
-            // draws into LoadAction::Clear.
+            // draws (including batched leading quad #0) into LoadAction::Clear.
             if !any_emitted && !pass_opened && matches!(kind, C_RE_DRAW | C_RE_DRAW_INDEXED) {
-                if let Some(clear_color) =
+                if let Some((clear_color, remainder)) =
                     self.try_decode_fullscreen_clear(&qstate, active_pass, kind, body, dirty_bufs)
                 {
                     pass.color_attachments[0].load_action = LoadAction::Clear;
@@ -9797,20 +10050,29 @@ impl State {
                         self.mark_rect(root, 0, 0, active_pass.pass_w, active_pass.pass_h);
                     }
                     self.quad_clears_folded.set(self.quad_clears_folded.get() + 1);
-                    continue;
-                }
-                if let Some(meta) = self.rps_meta.get(&qstate.rps_id) {
-                    if meta.skia_quad.is_some() {
+                    if let Some((rem_count, rem_off)) = remainder {
+                        patched_draw_buf.copy_from_slice(&body[..40]);
+                        patched_draw_buf[4..8].copy_from_slice(&rem_count.to_le_bytes());
+                        patched_draw_buf[24..32].copy_from_slice(&rem_off.to_le_bytes());
+                        body = &patched_draw_buf[..40];
+                    } else {
+                        continue;
+                    }
+                } else if let Some(meta) = self.rps_meta.get(&qstate.rps_id) {
+                    if meta.quad_kind == QuadFastKind::None
+                        && (meta.skia_solid.is_some() || meta.skia_quad.is_some() || self.conn > 2)
+                    {
                         static SKIA_CLEAR_MISS_LOGS: std::sync::atomic::AtomicU32 =
                             std::sync::atomic::AtomicU32::new(0);
                         if SKIA_CLEAR_MISS_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
                             let mut c = Rd::new(body);
                             let (p, n_or_s, c_or_it) = (c.u32(), c.u32(), c.u32());
                             eprintln!(
-                                "mtlvk: skia_clear_miss conn{} pso={:#x} kind={} p={} a={} b={} solid={} cull={} fill={} sc={:?} load={:?}",
+                                "mtlvk: skia_clear_miss conn{} pso={:#x} kind={} p={} a={} b={} solid={} blend={:?} cull={} fill={} sc={:?} load={:?} dst={}x{}",
                                 self.conn, qstate.rps_id, kind, p, n_or_s, c_or_it,
-                                meta.skia_solid.is_some(), qstate.cull, qstate.fill,
-                                active_pass.scissor, pass.color_attachments[0].load_action
+                                meta.skia_solid.is_some(), meta.blend, qstate.cull, qstate.fill,
+                                active_pass.scissor, pass.color_attachments[0].load_action,
+                                active_pass.pass_w, active_pass.pass_h
                             );
                         }
                     }
@@ -10418,6 +10680,7 @@ impl State {
                                         );
                                     let mut chain_has_draws = head_has_draws;
                                     let mut chain_read_roots: IdSet = IdSet::default();
+                                    let mut hoisted_written_roots: IdSet = IdSet::default();
                                     self.collect_pass_read_roots(&cmds, cmd_idx, first_end, &mut chain_read_roots);
                                     let mut next_idx = first_end + 1;
                                     if head_splits_unbounded {
@@ -10461,37 +10724,47 @@ impl State {
                                                         let (du, su) = self.optimize_scratch_depth_stencil(
                                                             &mut np, &cmds, next_idx, next_end,
                                                         );
-                                                        if hoisted_before.is_empty() && KNOBS.elide_unchanged_subpass {
-                                                            if let Some(SubpassElisionPlan::SameTarget {
-                                                                cache_key,
-                                                                digest,
-                                                            }) = self.compute_subpass_elision_digest(
-                                                                queue,
-                                                                &np,
-                                                                &nap,
-                                                                &cmds,
-                                                                next_idx,
-                                                                next_end,
-                                                                &cb_gpu_written_bufs,
-                                                                du,
-                                                                su,
-                                                            ) {
-                                                                let hit = {
-                                                                    let tg = self.tex_gen_state.borrow();
-                                                                    let cur_dst_gen = tg.gen_of_root(cache_key.0);
-                                                                    tg.subpass_cache.get(&cache_key).is_some_and(|e| {
-                                                                        e.dst_gen == cur_dst_gen && e.digest == digest
-                                                                    })
-                                                                };
-                                                                if hit {
-                                                                    elided_between.push((next_idx, next_end));
-                                                                    next_idx = next_end + 1;
-                                                                    skipped_or_hoisted = true;
+                                                        if KNOBS.elide_unchanged_subpass {
+                                                            let mut cand_reads = IdSet::default();
+                                                            if !hoisted_written_roots.is_empty() {
+                                                                self.collect_pass_read_roots(&cmds, next_idx, next_end, &mut cand_reads);
+                                                            }
+                                                            let elide_safe = hoisted_written_roots.is_empty()
+                                                                || cand_reads.iter().all(|r| !hoisted_written_roots.contains(r));
+                                                            if elide_safe {
+                                                                if let Some(SubpassElisionPlan::SameTarget {
+                                                                    cache_key,
+                                                                    digest,
+                                                                }) = self.compute_subpass_elision_digest(
+                                                                    queue,
+                                                                    &np,
+                                                                    &nap,
+                                                                    &cmds,
+                                                                    next_idx,
+                                                                    next_end,
+                                                                    &cb_gpu_written_bufs,
+                                                                    du,
+                                                                    su,
+                                                                ) {
+                                                                    if !hoisted_written_roots.contains(&cache_key.0) {
+                                                                        let hit = {
+                                                                            let tg = self.tex_gen_state.borrow();
+                                                                            let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                                                            tg.subpass_cache.get(&cache_key).is_some_and(|e| {
+                                                                                e.dst_gen == cur_dst_gen && e.digest == digest
+                                                                            })
+                                                                        };
+                                                                        if hit {
+                                                                            elided_between.push((next_idx, next_end));
+                                                                            next_idx = next_end + 1;
+                                                                            skipped_or_hoisted = true;
+                                                                        }
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                         if !skipped_or_hoisted
-                                                            && hoisted_before.len() < 4
+                                                            && hoisted_before.len() < 8
                                                             && self.is_quad_fast_pass(&np, &nap)
                                                         {
                                                             let off_root = self.tex_gen_state.borrow().root_of(off_tex);
@@ -10508,6 +10781,7 @@ impl State {
                                                                     .is_none()
                                                             {
                                                                 hoisted_before.push((next_idx, next_end));
+                                                                hoisted_written_roots.insert(off_root);
                                                                 next_idx = next_end + 1;
                                                                 skipped_or_hoisted = true;
                                                             }
