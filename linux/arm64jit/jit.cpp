@@ -1434,7 +1434,9 @@ void GuestThread::CallSVC(uint32_t swi) {
         if (gbt_on()) gbt_svc_hook();
         int32_t outer_thunk = in_thunk; in_thunk = (int32_t)swi;
         native = true;
-        tsd_to_native();
+        const TsdMode tm = g_thunks[swi].tsd_mode;
+        if (tm == TsdMode::Full) tsd_to_native();
+        else if (tm == TsdMode::ErrnoOnly) tsd_errno_to_native();
         // Speed 29: X86SIM_A64_MSG_STATS=1: mach_msg* thunk calls and wall time inside them (blocking receives
         // included), logged cumulatively every 512 calls with a CLOCK_MONOTONIC stamp (diff lines around a tap)
         static const bool msg_stats = getenv("X86SIM_A64_MSG_STATS") != nullptr;
@@ -1479,7 +1481,8 @@ void GuestThread::CallSVC(uint32_t swi) {
                      (unsigned long long)n, (unsigned long long)(ns / 1000000));
         }
         native = false;
-        tsd_from_native();
+        if (tm == TsdMode::Full) tsd_from_native();
+        else if (tm == TsdMode::ErrnoOnly) tsd_errno_from_native();
         in_thunk = outer_thunk;
         susp_safe_point();
         if (__builtin_expect(g_dbg_on.load(std::memory_order_relaxed) != 0, 0)) dbg_point(*this, 2);

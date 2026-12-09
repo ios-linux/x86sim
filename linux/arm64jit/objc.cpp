@@ -37,6 +37,7 @@ u64 g_msgsend = kDefaultMsgSend;
 u64 g_msgsend_super2 = 0;
 u64 g_uncached = kDefaultUncached;
 u64 g_tagged = kTaggedGetClass;
+u64 g_msg_forward_impcache = 0;
 bool g_inline = false;
 bool g_svc_native = false;
 bool g_inline_arc = false;
@@ -74,6 +75,17 @@ static bool exc_w0_supported(u32 w0) {
 int g_arc_armed_retain = 0, g_arc_armed_release = 0, g_arc_armed_rv = 0;
 int g_arc_armed_autorelease = 0, g_arc_armed_opt = 0;
 int g_arc_armed_tlv = 0, g_arc_armed_once = 0, g_arc_armed_super2 = 0;
+int g_arc_armed_tier_a = 0;
+
+static bool generic_objc_w0_supported(u32 w0) {
+    return w0 == 0xd503237fu || w0 == 0xd503245fu ||          // pacibsp / bti c
+           (w0 & 0xffc003ffu) == 0xd10003ffu ||               // sub sp, sp, #imm12 (sh=0)
+           (w0 & 0xffc003e0u) == 0xa98003e0u ||               // stp Xt, Xt2, [sp, #simm7]!
+           (w0 & 0xffc003e0u) == 0xa90003e0u ||               // stp Xt, Xt2, [sp, #simm7]
+           (w0 & 0xffe0ffe0u) == 0xaa0003e0u ||               // mov Xd, Xm
+           (w0 & 0xffc00000u) == 0xf9400000u ||               // ldr Xt, [Xn, #uimm12*8]
+           (w0 & 0xfe000000u) == 0xb4000000u;                 // cbz / cbnz Xt, #simm19
+}
 
 static bool tlv_w0_supported(u32 w0) {
     return w0 == 0xd503237fu || w0 == 0xd503245fu ||
@@ -519,14 +531,52 @@ void native_objc_prepare(const std::string &cache_path) {
     // It is _objc_msgSend's own cache-miss target (the "b" at +0x68: +0x2e0), the same code on iOS, tvOS and watchOS.
     g_uncached = 0;
     u64 super2_cand = 0;
+    u64 cache_get_imp_cand = 0;
     for (size_t i = 0; i < names.size(); i++) {
         if (addrs[i] == ~0ull) continue;
         if (names[i] == "_objc_msgSend") g_msgsend = addrs[i];
         else if (names[i] == "__objc_msgSend_uncached") g_uncached = addrs[i];
+        else if (names[i] == "__objc_msgForward_impcache") g_msg_forward_impcache = addrs[i];
+        else if (names[i] == "_cache_getImp") cache_get_imp_cand = addrs[i];
         else if (names[i] == "_objc_msgSendSuper2") {
             super2_cand = addrs[i];
             if (dump_arc) g_arc_dump_syms.push_back({"_objc_msgSendSuper2", addrs[i]});
         }
+    }
+    if (!arc_env || *arc_env != '0') {
+        // Inv 173 (H3-1 Tier A): resolve _objc_storeStrong, __objc_rootAutorelease,
+        // _objc_opt_respondsToSelector, and _cache_getImp with fail-closed w[0] verification.
+        u64 store_strong_cand = 0, root_ar_cand = 0, opt_rts_cand = 0;
+        for (size_t i = 0; i < objc_names.size(); i++) {
+            const u64 a = objc_addrs[i];
+            if (!a || a == ~0ull) continue;
+            if (objc_names[i] == "_objc_storeStrong") store_strong_cand = a;
+            else if (objc_names[i] == "__objc_rootAutorelease" || objc_names[i] == "_objc_rootAutorelease") root_ar_cand = a;
+            else if (objc_names[i] == "_objc_opt_respondsToSelector") opt_rts_cand = a;
+            else if (!cache_get_imp_cand && objc_names[i] == "_cache_getImp") cache_get_imp_cand = a;
+            else if (!g_msg_forward_impcache && objc_names[i] == "__objc_msgForward_impcache") g_msg_forward_impcache = a;
+        }
+        auto arm_tier_a = [&](u64 addr, Dynarmic::A64::UserConfig::InlineHookKind hk) {
+            if (!addr) return;
+            std::vector<u32> w;
+            std::vector<uint8_t> ok;
+            cache_read_words(cache_path, {addr}, 1, w, ok);
+            if (!ok.empty() && ok[0] && generic_objc_w0_supported(w[0])) {
+                inline_hook_register(addr, addr + 4, hk, w[0]);
+                g_arc_armed_tier_a++;
+            }
+        };
+        if (g_arc_armed_retain > 0 && g_arc_armed_release > 0 && g_arc_release != 0) {
+            arm_tier_a(store_strong_cand, Dynarmic::A64::UserConfig::InlineHookKind::ObjcStoreStrong);
+        }
+        arm_tier_a(cache_get_imp_cand, Dynarmic::A64::UserConfig::InlineHookKind::CacheGetImp);
+        if (g_arc_armed_autorelease > 0) {
+            arm_tier_a(root_ar_cand, Dynarmic::A64::UserConfig::InlineHookKind::ObjcRootAutorelease);
+        }
+        if (g_arc_armed_opt > 0 && g_msg_forward_impcache != 0) {
+            arm_tier_a(opt_rts_cand, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptRespondsToSelector);
+        }
+        if (g_arc_armed_tier_a > 0) g_inline_arc = true;
     }
     if (super2_cand && (!arc_env || *arc_env != '0')) {
         std::vector<u32> sw;
@@ -539,10 +589,10 @@ void native_objc_prepare(const std::string &cache_path) {
         }
     }
     if (dump_arc || getenv("X86SIM_A64_STATS")) {
-        logf("inline arc: armed retain=%d release=%d rv=%d autorelease=%d opt=%d tlv=%d(w0=%#x) once=%d super2=%d",
+        logf("inline arc: armed retain=%d release=%d rv=%d autorelease=%d opt=%d tlv=%d(w0=%#x) once=%d super2=%d tierA=%d",
              g_arc_armed_retain, g_arc_armed_release, g_arc_armed_rv,
              g_arc_armed_autorelease, g_arc_armed_opt,
-             g_arc_armed_tlv, g_tlv_w0, g_arc_armed_once, g_arc_armed_super2);
+             g_arc_armed_tlv, g_tlv_w0, g_arc_armed_once, g_arc_armed_super2, g_arc_armed_tier_a);
     }
     if (!g_uncached && g_msgsend) g_uncached = g_msgsend + (kDefaultUncached - kDefaultMsgSend);
     if (!g_msgsend || !g_uncached) {
@@ -778,6 +828,7 @@ void native_objc_configure_jit(Dynarmic::A64::UserConfig &c) {
         c.inline_dispatch_once_w0 = g_dispatch_once_w0;
         c.inline_dispatch_once_f = g_dispatch_once_f;
         c.inline_dispatch_once_f_w0 = g_dispatch_once_f_w0;
+        c.inline_objc_msg_forward_impcache = g_msg_forward_impcache;
     }
     if (!g_inline) return;
     c.inline_objc_msgsend = g_msgsend;
