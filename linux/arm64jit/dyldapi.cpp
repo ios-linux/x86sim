@@ -338,8 +338,6 @@ std::shared_ptr<const Snapshot> current_snapshot() {
     u64 gen = 0, arr = 0, main_mh = 0, dyld_mh = 0;
     u32 count = 0;
     a64_raw_image_entries(gen, count, arr, main_mh, dyld_mh);
-    (void)main_mh;
-    (void)dyld_mh;
     {
         std::shared_lock<std::shared_mutex> l(g_cache_mu);
         if (g_snap && g_snap->gen == gen && g_snap->info_count == count && g_snap->info_arr == arr) return g_snap;
@@ -347,13 +345,24 @@ std::shared_ptr<const Snapshot> current_snapshot() {
     // Collect (mh, guest_path) pairs outside write lock.
     std::vector<std::pair<u64, u64>> entries;
     if (arr && count > 0 && count < 65536) {
-        entries.reserve(count);
+        entries.reserve(count + 2);
         for (u32 i = 0; i < count; i++) {
             u64 e[3];
             if (!safe_read(arr + 24ull * i, e, sizeof e)) break;
             if (e[0]) entries.push_back({e[0] & GuestThread::kTbi, e[1] & GuestThread::kTbi});
         }
     }
+    // Inv 164: always index main_mh and dyld_mh even if omitted from dyld_all_image_infos,
+    // so _dyld_find_unwind_sections / dyld_image_header_containing_address on the app binary
+    // never fall back to translated dyld_sim Mach-O segment walks (~1.2% of KBD typing CPU).
+    auto ensure_mh = [&](u64 m) {
+        m &= GuestThread::kTbi;
+        if (!m) return;
+        for (const auto &p : entries) if (p.first == m) return;
+        entries.push_back({m, 0});
+    };
+    ensure_mh(main_mh);
+    ensure_mh(dyld_mh);
     auto snap = std::make_shared<Snapshot>();
     snap->gen = gen;
     snap->info_count = count;

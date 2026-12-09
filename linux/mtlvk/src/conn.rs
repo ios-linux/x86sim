@@ -1385,19 +1385,41 @@ fn is_unit_or_zero_8(b: &[u8]) -> bool {
     h0 == 0x3c00 && h1 == 0x3c00 && h2 == 0x3c00 && h3 == 0x3c00
 }
 
-/// Returns `(may_write_texture, may_write_any_slot)` from `desc.slot_writes()`; fail-closed
-/// `(true, true)` when slot reflection is unavailable.
-fn rps_slot_write_flags(desc: &RenderPipelineDescriptor) -> (bool, bool) {
-    let Ok(sw) = desc.slot_writes(&Budget::default()) else {
+/// Returns `(may_write_texture, may_write_any_slot)` from post-lowering
+/// `CompiledPipeline::interface()`. Avoids pre-lowering AIR `slot_writes()` false positives on
+/// unused `device` buffer arguments in `default.metallib` ubershaders while remaining fail-closed.
+fn rps_interface_write_flags(
+    desc: &RenderPipelineDescriptor,
+    translator: &metal2vulkan::device::Device,
+) -> (bool, bool) {
+    let Ok(rp) = translator.compile_render_pipeline(desc, &Budget::default()) else {
         return (true, true);
     };
-    let mut may_write_tex = false;
-    let mut may_write_any = false;
-    for s in sw.vertex_slots().iter().chain(sw.fragment_slots().iter()) {
-        if !s.writes.is_never() {
-            may_write_any = true;
-            if matches!(s.binding_type, Some(BindingType::Texture) | None) {
+    let iface = &rp.interface;
+    let mut may_write_tex = iface.writes_unbound_resources
+        || !iface.texture_writing_stages.is_empty()
+        || iface.needs_handle_translation
+        || iface.reaches_command_buffers;
+    let mut may_write_any = may_write_tex
+        || iface.writes_memory
+        || iface.needs_pointer_translation;
+    for si in iface.slots.values() {
+        match si {
+            SlotInterface::Buffer(bs) => {
+                if bs.access.write || bs.kind != BufferKind::Buffer {
+                    may_write_any = true;
+                }
+            }
+            SlotInterface::Texture(ts) => {
+                if ts.storage || ts.access.write {
+                    may_write_tex = true;
+                    may_write_any = true;
+                }
+            }
+            SlotInterface::Sampler(_) => {}
+            _ => {
                 may_write_tex = true;
+                may_write_any = true;
             }
         }
     }
@@ -4557,9 +4579,13 @@ pub struct State {
     scoped_render_area_saved_px: Cell<u64>,
     coalesced_load_passes: Cell<u64>,
     /// Rejection histogram for same-target Load pass coalescing:
-    /// [0]=subpass_cache/shadow, [1]=first_hazard, [2]=not_adjacent_rp,
+    /// [0]=shadow_capture, [1]=first_hazard, [2]=not_adjacent_rp,
     /// [3]=peek_mismatch, [4]=next_hazard, [5]=ra_budget
     coalesce_rej: [Cell<u64>; 6],
+    /// Sub-buckets for coalesce hazard rejections: [0]=rps_write, [1]=self_sample, [2]=use_write, [3]=indirect
+    coalesce_haz: [Cell<u64>; 4],
+    /// Sub-buckets for coalesce peek rejections: [0]=diff_tex, [1]=non_load, [2]=ds, [3]=other
+    coalesce_peek: [Cell<u64>; 4],
     cpu_premul_blits: Cell<u64>,
     cpu_copy_blits: Cell<u64>,
     /// Investigation 145: immediate per-connection LRU reuse pool for retired `Kind::TexPrivate`
@@ -4767,7 +4793,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} coalesce_rej={}/{}/{}/{}/{}/{} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} coalesce_rej={}/{}/{}/{}/{}/{} coalesce_haz={}/{}/{}/{} coalesce_peek={}/{}/{}/{} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4785,6 +4811,14 @@ impl State {
             self.coalesce_rej[3].get(),
             self.coalesce_rej[4].get(),
             self.coalesce_rej[5].get(),
+            self.coalesce_haz[0].get(),
+            self.coalesce_haz[1].get(),
+            self.coalesce_haz[2].get(),
+            self.coalesce_haz[3].get(),
+            self.coalesce_peek[0].get(),
+            self.coalesce_peek[1].get(),
+            self.coalesce_peek[2].get(),
+            self.coalesce_peek[3].get(),
             self.tex_pool_hits,
             self.tex_pool_parks,
             self.cpu_premul_blits.get(),
@@ -5023,6 +5057,8 @@ impl State {
             scoped_render_area_saved_px: Cell::new(0),
             coalesced_load_passes: Cell::new(0),
             coalesce_rej: std::array::from_fn(|_| Cell::new(0)),
+            coalesce_haz: std::array::from_fn(|_| Cell::new(0)),
+            coalesce_peek: std::array::from_fn(|_| Cell::new(0)),
             cpu_premul_blits: Cell::new(0),
             cpu_copy_blits: Cell::new(0),
             tex_pool: HashMap::new(),
@@ -6791,7 +6827,8 @@ impl State {
             return Err("truncated RPS_NEW".into());
         }
         let mut meta = classify_rps_meta(&desc, &names);
-        (meta.may_write_texture, meta.may_write_any_slot) = rps_slot_write_flags(&desc);
+        (meta.may_write_texture, meta.may_write_any_slot) =
+            rps_interface_write_flags(&desc, self.device.translator());
         if meta.quad_kind != QuadFastKind::None {
             match verify_quad_rps_reflection(meta.quad_kind, &desc, self.device.translator()) {
                 Ok((frag_buf1, frag_buf2_used)) => {
@@ -8662,11 +8699,12 @@ impl State {
         })
     }
 
-    /// Pure read-only check: returns `true` iff a raw `C_RENDER_PASS` payload is a single-color
+    /// Pure read-only check: returns `Ok(())` iff a raw `C_RENDER_PASS` payload is a single-color
     /// `LoadAction::Load` pass targeting the exact same `color0_id`, effective dimensions
     /// (`target_pass_w` x `target_pass_h` on a `target_tex_w` x `target_tex_h` texture), mip 0 /
     /// slice 0 / plane 0, with `Store`/`Unknown` store action, no resolve, no secondary colors,
-    /// and no depth/stencil attachments.
+    /// and no depth/stencil attachments. On mismatch returns `Err(bucket)`:
+    /// `0=diff_tex`, `1=non_load`, `2=depth_or_stencil`, `3=other`.
     fn peek_coalescible_load_pass(
         body: &[u8],
         target_color0: u64,
@@ -8674,60 +8712,83 @@ impl State {
         target_pass_h: u32,
         target_tex_w: u32,
         target_tex_h: u32,
-    ) -> bool {
+    ) -> Result<(), usize> {
         if target_color0 == 0 {
-            return false;
+            return Err(3);
         }
         let mut c = Rd::new(body);
         let Ok(colors) = decode_color_atts(&mut c, |rd| Ok(read_att(rd))) else {
-            return false;
+            return Err(3);
         };
         let depth = read_att(&mut c);
         let stencil = read_att(&mut c);
         let (w, h, layers, samples) = (c.u64(), c.u64(), c.u64(), c.u64());
         if c.short {
-            return false;
+            return Err(3);
         }
         let Some(att0) = colors[0].as_ref() else {
-            return false;
+            return Err(0);
         };
+        if att0.tex != target_color0 {
+            return Err(0);
+        }
+        if att0.load != 1 {
+            return Err(1);
+        }
+        if depth.tex != 0 || stencil.tex != 0 {
+            return Err(2);
+        }
         let eff_w = if w > 0 { (w as u32).min(target_tex_w) } else { target_tex_w };
         let eff_h = if h > 0 { (h as u32).min(target_tex_h) } else { target_tex_h };
-        if att0.tex != target_color0
-            || att0.load != 1 // LoadAction::Load
-            || !matches!(att0.store, 1 | 4) // Store | Unknown (matches is_quad_fast_pass)
+        if !matches!(att0.store, 1 | 4) // Store | Unknown (matches is_quad_fast_pass)
             || att0.level != 0
             || att0.slice != 0
             || att0.plane != 0
             || att0.resolve_tex != 0
-            || depth.tex != 0
-            || stencil.tex != 0
             || eff_w != target_pass_w
             || eff_h != target_pass_h
             || layers > 1
             || samples > 1
+            || !colors[1..].iter().all(|slot| slot.as_ref().is_none_or(|a| a.tex == 0))
         {
+            return Err(3);
+        }
+        Ok(())
+    }
+
+    /// Read-only check: returns `true` iff raw `C_RENDER_PASS` targets a Private (non-proxy)
+    /// texture other than `target_color0` with non-Load action so speculative `self.pass()` has
+    /// zero `mark_rect` side effects when probing whether it is an elidable unchanged subpass.
+    fn peek_private_offscreen_elision_candidate(&self, body: &[u8], target_color0: u64) -> bool {
+        let mut c = Rd::new(body);
+        let Ok(colors) = decode_color_atts(&mut c, |rd| Ok(read_att(rd))) else {
+            return false;
+        };
+        let Some(att0) = colors[0].as_ref() else {
+            return false;
+        };
+        if att0.tex == 0 || att0.tex == target_color0 || att0.load == 1 || att0.resolve_tex != 0 {
             return false;
         }
-        colors[1..].iter().all(|slot| slot.as_ref().is_none_or(|a| a.tex == 0))
+        if !colors[1..].iter().all(|slot| slot.as_ref().is_none_or(|a| a.tex == 0)) {
+            return false;
+        }
+        let root = *self.proxy_views.get(&att0.tex).unwrap_or(&att0.tex);
+        !self.proxies.contains_key(&root)
     }
 
     /// Fail-closed hazard check on a render pass body `cmds[start + 1..end]` before coalescing it
     /// into an open Vulkan render pass targeting `(target_color0, target_root)`.
-    ///
-    /// Uses compiler-proven `RpsMeta::may_write_any_slot` (`desc.slot_writes()`) so read-only
-    /// sampling of `IOSurface`/`TexShared` textures (whose Metal `MTLTextureUsageUnknown` grants
-    /// `SHADER_WRITE` on the descriptor) is NOT falsely rejected, while any pipeline that may
-    /// write to a buffer/texture slot, any self-sampling/aliasing of `target_color0`, any writable
-    /// `C_RE_USE`, or any indirect draw fails closed.
-    fn pass_slice_has_coalesce_hazard(
+    /// Returns `Some(bucket)` on hazard (`0=rps_write, 1=self_sample, 2=use_write, 3=indirect`),
+    /// or `None` when provably hazard-free.
+    fn pass_slice_coalesce_hazard(
         &self,
         cmds: &[(u32, &[u8])],
         start: usize,
         end: usize,
         target_color0: u64,
         target_root: u64,
-    ) -> bool {
+    ) -> Option<usize> {
         let tg = self.tex_gen_state.borrow();
         let mut rps_safe = false;
         for &(kind, body) in &cmds[start + 1..end] {
@@ -8736,7 +8797,7 @@ impl State {
                     let mut c = Rd::new(body);
                     let rps_id = c.u64();
                     if c.short {
-                        return true;
+                        return Some(0);
                     }
                     rps_safe = self
                         .rps_meta
@@ -8745,14 +8806,14 @@ impl State {
                 }
                 C_RE_DRAW | C_RE_DRAW_INDEXED => {
                     if !rps_safe {
-                        return true;
+                        return Some(0);
                     }
                 }
                 C_RE_TEXTURE => {
                     let mut c = Rd::new(body);
                     let tid = c.u64();
                     if tid != 0 && (tid == target_color0 || tg.root_of(tid) == target_root) {
-                        return true;
+                        return Some(1);
                     }
                 }
                 C_RE_USE => {
@@ -8762,14 +8823,14 @@ impl State {
                         || (raw_usage & 2) != 0
                         || (is_tex != 0 && res != 0 && (res == target_color0 || tg.root_of(res) == target_root))
                     {
-                        return true;
+                        return Some(2);
                     }
                 }
-                C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => return true,
+                C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => return Some(3),
                 _ => {}
             }
         }
-        false
+        None
     }
 
     /// Bounding union of two `[x, y, w, h]` rects, returning `Some(union)` iff coalescing does not
@@ -9465,13 +9526,15 @@ impl State {
                 if KNOBS.quad_blit_bypass && !render_debug && !KNOBS.quad_diag && self.is_quad_fast_pass(&pass, &ap) {
                     if let Some(first_end) = find_render_pass_end(&cmds, cmd_idx) {
                         let mut pass_ranges = vec![(cmd_idx, first_end)];
+                        let mut elided_between: Vec<(usize, usize)> = Vec::new();
                         if KNOBS.coalesce_load_passes {
-                            if ap.pending_subpass_cache.is_some() || ap.pending_shadow_capture.is_some() {
+                            if ap.pending_shadow_capture.is_some() {
                                 self.coalesce_rej[0].set(self.coalesce_rej[0].get() + 1);
                             } else {
                                 let target_root = self.tex_gen_state.borrow().root_of(ap.color0_id);
-                                if self.pass_slice_has_coalesce_hazard(&cmds, cmd_idx, first_end, ap.color0_id, target_root) {
+                                if let Some(hb) = self.pass_slice_coalesce_hazard(&cmds, cmd_idx, first_end, ap.color0_id, target_root) {
                                     self.coalesce_rej[1].set(self.coalesce_rej[1].get() + 1);
+                                    self.coalesce_haz[hb].set(self.coalesce_haz[hb].get() + 1);
                                 } else {
                                     let (target_tex_w, target_tex_h) = pass.color_attachments[0]
                                         .texture
@@ -9510,7 +9573,7 @@ impl State {
                                             self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
                                             break;
                                         };
-                                        if !Self::peek_coalescible_load_pass(
+                                        if let Err(pb) = Self::peek_coalescible_load_pass(
                                             cmds[next_idx].1,
                                             ap.color0_id,
                                             ap.pass_w,
@@ -9518,10 +9581,60 @@ impl State {
                                             target_tex_w,
                                             target_tex_h,
                                         ) {
+                                            // Inv 164: if an intervening Private offscreen Clear pass is an
+                                            // unchanged subpass cache hit (emits zero GPU work), skip right
+                                            // past it so adjacent framebuffer Load passes can still coalesce!
+                                            let mut skipped_unchanged = false;
+                                            if pb == 0
+                                                && KNOBS.elide_unchanged_subpass
+                                                && self.peek_private_offscreen_elision_candidate(
+                                                    cmds[next_idx].1,
+                                                    ap.color0_id,
+                                                )
+                                            {
+                                                if let Ok((mut np, nap)) =
+                                                    self.pass(&mut Rd::new(cmds[next_idx].1), false)
+                                                {
+                                                    let (du, su) = self.optimize_scratch_depth_stencil(
+                                                        &mut np, &cmds, next_idx, next_end,
+                                                    );
+                                                    if let Some(SubpassElisionPlan::SameTarget {
+                                                        cache_key,
+                                                        digest,
+                                                    }) = self.compute_subpass_elision_digest(
+                                                        queue,
+                                                        &np,
+                                                        &nap,
+                                                        &cmds,
+                                                        next_idx,
+                                                        next_end,
+                                                        &cb_gpu_written_bufs,
+                                                        du,
+                                                        su,
+                                                    ) {
+                                                        let hit = {
+                                                            let tg = self.tex_gen_state.borrow();
+                                                            let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                                            tg.subpass_cache.get(&cache_key).is_some_and(|e| {
+                                                                e.dst_gen == cur_dst_gen && e.digest == digest
+                                                            })
+                                                        };
+                                                        if hit {
+                                                            elided_between.push((next_idx, next_end));
+                                                            next_idx = next_end + 1;
+                                                            skipped_unchanged = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if skipped_unchanged {
+                                                continue;
+                                            }
                                             self.coalesce_rej[3].set(self.coalesce_rej[3].get() + 1);
+                                            self.coalesce_peek[pb].set(self.coalesce_peek[pb].get() + 1);
                                             break;
                                         }
-                                        if self.pass_slice_has_coalesce_hazard(
+                                        if let Some(hb) = self.pass_slice_coalesce_hazard(
                                             &cmds,
                                             next_idx,
                                             next_end,
@@ -9529,6 +9642,7 @@ impl State {
                                             target_root,
                                         ) {
                                             self.coalesce_rej[4].set(self.coalesce_rej[4].get() + 1);
+                                            self.coalesce_haz[hb].set(self.coalesce_haz[hb].get() + 1);
                                             break;
                                         }
                                         if let Some(a) = accum_ra {
@@ -9564,15 +9678,30 @@ impl State {
                         }
                         let last_end = pass_ranges.last().unwrap().1;
                         if pass_ranges.len() > 1 {
+                            // Clear single-pass subpass cache token when trailing Load passes merged in.
+                            ap.pending_subpass_cache = None;
                             self.coalesced_load_passes
                                 .set(self.coalesced_load_passes.get() + (pass_ranges.len() as u64 - 1));
                         }
-                        for &(pk, pb) in &cmds[cmd_idx..=last_end] {
-                            if let Some(s) = &mut sum {
-                                self.summarize(s, pk, pb);
+                        for &(es, ee) in &elided_between {
+                            if ee < last_end {
+                                if let Some(s) = &mut sum {
+                                    for &(pk, pb) in &cmds[es..=ee] {
+                                        self.summarize(s, pk, pb);
+                                    }
+                                }
+                                self.unchanged_subpasses_elided
+                                    .set(self.unchanged_subpasses_elided.get() + 1);
                             }
-                            if track_mirrors {
-                                self.sync.record_command(&mut self.cb_access, pk, pb);
+                        }
+                        for &(ps, pe) in &pass_ranges {
+                            for &(pk, pb) in &cmds[ps..=pe] {
+                                if let Some(s) = &mut sum {
+                                    self.summarize(s, pk, pb);
+                                }
+                                if track_mirrors {
+                                    self.sync.record_command(&mut self.cb_access, pk, pb);
+                                }
                             }
                         }
                         enc.end()?;
@@ -14611,14 +14740,14 @@ mod tests {
         // Valid same-target LoadAction::Load + StoreAction::Store (both explicit dims and 0/0 default).
         let ok = build_rp_body(0x42, 1, 1, 0, 0, 804, 1748);
         let ok_default_dims = build_rp_body(0x42, 1, 1, 0, 0, 0, 0);
-        assert!(State::peek_coalescible_load_pass(&ok, 0x42, 804, 1748, 804, 1748));
-        assert!(State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 804, 1748, 804, 1748));
+        assert_eq!(State::peek_coalescible_load_pass(&ok, 0x42, 804, 1748, 804, 1748), Ok(()));
+        assert_eq!(State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 804, 1748, 804, 1748), Ok(()));
         // Reject LoadAction::Clear (2), different target, secondary color, depth, or different dims.
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&ok, 0x42, 402, 874, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 402, 874, 804, 1748));
+        assert_eq!(State::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748), Err(1));
+        assert_eq!(State::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748), Err(0));
+        assert_eq!(State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748, 804, 1748), Err(3));
+        assert_eq!(State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748, 804, 1748), Err(2));
+        assert_eq!(State::peek_coalescible_load_pass(&ok, 0x42, 402, 874, 804, 1748), Err(3));
+        assert_eq!(State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 402, 874, 804, 1748), Err(3));
     }
 }
