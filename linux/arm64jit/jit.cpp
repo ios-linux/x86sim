@@ -979,7 +979,10 @@ GuestThread::GuestThread() {
         }
         return (size_t)2;
     }();
-    c.max_side_exits = [] { const char *e = getenv("X86SIM_A64_SIDE_EXITS"); return e ? (size_t)atoi(e) : (size_t)0; }();
+    // Inv 171 (F1-P0-2): cold-deferred forward-only side exits (offset > 0, never backward loop
+    // back-edges) emit straight-line hot fallthrough with a single not-taken jCC to the deferred tail,
+    // keeping X19..X28/X1..X7 live across nil/bounds guards. Default 2; opt-out X86SIM_A64_SIDE_EXITS=0.
+    c.max_side_exits = [] { const char *e = getenv("X86SIM_A64_SIDE_EXITS"); return e ? (size_t)std::max(0, atoi(e)) : (size_t)2; }();
     // Speed 17: guarded direct links for import stubs (X86SIM_A64_STUBLINK=0: off)
     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
     // Perf 9: forward block links skip the halt check (X86SIM_A64_HALT_ALL=1: every link checks; code-shaping, debug only)
