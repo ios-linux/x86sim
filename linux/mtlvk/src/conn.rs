@@ -9800,14 +9800,15 @@ impl State {
                     continue;
                 }
                 if let Some(meta) = self.rps_meta.get(&qstate.rps_id) {
-                    if meta.skia_pixel_quad.is_some() {
-                        static SKIA_CLEAR_MISS_LOGS: AtomicU32 = AtomicU32::new(0);
+                    if meta.skia_quad.is_some() {
+                        static SKIA_CLEAR_MISS_LOGS: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
                         if SKIA_CLEAR_MISS_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
                             let mut c = Rd::new(body);
                             let (p, n_or_s, c_or_it) = (c.u32(), c.u32(), c.u32());
                             eprintln!(
                                 "mtlvk: skia_clear_miss conn{} pso={:#x} kind={} p={} a={} b={} solid={} cull={} fill={} sc={:?} load={:?}",
-                                self.id, qstate.rps_id, kind, p, n_or_s, c_or_it,
+                                self.idx, qstate.rps_id, kind, p, n_or_s, c_or_it,
                                 meta.skia_solid.is_some(), qstate.cull, qstate.fill,
                                 active_pass.scissor, pass.color_attachments[0].load_action
                             );
