@@ -367,6 +367,9 @@ struct FixedData {
     // x86Sim Inv 170 (E2): fixed-address SharedCode::invalidate_gen for RIP-relative 1-load checks
     // in PopRSBHint, EmitObjcCallSiteIC, and EmitInlineObjCMsgSend (within rel32 reach of code cache).
     alignas(64) u64 invalidate_gen = 0;
+    // x86Sim Inv 173 (H2-3b): fixed-address fast_dispatch_table.data() pointer for 7-byte RIP-relative
+    // loads in EmitInlineFastDispatch & EmitInlineObjCMsgSend (zero FastDispatchTable AOT relocs).
+    alignas(8) void* fast_dispatch_table_ptr = nullptr;
 };
 FixedData &fixed_data();
 void native_objc_configure_jit(Dynarmic::A64::UserConfig &c);  // wire inline_* into a new Jit's config

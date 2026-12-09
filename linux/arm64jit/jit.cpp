@@ -892,6 +892,7 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
             // deterministic code_cache_base() - 0x200000 address (shared-AOT & rel32 safe).
             if (reinterpret_cast<u64>(&fixed_data()) == b - 0x200000) {
                 c.external_invalidate_gen = &fixed_data().invalidate_gen;
+                c.external_fast_dispatch_table_ptr = &fixed_data().fast_dispatch_table_ptr;
             }
         }
         host_call_stubs();
