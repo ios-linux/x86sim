@@ -45,11 +45,42 @@ void boundary_init() {
     emit_stub(&g_stub_page[kMaxThunks * 2], kExitSvc);
 }
 
+// x86Sim Inv 173 (H3-2b): classify TSD sync scope once at registration (fail-closed default: Full).
+static TsdMode classify_thunk_tsd(const std::string &name) {
+    if (name.rfind("_platform_", 0) == 0 || name.rfind("_OSAtomic", 0) == 0 ||
+        name.rfind("_os_unfair_lock_", 0) == 0 ||
+        name == "_mach_absolute_time" || name == "_mach_continuous_time" ||
+        name == "_mach_approximate_time" || name == "_clock_gettime_nsec_np" ||
+        name == "_pthread_self" || name == "_pthread_equal" || name == "_mach_thread_self") {
+        return TsdMode::None;
+    }
+    static const char *const kErrnoOnly[] = {
+        "_read", "_write", "_pread", "_pwrite", "_open", "_openat", "_close", "_close_nocancel",
+        "_stat", "_stat64", "_fstat", "_fstat64", "_lstat", "_lstat64", "_fcntl", "_ioctl",
+        "_kevent", "_kevent64", "_kevent_qos", "_kqueue", "_select", "_poll",
+        "_recv", "_recvfrom", "_recvmsg", "_send", "_sendto", "_sendmsg",
+        "_socket", "_connect", "_bind", "_listen", "_accept", "_getsockopt", "_setsockopt",
+        "_mmap", "_munmap", "_mprotect", "_madvise",
+        "_clock_gettime", "_gettimeofday", "_nanosleep",
+        "_getpid", "_getppid", "_getuid", "_geteuid", "_getgid", "_getegid",
+        "_sysctl", "_sysctlbyname", "_sysctlnametomib",
+        "_getattrlist", "_getattrlistbulk", "_fgetattrlist",
+        "_access", "_faccessat", "_readlink", "_readlinkat",
+        "_ulock_wait", "_ulock_wait2", "_ulock_wake",
+        "_malloc", "_calloc", "_realloc", "_free",
+        "_malloc_size", "_malloc_good_size", "_posix_memalign",
+    };
+    for (const char *s : kErrnoOnly) {
+        if (name == s) return TsdMode::ErrnoOnly;
+    }
+    return TsdMode::Full;
+}
+
 u32 add_thunk(const std::string &name, Handler fn, const void *native, int nfixed) {
     std::lock_guard<std::mutex> lock(g_thunks_mu);
     u32 i = (u32)g_thunks.size();
     if (i >= kMaxThunks) die("too many thunks");
-    g_thunks.push_back({name, fn, native, nfixed});
+    g_thunks.push_back({name, fn, native, nfixed, classify_thunk_tsd(name)});
     emit_stub(&g_stub_page[2 * i], i);
     g_n_thunks.store(i + 1, std::memory_order_release);
     return i;

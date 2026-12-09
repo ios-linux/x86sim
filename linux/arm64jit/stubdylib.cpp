@@ -442,14 +442,14 @@ u64 stub_pthread_mutex_lock() { return g_pthread_mutex_lock_pc; }
 u64 stub_pthread_mutex_unlock() { return g_pthread_mutex_unlock_pc; }
 u64 stub_pthread_mutex_trylock() { return g_pthread_mutex_trylock_pc; }
 
-void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind) {
+void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind, u32 aux_w0) {
     if (!entry_pc || !slow_pc || kind == Dynarmic::A64::UserConfig::InlineHookKind::None) return;
     std::lock_guard g(g_inline_hook_mu);
     for (size_t i = 0; i < g_inline_hook_count; i++) {
         if (g_inline_hooks[i].entry_pc == entry_pc) return;
     }
     if (g_inline_hook_count >= kMaxInlineHooks) return;
-    g_inline_hooks[g_inline_hook_count] = {entry_pc, slow_pc, kind};
+    g_inline_hooks[g_inline_hook_count] = {entry_pc, slow_pc, kind, aux_w0};
     __atomic_store_n(&g_inline_hook_count, g_inline_hook_count + 1, __ATOMIC_RELEASE);
 }
 

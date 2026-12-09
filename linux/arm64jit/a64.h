@@ -65,6 +65,8 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     // state: both sides read and write them. Copied across at every guest<->native transition.
     void tsd_to_native() { if (native_tsd) memcpy(native_tsd + 1, tsd + 1, 9 * 8); }
     void tsd_from_native() { if (native_tsd) memcpy(tsd + 1, native_tsd + 1, 9 * 8); }
+    void tsd_errno_to_native() { if (native_tsd) native_tsd[1] = tsd[1]; }
+    void tsd_errno_from_native() { if (native_tsd) tsd[1] = native_tsd[1]; }
     bool *done = nullptr;   // the innermost call()'s completion flag; the exit stub sets it
     int depth = 0;          // nesting of call() on this thread (native -> guest -> native -> guest ...)
     u64 svc_count = 0;
@@ -149,11 +151,15 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
 
 // ---- the svc boundary -------------------------------------------------------------------------------------------
 // Guest code reaches native code through 8-byte stubs "svc #i; ret". Thunk i has a handler and a native target.
+// x86Sim Inv 173 (H3-2b): selective TSD slot 1..9 sync per thunk (fail-closed default: Full).
+enum class TsdMode : uint8_t { Full = 0, ErrnoOnly = 1, None = 2 };
+
 struct Thunk {
     std::string name;
     Handler fn;
     const void *native = nullptr;  // target of the generic handlers
     int nfixed = 0;                // variadic: number of fixed arguments
+    TsdMode tsd_mode = TsdMode::Full;
 };
 extern std::vector<Thunk> g_thunks;
 constexpr u32 kExitSvc = 0xffff;
@@ -327,7 +333,7 @@ u64 stub_platform_bzero();
 u64 stub_pthread_mutex_lock();
 u64 stub_pthread_mutex_unlock();
 u64 stub_pthread_mutex_trylock();
-void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind);
+void inline_hook_register(u64 entry_pc, u64 slow_pc, Dynarmic::A64::UserConfig::InlineHookKind kind, u32 aux_w0 = 0);
 void inline_hooks_configure_jit(Dynarmic::A64::UserConfig &c);
 void *gheap_thread_cache();  // Perf 16: this thread's gheap Cache (guest-code malloc fast paths)
 bool gheap_zeroes();
