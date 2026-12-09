@@ -149,6 +149,10 @@ pub trait World {
     fn deprioritize(&mut self, _lpid: i64) {}
     /// lowers every Linux thread of a secondary non-interactive daemon to SCHED_OTHER at `nice` (never SCHED_IDLE)
     fn deprioritize_nice(&mut self, _lpid: i64, _nice: i32) {}
+    /// lowers every Linux thread of a background `.app/` to reversible SCHED_IDLE (without irreversible setpriority)
+    fn set_sched_idle(&mut self, _lpid: i64) {}
+    /// restores every Linux thread of an app returning to foreground back to SCHED_OTHER
+    fn restore_sched_other(&mut self, _lpid: i64) {}
     /// stops all threads of a private background extraction helper (SIGSTOP) while a foreground app runs
     fn pause(&mut self, _lpid: i64) -> bool {
         false
@@ -555,6 +559,56 @@ impl World for Live {
         }
     }
 
+    fn set_sched_idle(&mut self, lpid: i64) {
+        let Ok(pid) = i32::try_from(lpid) else { return };
+        if pid <= 0 {
+            return;
+        }
+        let mut tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|&t| t > 0)
+            .collect();
+        if tids.is_empty() {
+            tids.push(pid);
+        }
+        // SAFETY: sched_param is a plain C POD struct with sched_priority = 0 for SCHED_IDLE.
+        let param: libc::sched_param = unsafe { std::mem::zeroed() };
+        for tid in tids {
+            // SAFETY: switching SCHED_OTHER -> SCHED_IDLE requires no privileges on Linux and is reversible.
+            unsafe {
+                libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+            }
+        }
+    }
+
+    fn restore_sched_other(&mut self, lpid: i64) {
+        let Ok(pid) = i32::try_from(lpid) else { return };
+        if pid <= 0 {
+            return;
+        }
+        let mut tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|&t| t > 0)
+            .collect();
+        if tids.is_empty() {
+            tids.push(pid);
+        }
+        // SAFETY: sched_param is a plain C POD struct with sched_priority = 0 for SCHED_OTHER.
+        let param: libc::sched_param = unsafe { std::mem::zeroed() };
+        for tid in tids {
+            // SAFETY: switching SCHED_IDLE -> SCHED_OTHER requires no privileges on Linux.
+            unsafe {
+                libc::sched_setscheduler(tid, libc::SCHED_OTHER, &param);
+            }
+        }
+    }
+
     fn pause(&mut self, lpid: i64) -> bool {
         // SAFETY: kill(2) has no memory preconditions
         i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGSTOP) } == 0)
@@ -595,6 +649,7 @@ pub struct Jetsam {
     seen: HashMap<Key, Seen>,
     deprioritized: HashSet<Key>,
     soft_deprioritized: HashSet<Key>,
+    bg_app_idle: HashSet<Key>,
     paused: HashSet<Key>,
 }
 
@@ -926,6 +981,7 @@ impl Jetsam {
         self.seen.retain(|k, _| live.contains(k));
         self.deprioritized.retain(|k| live.contains(k));
         self.soft_deprioritized.retain(|k| live.contains(k));
+        self.bg_app_idle.retain(|k| live.contains(k));
         self.paused.retain(|k| live.contains(k));
         let mut rows = vec![];
         for (dpid, p) in procs {
@@ -1039,9 +1095,25 @@ impl Jetsam {
         }
         // HOT's long grace is for app opens: not at an untouched home screen
         let warm = now - inp.max(self.start) < self.cfg.k("IDLE_HOT");
+        // Inv 174 (J5): while a foreground app owns the display, demote confirmed non-frontmost
+        // background `.app/` processes to reversible SCHED_IDLE (restoring SCHED_OTHER immediately
+        // if the app returns to foreground or no foreground app is active).
+        let bg_app_keys: HashSet<Key> = apps.iter().map(|&(_, _, i)| rows[i].key).collect();
         let host_apps = app_rows.iter().any(|&i| !has_any(&rows[i].exe, UISVC));
         let keep_passkit = self.cfg.enable_passkit || fg_passkit;
         for r in &rows {
+            if self.cfg.bg_cpu && !status && !testing {
+                if fg_app
+                    && bg_app_keys.contains(&r.key)
+                    && !INTERACTIVE_CRITICAL.contains(&name_of(&r.exe))
+                {
+                    if self.bg_app_idle.insert(r.key) || !r.idle {
+                        w.set_sched_idle(r.lpid);
+                    }
+                } else if self.bg_app_idle.remove(&r.key) {
+                    w.restore_sched_other(r.lpid);
+                }
+            }
             if self.cfg.bg_pause && !status {
                 let pause_now = fg_app && self.cfg.should_pause_daemon(&r.exe, keep_passkit);
                 if pause_now {
