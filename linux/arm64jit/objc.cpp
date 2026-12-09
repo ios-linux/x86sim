@@ -267,7 +267,8 @@ void native_objc_prepare(const std::string &cache_path) {
             enum Kind {
                 RetainX, ReleaseX, Retain0, Release0,
                 AutoRV, ClaimRV, RetAutoRV,
-                Autorelease, OptClass, OptIsKindOfClass, OptSelf
+                Autorelease, OptClass, OptIsKindOfClass, OptSelf,
+                LoadWeakRetained, GetAssociatedObject
             } kind;
             int reg;
             u64 addr;
@@ -300,6 +301,10 @@ void native_objc_prepare(const std::string &cache_path) {
                 cands.push_back({Cand::OptIsKindOfClass, 0, a, "_objc_opt_isKindOfClass"});
             } else if (objc_names[i] == "_objc_opt_self") {
                 cands.push_back({Cand::OptSelf, 0, a, "_objc_opt_self"});
+            } else if (objc_names[i] == "_objc_loadWeakRetained") {
+                cands.push_back({Cand::LoadWeakRetained, 0, a, "_objc_loadWeakRetained"});
+            } else if (objc_names[i] == "_objc_getAssociatedObject") {
+                cands.push_back({Cand::GetAssociatedObject, 0, a, "_objc_getAssociatedObject"});
             }
         }
         std::vector<u64> req;
@@ -386,6 +391,25 @@ void native_objc_prepare(const std::string &cache_path) {
                     w[6] == 0xd65f03c0u;
                 if (opt_self_ok) {
                     inline_hook_register(c.addr, c.addr + 28, Dynarmic::A64::UserConfig::InlineHookKind::ObjcOptSelf);
+                    g_arc_armed_opt++;
+                }
+            } else if (c.kind == Cand::LoadWeakRetained) {
+                // Inv 167: iOS 27.2 _objc_loadWeakRetained prologue:
+                // w[0]=sub sp,sp,#0x60; w[7]=ldr x19,[x0]; w[8]=cmp x19,#1; w[9]=b.lt return_obj
+                const bool load_weak_ok =
+                    w[0] == 0xd10183ffu && w[7] == 0xf9400013u && w[8] == 0xf100067fu &&
+                    (w[9] & 0xff00001fu) == 0x5400000bu;
+                if (load_weak_ok) {
+                    inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcLoadWeakRetained);
+                    g_arc_armed_opt++;
+                }
+            } else if (c.kind == Cand::GetAssociatedObject) {
+                // Inv 167: iOS 27.2 _objc_getAssociatedObject nil-receiver fast path (fail-closed:
+                // never reads isa.has_assoc lock-free). w[0]=sub sp,sp,#0x30; w[4]=mov x19,x1; w[5]=mov x20,x0
+                const bool get_assoc_ok =
+                    w[0] == 0xd100c3ffu && w[4] == 0xaa0103f3u && w[5] == 0xaa0003f4u;
+                if (get_assoc_ok) {
+                    inline_hook_register(c.addr, c.addr + 4, Dynarmic::A64::UserConfig::InlineHookKind::ObjcGetAssociatedObject);
                     g_arc_armed_opt++;
                 }
             }
