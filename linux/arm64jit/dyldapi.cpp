@@ -297,7 +297,8 @@ struct MainSdkCache {
 };
 
 MainSdkCache g_main_sdk{};
-std::once_flag g_main_sdk_once;
+std::mutex g_main_sdk_mu;
+std::atomic<bool> g_main_sdk_resolved{false};
 u64 g_dyld_main_sdk_packed = 0;
 
 void publish_main_sdk_packed(const MainSdkCache &sdk) {
@@ -308,22 +309,28 @@ void publish_main_sdk_packed(const MainSdkCache &sdk) {
 }
 
 const MainSdkCache &main_sdk_info() {
-    std::call_once(g_main_sdk_once, [] {
-        u64 gen = 0, arr_ptr = 0, main_mh = 0, dyld_mh = 0;
-        u32 count = 0;
-        a64_raw_image_entries(gen, count, arr_ptr, main_mh, dyld_mh);
-        if (!main_mh) return;
-        auto meta = parse_image_meta(main_mh);
-        if (!meta || meta->build_ver_count != 1 || meta->build_sdk == 0) return;
-        // Restrict fast-path to single-platform simulator executables (7/8/9/12).
-        const u32 p = meta->build_platform;
-        if (p != 7 && p != 8 && p != 9 && p != 12) return;
-        g_main_sdk.platform = p;
-        g_main_sdk.base_platform = known_base_platform(p);
-        g_main_sdk.sdk = meta->build_sdk;
-        g_main_sdk.valid = (g_main_sdk.base_platform != 0);
-        publish_main_sdk_packed(g_main_sdk);
-    });
+    if (!g_main_sdk_resolved.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> l(g_main_sdk_mu);
+        if (!g_main_sdk_resolved.load(std::memory_order_relaxed)) {
+            u64 gen = 0, arr_ptr = 0, main_mh = 0, dyld_mh = 0;
+            u32 count = 0;
+            a64_raw_image_entries(gen, count, arr_ptr, main_mh, dyld_mh);
+            if (!main_mh) return g_main_sdk;  // retry once dyld_sim registers main_mh
+            auto meta = parse_image_meta(main_mh);
+            if (meta && meta->build_ver_count == 1 && meta->build_sdk != 0) {
+                // Restrict fast-path to single-platform simulator executables (7/8/9/12).
+                const u32 p = meta->build_platform;
+                if (p == 7 || p == 8 || p == 9 || p == 12) {
+                    g_main_sdk.platform = p;
+                    g_main_sdk.base_platform = known_base_platform(p);
+                    g_main_sdk.sdk = meta->build_sdk;
+                    g_main_sdk.valid = (g_main_sdk.base_platform != 0);
+                    publish_main_sdk_packed(g_main_sdk);
+                }
+            }
+            g_main_sdk_resolved.store(true, std::memory_order_release);
+        }
+    }
     return g_main_sdk;
 }
 
