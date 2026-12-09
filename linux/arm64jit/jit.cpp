@@ -888,6 +888,11 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
             Dynarmic::A64::Jit::SetCodeCacheAddress(b);
             if (const u64 ov = code_cache_overflow_mb()) Dynarmic::A64::Jit::SetCodeCacheOverflow(b - (8ull << 20), (size_t)ov << 20);
             Dynarmic::A64::Jit::SetNoticeHook([](const char *line) { logf("%s", line); });
+            // Inv 170 (E2): enable RIP-relative invalidate_gen only when FixedData landed at its
+            // deterministic code_cache_base() - 0x200000 address (shared-AOT & rel32 safe).
+            if (reinterpret_cast<u64>(&fixed_data()) == b - 0x200000) {
+                c.external_invalidate_gen = &fixed_data().invalidate_gen;
+            }
         }
         host_call_stubs();
         auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);

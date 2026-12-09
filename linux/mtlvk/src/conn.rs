@@ -9361,23 +9361,61 @@ impl State {
     /// `try_decode_1to1_blit` (`quad_blit` / `quad_hole_blit`, which closes the active Vulkan RP
     /// and switches `load_action` to `LoadAction::Load`).
     ///
-    /// Inv 168: intentionally does NOT filter by `self.tex_alpha_state(cur_s1_tex3)` because
-    /// coalescing runs BEFORE `finalize_active_pass(&mut active_pass)` updates the prior pass's
-    /// alpha state (stale `NonOpaque` caused 8.6K `quad_hole_blits_bypassed` to slip past
-    /// `head_blit` and lose 8.35 Gpx of `scoped_ra_saved_mpx` on 2x).
-    fn pass_slice_has_blit_candidate(&self, cmds: &[(u32, &[u8])], start: usize, end: usize) -> bool {
-        let mut cur_eligible = false;
+    /// Inv 170 (E3-A): caller finalizes the preceding `active_pass` BEFORE invoking coalescing, so
+    /// `self.tex_alpha_state(cur_s1_tex3)` is 100% up-to-date. Filtering out `NonOpaque`
+    /// `PremulSrcOver` overlays when neither `dst_is_clear_zero` nor `allow_cpu_premul` applies
+    /// restores ~4,000–5,500 coalesced Load passes on 2x while preserving 100% of `scoped_ra`.
+    fn pass_slice_has_blit_candidate(
+        &self,
+        cmds: &[(u32, &[u8])],
+        start: usize,
+        end: usize,
+        dst_is_clear_zero: bool,
+        allow_cpu_premul: bool,
+    ) -> bool {
+        let mut cur_meta: Option<(RpsBlendKind, bool)> = None;
+        let mut cur_s1_tex3: u64 = 0;
         for &(kind, body) in &cmds[start + 1..end] {
             match kind {
                 C_RE_PIPELINE => {
                     let mut c = Rd::new(body);
                     let rps_id = c.u64();
-                    cur_eligible = !c.short
-                        && self.rps_meta.get(&rps_id).is_some_and(|m| {
-                            m.quad_kind == QuadFastKind::TimgXcIsrc && m.blend != RpsBlendKind::Other
-                        });
+                    cur_meta = if !c.short {
+                        self.rps_meta.get(&rps_id).and_then(|m| {
+                            (m.quad_kind == QuadFastKind::TimgXcIsrc && m.blend != RpsBlendKind::Other)
+                                .then_some((m.blend, m.opaque_only_sample))
+                        })
+                    } else {
+                        None
+                    };
                 }
-                C_RE_DRAW_INDEXED if cur_eligible => return true,
+                C_RE_TEXTURE => {
+                    let mut c = Rd::new(body);
+                    let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if !c.short && stage == 1 && index == 3 {
+                        cur_s1_tex3 = tid;
+                    }
+                }
+                C_RE_DRAW_INDEXED => {
+                    if let Some((blend, opaque_only_sample)) = cur_meta {
+                        let src_alpha = self.tex_alpha_state(cur_s1_tex3);
+                        let can_blit = match blend {
+                            RpsBlendKind::OpaqueOverwrite => {
+                                !opaque_only_sample || src_alpha == TexAlphaState::Opaque
+                            }
+                            RpsBlendKind::PremulSrcOver => {
+                                matches!(
+                                    src_alpha,
+                                    TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..)
+                                ) || (!opaque_only_sample && (dst_is_clear_zero || allow_cpu_premul))
+                            }
+                            RpsBlendKind::Other => false,
+                        };
+                        if can_blit {
+                            return true;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -10086,6 +10124,10 @@ impl State {
                 }
                 if KNOBS.quad_blit_bypass && !render_debug && !KNOBS.quad_diag && self.is_quad_fast_pass(&pass, &ap) {
                     if let Some(first_end) = find_render_pass_end(&cmds, cmd_idx) {
+                        // Inv 170 (E3-A): finalize the preceding pass BEFORE coalescing lookahead
+                        // so `tex_alpha_state` and `tex_gen_state` reflect the just-finished pass.
+                        enc.end()?;
+                        self.finalize_active_pass(&mut active_pass);
                         let mut pass_ranges = vec![(cmd_idx, first_end)];
                         let mut elided_between: Vec<(usize, usize)> = Vec::new();
                         if KNOBS.coalesce_load_passes {
@@ -10133,9 +10175,23 @@ impl State {
                                     // bypassing `rect_union_within_budget` for Pass 1..N (losing 9.35 Gpx
                                     // of scoped_ra on 2x!). Letting Pass 1 become the next chain head
                                     // preserves full budget-checked coalescing across Pass 1..N.
+                                    let head_dst_clear_zero =
+                                        pass.color_attachments[0].load_action == LoadAction::Clear;
+                                    let head_allow_cpu_premul = self.is_cpu
+                                        && KNOBS.cpu_premul_blit
+                                        && !cb_has_gpu_work
+                                        && !cb_has_unsignaled_wait
+                                        && !head_dst_clear_zero
+                                        && self.in_flight_gpu_cbs.load(std::sync::atomic::Ordering::Acquire) == 0;
                                     let head_splits_unbounded = KNOBS.scoped_render_area
                                         && Self::render_area_can_reach_blit_min_px(accum_ra, 16_384)
-                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end);
+                                        && self.pass_slice_has_blit_candidate(
+                                            &cmds,
+                                            cmd_idx,
+                                            first_end,
+                                            head_dst_clear_zero,
+                                            head_allow_cpu_premul,
+                                        );
                                     let mut chain_has_draws = head_has_draws;
                                     let mut next_idx = first_end + 1;
                                     if head_splits_unbounded {
@@ -10239,14 +10295,22 @@ impl State {
                                                 ap.pass_h,
                                                 &cb_gpu_written_bufs,
                                             );
+                                            let next_allow_cpu_premul =
+                                                !chain_has_draws && head_allow_cpu_premul;
                                             let min_blit_px: u64 =
-                                                if chain_has_draws || !KNOBS.cpu_premul_blit {
-                                                    65_536
-                                                } else {
+                                                if next_allow_cpu_premul {
                                                     16_384
+                                                } else {
+                                                    65_536
                                                 };
                                             if Self::render_area_can_reach_blit_min_px(next_ra, min_blit_px)
-                                                && self.pass_slice_has_blit_candidate(&cmds, next_idx, next_end)
+                                                && self.pass_slice_has_blit_candidate(
+                                                    &cmds,
+                                                    next_idx,
+                                                    next_end,
+                                                    false,
+                                                    next_allow_cpu_premul,
+                                                )
                                             {
                                                 self.coalesce_rej[7].set(self.coalesce_rej[7].get() + 1);
                                                 break;
@@ -10305,8 +10369,6 @@ impl State {
                                 }
                             }
                         }
-                        enc.end()?;
-                        self.finalize_active_pass(&mut active_pass);
                         active_pass = ap;
                         self.execute_quad_fast_pass(
                             &cb,
