@@ -8839,61 +8839,23 @@ impl State {
     /// `try_decode_1to1_blit` (`quad_blit` / `quad_hole_blit`, which closes the active Vulkan RP
     /// and switches `load_action` to `LoadAction::Load`).
     ///
-    /// Inv 166: filters out `C_RE_DRAW`, `RpsBlendKind::Other`, and `NonOpaque` `PremulSrcOver`
-    /// draws when `!allow_non_opaque_premul` (as well as `opaque_only_sample` over `NonOpaque`),
-    /// preventing tiny/translucent `TimgXcIsrc` overlays from spuriously aborting coalescing.
-    fn pass_slice_has_blit_candidate(
-        &self,
-        cmds: &[(u32, &[u8])],
-        start: usize,
-        end: usize,
-        allow_non_opaque_premul: bool,
-    ) -> bool {
-        let mut cur_meta: Option<&RpsMeta> = None;
-        let mut cur_s1_tex3: u64 = 0;
+    /// Inv 168: intentionally does NOT filter by `self.tex_alpha_state(cur_s1_tex3)` because
+    /// coalescing runs BEFORE `finalize_active_pass(&mut active_pass)` updates the prior pass's
+    /// alpha state (stale `NonOpaque` caused 8.6K `quad_hole_blits_bypassed` to slip past
+    /// `head_blit` and lose 8.35 Gpx of `scoped_ra_saved_mpx` on 2x).
+    fn pass_slice_has_blit_candidate(&self, cmds: &[(u32, &[u8])], start: usize, end: usize) -> bool {
+        let mut cur_eligible = false;
         for &(kind, body) in &cmds[start + 1..end] {
             match kind {
                 C_RE_PIPELINE => {
                     let mut c = Rd::new(body);
                     let rps_id = c.u64();
-                    cur_meta = if c.short {
-                        None
-                    } else {
-                        self.rps_meta
-                            .get(&rps_id)
-                            .filter(|m| m.quad_kind == QuadFastKind::TimgXcIsrc && m.blend != RpsBlendKind::Other)
-                    };
+                    cur_eligible = !c.short
+                        && self.rps_meta.get(&rps_id).is_some_and(|m| {
+                            m.quad_kind == QuadFastKind::TimgXcIsrc && m.blend != RpsBlendKind::Other
+                        });
                 }
-                C_RE_TEXTURE => {
-                    let mut c = Rd::new(body);
-                    let (tid, stage, index) = (c.u64(), c.u32(), c.u32());
-                    if !c.short && stage == 1 && index == 3 {
-                        cur_s1_tex3 = tid;
-                    }
-                }
-                C_RE_DRAW_INDEXED => {
-                    let Some(meta) = cur_meta else {
-                        continue;
-                    };
-                    if cur_s1_tex3 == 0 {
-                        continue;
-                    }
-                    let src_alpha = self.tex_alpha_state(cur_s1_tex3);
-                    let src_opaque_or_hole =
-                        matches!(src_alpha, TexAlphaState::Opaque | TexAlphaState::OpaqueWithHole(..));
-                    let eligible = if meta.opaque_only_sample {
-                        src_opaque_or_hole
-                    } else {
-                        match meta.blend {
-                            RpsBlendKind::OpaqueOverwrite => true,
-                            RpsBlendKind::PremulSrcOver => allow_non_opaque_premul || src_opaque_or_hole,
-                            RpsBlendKind::Other => false,
-                        }
-                    };
-                    if eligible {
-                        return true;
-                    }
-                }
+                C_RE_DRAW_INDEXED if cur_eligible => return true,
                 _ => {}
             }
         }
@@ -9649,8 +9611,8 @@ impl State {
                                     // of scoped_ra on 2x!). Letting Pass 1 become the next chain head
                                     // preserves full budget-checked coalescing across Pass 1..N.
                                     let head_splits_unbounded = KNOBS.scoped_render_area
-                                        && accum_ra.is_none()
-                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end, true);
+                                        && Self::render_area_can_reach_blit_min_px(accum_ra, 16_384)
+                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end);
                                     let mut chain_has_draws = head_has_draws;
                                     let mut next_idx = first_end + 1;
                                     if head_splits_unbounded {
@@ -9760,15 +9722,8 @@ impl State {
                                                 } else {
                                                     16_384
                                                 };
-                                            let allow_non_opaque_premul =
-                                                !chain_has_draws && KNOBS.cpu_premul_blit;
                                             if Self::render_area_can_reach_blit_min_px(next_ra, min_blit_px)
-                                                && self.pass_slice_has_blit_candidate(
-                                                    &cmds,
-                                                    next_idx,
-                                                    next_end,
-                                                    allow_non_opaque_premul,
-                                                )
+                                                && self.pass_slice_has_blit_candidate(&cmds, next_idx, next_end)
                                             {
                                                 self.coalesce_rej[7].set(self.coalesce_rej[7].get() + 1);
                                                 break;
