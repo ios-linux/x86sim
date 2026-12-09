@@ -298,6 +298,14 @@ struct MainSdkCache {
 
 MainSdkCache g_main_sdk{};
 std::once_flag g_main_sdk_once;
+u64 g_dyld_main_sdk_packed = 0;
+
+void publish_main_sdk_packed(const MainSdkCache &sdk) {
+    if (mode() == 1 && sdk.valid) {
+        const u64 packed = ((u64)sdk.sdk << 32) | (u64)sdk.base_platform;
+        __atomic_store_n(&g_dyld_main_sdk_packed, packed, __ATOMIC_RELEASE);
+    }
+}
 
 const MainSdkCache &main_sdk_info() {
     std::call_once(g_main_sdk_once, [] {
@@ -314,6 +322,7 @@ const MainSdkCache &main_sdk_info() {
         g_main_sdk.base_platform = known_base_platform(p);
         g_main_sdk.sdk = meta->build_sdk;
         g_main_sdk.valid = (g_main_sdk.base_platform != 0);
+        publish_main_sdk_packed(g_main_sdk);
     });
     return g_main_sdk;
 }
@@ -421,6 +430,10 @@ struct DyldUnwindSections {
 
 }  // namespace
 
+const u64 *dyldapi_main_sdk_ptr() {
+    return &g_dyld_main_sdk_packed;
+}
+
 void dyldapi_prepare(const std::string &cache_path) {
     if (mode() == 0) return;
     for (const char *img : {"/usr/lib/system/libdyld.dylib", "/usr/lib/system/libmacho.dylib"}) {
@@ -433,12 +446,25 @@ void dyldapi_prepare(const std::string &cache_path) {
             }
         }
     }
+    // Inv 165: arm zero-SVC inline x86-64 hook for _dyld_program_sdk_at_least in native mode (1),
+    // verifying its entry word from the shared cache so fallback_exec is safe even before dyldapi_install.
+    if (mode() == 1 && g_entry[kProgSdkAtLeast]) {
+        std::vector<u32> ew;
+        std::vector<uint8_t> eok;
+        cache_read_words(cache_path, {g_entry[kProgSdkAtLeast]}, 1, ew, eok);
+        if (!eok.empty() && eok[0] && can_emulate(ew[0])) {
+            g_orig[kProgSdkAtLeast] = ew[0];
+            inline_hook_register(g_entry[kProgSdkAtLeast], kDyldApiProgSdkAtLeastSvc,
+                                 Dynarmic::A64::UserConfig::InlineHookKind::DyldProgSdkAtLeast);
+        }
+    }
 }
 
 void dyldapi_install(GuestThread &t) {
     if (mode() == 0) return;
     static std::once_flag once;
     std::call_once(once, [&] {
+        (void)main_sdk_info();
         int armed = 0;
         for (int k = 0; k < kNumSlots; k++) {
             u64 a = g_entry[k];
@@ -560,6 +586,10 @@ void dyldapi_step(GuestThread &t, u32 swi) {
     }
 
     if (!handled) {
+        if (g_orig[slot] == 0 && g_entry[slot]) {
+            u32 w = 0;
+            if (safe_read(g_entry[slot], &w, 4)) g_orig[slot] = w;
+        }
         fallback_exec(t, slot);
         return;
     }

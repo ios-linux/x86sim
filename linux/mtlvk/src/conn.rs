@@ -8833,8 +8833,31 @@ impl State {
         None
     }
 
+    /// Returns true if any draw in `cmds[start + 1..end]` uses a `QuadFastKind::TimgXcIsrc`
+    /// PSO (eligible for `quad_blit` / `quad_hole_blit`, which closes the active Vulkan RP and
+    /// switches `load_action` to `LoadAction::Load`).
+    fn pass_slice_has_blit_candidate(&self, cmds: &[(u32, &[u8])], start: usize, end: usize) -> bool {
+        let mut cur_timg = false;
+        for &(kind, body) in &cmds[start + 1..end] {
+            match kind {
+                C_RE_PIPELINE => {
+                    let mut c = Rd::new(body);
+                    let rps_id = c.u64();
+                    cur_timg = !c.short
+                        && self
+                            .rps_meta
+                            .get(&rps_id)
+                            .is_some_and(|m| m.quad_kind == QuadFastKind::TimgXcIsrc);
+                }
+                C_RE_DRAW | C_RE_DRAW_INDEXED if cur_timg => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Bounding union of two `[x, y, w, h]` rects, returning `Some(union)` iff coalescing does not
-    /// inflate rasterized area past `1.25x` the sum of individual areas (plus a 128x128 slack)
+    /// inflate rasterized area past `1.125x` the sum of individual areas (plus an 8 Kpx slack)
     /// — preventing merging tiny distant strips into a full-screen render area.
     fn rect_union_within_budget(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
         let ax1 = a[0].saturating_add(a[2]);
@@ -8851,7 +8874,7 @@ impl State {
         let sum_px = (a[2] as u64)
             .saturating_mul(a[3] as u64)
             .saturating_add((b[2] as u64).saturating_mul(b[3] as u64));
-        if u_px <= sum_px.saturating_add(sum_px / 4).saturating_add(16_384) {
+        if u_px <= sum_px.saturating_add(sum_px / 8).saturating_add(8_192) {
             Some([ux0, uy0, uw, uh])
         } else {
             None
@@ -9564,11 +9587,26 @@ impl State {
                                         } else {
                                             None
                                         };
+                                    // Inv 165: if Pass 0 is a Clear or unbounded Load pass that may
+                                    // split via quad_blit / quad_hole_blit (closing `enc` and switching
+                                    // load_action to Load), do NOT coalesce trailing passes onto Pass 0:
+                                    // it saves 0 RPs across the blit and previously left `accum_ra=None`,
+                                    // bypassing `rect_union_within_budget` for Pass 1..N (losing 9.35 Gpx
+                                    // of scoped_ra on 2x!). Letting Pass 1 become the next chain head
+                                    // preserves full budget-checked coalescing across Pass 1..N.
+                                    let head_splits_unbounded = KNOBS.scoped_render_area
+                                        && accum_ra.is_none()
+                                        && self.pass_slice_has_blit_candidate(&cmds, cmd_idx, first_end);
                                     let mut next_idx = first_end + 1;
-                                    if next_idx >= cmds.len() || cmds[next_idx].0 != C_RENDER_PASS {
+                                    if head_splits_unbounded {
+                                        self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                    } else if next_idx >= cmds.len() || cmds[next_idx].0 != C_RENDER_PASS {
                                         self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
                                     }
-                                    while next_idx < cmds.len() && cmds[next_idx].0 == C_RENDER_PASS {
+                                    while !head_splits_unbounded
+                                        && next_idx < cmds.len()
+                                        && cmds[next_idx].0 == C_RENDER_PASS
+                                    {
                                         let Some(next_end) = find_render_pass_end(&cmds, next_idx) else {
                                             self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
                                             break;
@@ -9645,28 +9683,38 @@ impl State {
                                             self.coalesce_haz[hb].set(self.coalesce_haz[hb].get() + 1);
                                             break;
                                         }
-                                        if let Some(a) = accum_ra {
-                                            if has_remaining_draws(&cmds, next_idx + 1, next_end) {
-                                                if let Some(b) = self.compute_load_render_area(
-                                                    &PassQuadState::default(),
-                                                    &cmds,
-                                                    next_idx + 1,
-                                                    next_end,
-                                                    ap.pass_w,
-                                                    ap.pass_h,
-                                                    &cb_gpu_written_bufs,
-                                                ) {
-                                                    if a[2] == 0 || a[3] == 0 {
-                                                        accum_ra = Some(b);
-                                                    } else if let Some(u) = Self::rect_union_within_budget(a, b) {
-                                                        accum_ra = Some(u);
+                                        if KNOBS.scoped_render_area {
+                                            // Inv 165: stop coalescing before any trailing pass with a
+                                            // blit-bypass candidate (its blit closes `enc` anyway and its
+                                            // pre-bypass quad would inflate `compute_coalesced_load_render_area`).
+                                            if self.pass_slice_has_blit_candidate(&cmds, next_idx, next_end) {
+                                                self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                                break;
+                                            }
+                                            if let Some(a) = accum_ra {
+                                                if has_remaining_draws(&cmds, next_idx + 1, next_end) {
+                                                    if let Some(b) = self.compute_load_render_area(
+                                                        &PassQuadState::default(),
+                                                        &cmds,
+                                                        next_idx + 1,
+                                                        next_end,
+                                                        ap.pass_w,
+                                                        ap.pass_h,
+                                                        &cb_gpu_written_bufs,
+                                                    ) {
+                                                        if a[2] == 0 || a[3] == 0 {
+                                                            accum_ra = Some(b);
+                                                        } else if let Some(u) = Self::rect_union_within_budget(a, b) {
+                                                            accum_ra = Some(u);
+                                                        } else {
+                                                            self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                                            break;
+                                                        }
                                                     } else {
-                                                        self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
-                                                        break;
+                                                        // Next pass is truly unbounded non-blit full-screen:
+                                                        // coalescing saves 1 RP with <= pixels.
+                                                        accum_ra = None;
                                                     }
-                                                } else {
-                                                    // Next pass is unbounded full-screen: coalescing saves 1 RP with <= pixels.
-                                                    accum_ra = None;
                                                 }
                                             }
                                         }
@@ -14707,6 +14755,11 @@ mod tests {
         // Tiny distant strips (status bar at top + home indicator at bottom) do NOT coalesce into full screen.
         assert_eq!(
             State::rect_union_within_budget([0, 0, 804, 40], [250, 1700, 300, 20]),
+            None
+        );
+        // Tightened Inv 165 budget (1.125x + 8 Kpx): two 200x200 tiles separated by 100px (union 500x200=100k > 1.125*80k+8k=98k) reject.
+        assert_eq!(
+            State::rect_union_within_budget([0, 0, 200, 200], [300, 0, 200, 200]),
             None
         );
 

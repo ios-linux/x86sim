@@ -118,6 +118,18 @@ static const uint32_t kPthreadEqual[] = {
 static const uint32_t kMachTimebaseInfo[] = {
     0xb4000080u, 0x52800fa8u, 0x52800069u, 0x29002408u, 0x52800000u, 0xd65f03c0u,
 };
+// Inv 165: _mach_msg_priority_encode(override_qos, qos, relpri): branchless 15-insn guest stub
+// matching Darling XNU osfmk/mach/message.h:235-280 (MACH_MSG_QOS_LAST = 6) 1:1 with zero CallSVC.
+//   and w8, w0, #0xff; and w9, w1, #0xff; sub w10, w9, #1; cmp w10, #5;
+//   sub w11, w2, #1; and w11, w11, #0xff; lsl w12, w9, #16; orr w12, w12, w11, lsl #8;
+//   csel w0, w12, wzr, ls; sub w10, w8, #1; cmp w10, #5; lsl w11, w8, #20;
+//   csel w11, w11, wzr, ls; orr w0, w0, w11; ret
+static const uint32_t kMachMsgPriorityEncode[] = {
+    0x12001c08u, 0x12001c29u, 0x5100052au, 0x7100155fu,
+    0x5100044bu, 0x12001d6bu, 0x53103d2cu, 0x2a0b218cu,
+    0x1a9f9180u, 0x5100050au, 0x7100155fu, 0x530c2d0bu,
+    0x1a9f916bu, 0x2a0b0000u, 0xd65f03c0u,
+};
 // PR #79: 3-word [nop, svc #0, ret] stubs for inline x86-64 pthread_mutex fast paths in dynarmic.
 // dynarmic covers [entry, entry+3] and falls back untouched to entry+4 (`svc #slow; ret`).
 static const uint32_t kPthreadMutexStub[] = {0xd503201fu, 0xd4000001u, 0xd65f03c0u};
@@ -151,6 +163,7 @@ static const GuestFn kFns[] = {
     {"_pthread_equal", kPthreadEqual, sizeof kPthreadEqual / 4},
     {"_mach_timebase_info", kMachTimebaseInfo, sizeof kMachTimebaseInfo / 4},
     {"_mach_timebase_info_trap", kMachTimebaseInfo, sizeof kMachTimebaseInfo / 4},
+    {"_mach_msg_priority_encode", kMachMsgPriorityEncode, sizeof kMachMsgPriorityEncode / 4},
     {"_pthread_mutex_lock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_unlock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
     {"_pthread_mutex_trylock", kPthreadMutexStub, sizeof kPthreadMutexStub / 4},
