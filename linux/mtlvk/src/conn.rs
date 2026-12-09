@@ -1129,8 +1129,15 @@ enum SkiaColorFormat {
     Float4,
 }
 
-/// Compiler-proven Skia solid-color pixel-space quad layout (e.g. Skia `FillRectOp` draw-#0
-/// full-target background clear), verified via `PipelineInterface` + `verify_fixed_lpf_spirv_solid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkiaScalarFormat {
+    Float,
+    Half,
+    UCharNormalized,
+}
+
+/// Compiler-proven Skia solid-color pixel-space quad layout (e.g. Skia `FillRectOp` / `GrQuadPerEdgeAA`
+/// draw-#0 full-target background clear), verified via `PipelineInterface` + `verify_skia_solid_spirv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SkiaSolidLayout {
     vb_slot: u8,
@@ -1138,6 +1145,7 @@ struct SkiaSolidLayout {
     pos_offset: u32,
     color_offset: u32,
     color_format: SkiaColorFormat,
+    cov_attr: Option<(u32, SkiaScalarFormat)>,
 }
 
 /// Compiler-proven live byte window of QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B),
@@ -1664,10 +1672,10 @@ fn classify_skia_pixel_quad(desc: &RenderPipelineDescriptor) -> Result<SkiaPixel
     Ok(sq)
 }
 
-/// Investigation 169 (`C-P2-1`): static `PipelineInterface` + SPIR-V SSA verifier for Skia solid
-/// pixel-space quad PSOs (`Float2` pos + constant color attr, `sk_RTAdjust` at vertex `Buffer[0]`,
-/// zero fragment textures/samplers/buffers). Allows folding draw #0 full-target opaque solid fills
-/// directly into `LoadAction::Clear`.
+/// Investigation 169/172 (`C-P2-1` / `H1-A`): static `PipelineInterface` + SPIR-V SSA verifier
+/// for Skia solid pixel-space quad PSOs (`Float2` pos + color attr + optional AA coverage attr,
+/// `sk_RTAdjust` at vertex `Buffer[0]`, zero fragment textures/samplers/buffers). Allows folding
+/// draw #0 full-target opaque solid/AA fills directly into `LoadAction::Clear`.
 fn verify_skia_solid_quad_rps(
     desc: &RenderPipelineDescriptor,
     translator: &metal2vulkan::device::Device,
@@ -1686,8 +1694,8 @@ fn verify_skia_solid_quad_rps(
         .filter(|(_, a)| a.format != VertexFormat::Invalid)
         .map(|(&idx, a)| (idx, a))
         .collect();
-    if active_attrs.len() != 2 {
-        return Err(format!("expected 2 active attrs, got {}", active_attrs.len()));
+    if !(2..=4).contains(&active_attrs.len()) {
+        return Err(format!("expected 2..=4 active attrs, got {}", active_attrs.len()));
     }
     let Some(layout) = vd.layouts.get(&(sq.vb_slot as u32)) else {
         return Err(format!("missing layout[{}]", sq.vb_slot));
@@ -1696,44 +1704,6 @@ fn verify_skia_solid_quad_rps(
         return Err(format!(
             "invalid layout[{}] step={:?} rate={}",
             sq.vb_slot, layout.step_function, layout.step_rate
-        ));
-    }
-    let Some((_, color_attr)) = active_attrs.iter().find(|(idx, _)| *idx != 0) else {
-        return Err("missing color attribute".into());
-    };
-    if color_attr.buffer_index != sq.vb_slot as u32 {
-        return Err(format!(
-            "color attr buf {} != vb_slot {}",
-            color_attr.buffer_index, sq.vb_slot
-        ));
-    }
-    let (color_format, color_bytes, vk_color_fmt) = match color_attr.format {
-        VertexFormat::UChar4Normalized => (
-            SkiaColorFormat::UChar4Normalized,
-            4u32,
-            metal2vulkan::vk::Format::R8G8B8A8_UNORM,
-        ),
-        VertexFormat::UChar4NormalizedBGRA => (
-            SkiaColorFormat::UChar4NormalizedBGRA,
-            4u32,
-            metal2vulkan::vk::Format::B8G8R8A8_UNORM,
-        ),
-        VertexFormat::Half4 => (
-            SkiaColorFormat::Half4,
-            8u32,
-            metal2vulkan::vk::Format::R16G16B16A16_SFLOAT,
-        ),
-        VertexFormat::Float4 => (
-            SkiaColorFormat::Float4,
-            16u32,
-            metal2vulkan::vk::Format::R32G32B32A32_SFLOAT,
-        ),
-        other => return Err(format!("unsupported color attr format {other:?}")),
-    };
-    if color_attr.offset.saturating_add(color_bytes) > sq.stride {
-        return Err(format!(
-            "color attr off {} + {} > stride {}",
-            color_attr.offset, color_bytes, sq.stride
         ));
     }
 
@@ -1757,7 +1727,7 @@ fn verify_skia_solid_quad_rps(
         return Err("non-standard render stages".into());
     }
     let (vstage, fstage) = (&rp.stages[0], &rp.stages[1]);
-    if !rp.vertex_input.pulled.is_empty() || rp.vertex_input.attributes.len() != 2 {
+    if !rp.vertex_input.pulled.is_empty() || !(2..=4).contains(&rp.vertex_input.attributes.len()) {
         return Err(format!(
             "pulled={} vk_attrs={}",
             rp.vertex_input.pulled.len(),
@@ -1804,26 +1774,65 @@ fn verify_skia_solid_quad_rps(
     else {
         return Err("missing Vulkan vertex binding for vb_slot".into());
     };
-    let Some(color_attr_loc) = rp
+
+    let (vert_color_loc, vert_cov_loc) = verify_skia_solid_spirv(&vstage.spirv, &fstage.spirv)?;
+    let Some(vk_color_attr) = rp
         .vertex_input
         .attributes
         .iter()
-        .find(|a| {
-            a.binding == vb_binding.binding
-                && a.offset == color_attr.offset
-                && a.format == vk_color_fmt
-        })
-        .map(|a| a.location)
+        .find(|a| a.binding == vb_binding.binding && a.location == vert_color_loc)
     else {
-        return Err("missing Vulkan color vertex attribute".into());
+        return Err(format!("missing Vulkan color attr at loc {vert_color_loc}"));
     };
-    verify_fixed_lpf_spirv_solid(&vstage.spirv, &fstage.spirv, color_attr_loc)?;
+    let (color_format, color_bytes) = match vk_color_attr.format {
+        metal2vulkan::vk::Format::R8G8B8A8_UNORM => (SkiaColorFormat::UChar4Normalized, 4u32),
+        metal2vulkan::vk::Format::B8G8R8A8_UNORM => (SkiaColorFormat::UChar4NormalizedBGRA, 4u32),
+        metal2vulkan::vk::Format::R16G16B16A16_SFLOAT => (SkiaColorFormat::Half4, 8u32),
+        metal2vulkan::vk::Format::R32G32B32A32_SFLOAT => (SkiaColorFormat::Float4, 16u32),
+        other => return Err(format!("unsupported Vulkan color attr format {other:?}")),
+    };
+    if vk_color_attr.offset.saturating_add(color_bytes) > sq.stride {
+        return Err(format!(
+            "color attr off {} + {} > stride {}",
+            vk_color_attr.offset, color_bytes, sq.stride
+        ));
+    }
+    let cov_attr = if let Some(cov_loc) = vert_cov_loc {
+        if cov_loc == vert_color_loc {
+            return Err("cov attr aliases color attr".into());
+        }
+        let Some(vk_cov_attr) = rp
+            .vertex_input
+            .attributes
+            .iter()
+            .find(|a| a.binding == vb_binding.binding && a.location == cov_loc)
+        else {
+            return Err(format!("missing Vulkan cov attr at loc {cov_loc}"));
+        };
+        let (cov_fmt, cov_bytes) = match vk_cov_attr.format {
+            metal2vulkan::vk::Format::R32_SFLOAT => (SkiaScalarFormat::Float, 4u32),
+            metal2vulkan::vk::Format::R16_SFLOAT => (SkiaScalarFormat::Half, 2u32),
+            metal2vulkan::vk::Format::R8_UNORM => (SkiaScalarFormat::UCharNormalized, 1u32),
+            other => return Err(format!("unsupported Vulkan cov attr format {other:?}")),
+        };
+        if vk_cov_attr.offset.saturating_add(cov_bytes) > sq.stride {
+            return Err(format!(
+                "cov attr off {} + {} > stride {}",
+                vk_cov_attr.offset, cov_bytes, sq.stride
+            ));
+        }
+        Some((vk_cov_attr.offset, cov_fmt))
+    } else {
+        None
+    };
+
     Ok(SkiaSolidLayout {
         vb_slot: sq.vb_slot,
         stride: sq.stride,
         pos_offset: sq.pos_offset,
-        color_offset: color_attr.offset,
+        color_offset: vk_color_attr.offset,
         color_format,
+        cov_attr,
     })
 }
 
@@ -1881,6 +1890,10 @@ fn decode_skia_fullscreen_clear_quad(
     let expected_n = match prim {
         PrimitiveType::TriangleStrip if count == 4 => 4usize,
         PrimitiveType::Triangle if count == 6 => 6usize,
+        // Inv 172 (H1-A): Skia GrQuadPerEdgeAA indexed inset+skirt mesh (18/24/30 indices).
+        // indices[0..6] form the inner quad; if they cover [0, dst_w] x [0, dst_h] with cov==1.0,
+        // the outer AA skirt triangles lie strictly outside the target and are viewport-clipped.
+        PrimitiveType::Triangle if ib.is_some() && matches!(count, 18 | 24 | 30) => 6usize,
         _ => return None,
     };
     let mut vidxs = [0usize; 6];
@@ -1990,6 +2003,32 @@ fn decode_skia_fullscreen_clear_quad(
         };
         if rgba.iter().any(|v| !v.is_finite()) {
             return None;
+        }
+        if let Some((cov_off, cov_fmt)) = layout.cov_attr {
+            let co_cov = base.checked_add(cov_off as usize)?;
+            let cov = match cov_fmt {
+                SkiaScalarFormat::Float => {
+                    if co_cov.checked_add(4)? > vb_bytes.len() {
+                        return None;
+                    }
+                    read_f32_le(vb_bytes, co_cov) as f64
+                }
+                SkiaScalarFormat::Half => {
+                    if co_cov.checked_add(2)? > vb_bytes.len() {
+                        return None;
+                    }
+                    f16_to_f32(u16::from_le_bytes(vb_bytes[co_cov..co_cov + 2].try_into().ok()?)) as f64
+                }
+                SkiaScalarFormat::UCharNormalized => {
+                    if co_cov.checked_add(1)? > vb_bytes.len() {
+                        return None;
+                    }
+                    vb_bytes[co_cov] as f64 / 255.0
+                }
+            };
+            if !cov.is_finite() || cov < 1.0 - 1e-4 {
+                return None;
+            }
         }
         if let Some(prev) = first_rgba {
             if prev != rgba {
@@ -2293,6 +2332,7 @@ impl<'a> SpirvView<'a> {
     const OP_QUANTIZE_TO_F16: u16 = 116;
     const OP_FMUL: u16 = 133;
     const OP_FDIV: u16 = 136;
+    const OP_VECTOR_TIMES_SCALAR: u16 = 142;
     const OP_DEMOTE_TO_HELPER: u16 = 238;
     const OP_PHI: u16 = 245;
     const OP_LABEL: u16 = 248;
@@ -2444,6 +2484,7 @@ impl<'a> SpirvView<'a> {
                             | Self::OP_QUANTIZE_TO_F16
                             | Self::OP_FMUL
                             | Self::OP_FDIV
+                            | Self::OP_VECTOR_TIMES_SCALAR
                             | Self::OP_PHI
                     ) && wc >= 3
                     {
@@ -3058,6 +3099,39 @@ impl<'a> SpirvView<'a> {
         ok
     }
 
+    /// Traces a scalar or splatted-vec4 expression back to a single unmodified `Input` location.
+    fn trace_splat_input_location(&self, id: u32) -> Option<u32> {
+        let p = self.peel_identity(id);
+        if let Some(loc) = self.trace_input_location(p) {
+            return Some(loc);
+        }
+        match self.defs.get(&p) {
+            Some(&(Self::OP_COMPOSITE_CONSTRUCT, inst)) if inst.len() == 7 => {
+                let first = self.trace_input_location(self.peel_scalar_identity(inst[3]))?;
+                if inst[4..7]
+                    .iter()
+                    .all(|&c| self.trace_input_location(self.peel_scalar_identity(c)) == Some(first))
+                {
+                    Some(first)
+                } else {
+                    None
+                }
+            }
+            Some(&(Self::OP_VECTOR_SHUFFLE, inst))
+                if inst.len() == 9 && inst[5..9] == [0, 0, 0, 0] =>
+            {
+                let v = self.peel_identity(inst[3]);
+                match self.defs.get(&v) {
+                    Some(&(Self::OP_COMPOSITE_INSERT, ci)) if ci.len() == 6 && ci[5] == 0 => {
+                        self.trace_input_location(self.peel_scalar_identity(ci[3]))
+                    }
+                    _ => self.trace_input_location(v),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Finds the unique `Output` variable store at `target_loc`, or `None` if 0 or >1 stores.
     fn unique_output_store(&self, target_loc: u32, single_output_only: bool) -> Option<u32> {
         let mut found: Option<u32> = None;
@@ -3077,6 +3151,86 @@ impl<'a> SpirvView<'a> {
         }
         found
     }
+}
+
+/// Inv 172 (`H1-A`): proves a Skia solid/AA-quad PSO writes either:
+/// - `Output(0) = Input(color)` (2..4 attrs where extra attrs are dead in frag), or
+/// - `Output(0) = Input(color) * splat(Input(cov))` (`OpVectorTimesScalar` or `OpFMul`, e.g.
+///   Skia `GrQuadPerEdgeAA` 3/4-attr fills),
+/// and traces both inputs unmodified through the vertex shader back to vertex `Input` locations.
+fn verify_skia_solid_spirv(vert_words: &[u32], frag_words: &[u32]) -> Result<(u32, Option<u32>), String> {
+    let frag = SpirvView::parse(frag_words).ok_or_else(|| "frag spirv parse failed".to_string())?;
+    if frag.has_forbidden_op || frag.label_count != 1 || frag.return_count != 1 {
+        return Err(format!(
+            "frag skia_solid rejected: forbidden={} labels={} returns={}",
+            frag.has_forbidden_op, frag.label_count, frag.return_count
+        ));
+    }
+    let out0 = frag
+        .unique_output_store(0, true)
+        .ok_or_else(|| "frag skia_solid missing unique Output Location(0) store".to_string())?;
+    let (frag_color_loc, frag_cov_loc) = if let Some(col_loc) = frag.trace_input_location(out0) {
+        (col_loc, None)
+    } else {
+        let peeled = frag.peel_identity(out0);
+        match frag.defs.get(&peeled) {
+            Some(&(SpirvView::OP_VECTOR_TIMES_SCALAR, inst)) if inst.len() == 5 => {
+                let col_loc = frag
+                    .trace_input_location(inst[3])
+                    .ok_or_else(|| format!("frag VectorTimesScalar color not Input ({})", frag.describe_def(frag.peel_identity(inst[3]))))?;
+                let cov_loc = frag
+                    .trace_input_location(frag.peel_scalar_identity(inst[4]))
+                    .ok_or_else(|| format!("frag VectorTimesScalar cov not Input ({})", frag.describe_def(frag.peel_scalar_identity(inst[4]))))?;
+                (col_loc, Some(cov_loc))
+            }
+            Some(&(SpirvView::OP_FMUL, inst)) if inst.len() == 5 => {
+                if let (Some(col_loc), Some(cov_loc)) = (
+                    frag.trace_input_location(inst[3]),
+                    frag.trace_splat_input_location(inst[4]),
+                ) {
+                    (col_loc, Some(cov_loc))
+                } else if let (Some(col_loc), Some(cov_loc)) = (
+                    frag.trace_input_location(inst[4]),
+                    frag.trace_splat_input_location(inst[3]),
+                ) {
+                    (col_loc, Some(cov_loc))
+                } else {
+                    return Err(format!(
+                        "frag skia_solid OpFMul not color*cov ({})",
+                        frag.describe_def(peeled)
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "frag skia_solid Output(0) is neither Input nor Input*cov ({})",
+                    frag.describe_def(peeled)
+                ));
+            }
+        }
+    };
+    let vert = SpirvView::parse(vert_words).ok_or_else(|| "vert spirv parse failed".to_string())?;
+    if vert.has_forbidden_op {
+        return Err("vert skia_solid has forbidden op".into());
+    }
+    let vout_col = vert
+        .unique_output_store(frag_color_loc, false)
+        .ok_or_else(|| format!("vert skia_solid missing Output Location({frag_color_loc}) store"))?;
+    let vert_color_loc = vert
+        .trace_input_location(vout_col)
+        .ok_or_else(|| format!("vert Output Location({frag_color_loc}) not unmodified Input ({})", vert.describe_def(vert.peel_identity(vout_col))))?;
+    let vert_cov_loc = if let Some(cov_loc) = frag_cov_loc {
+        let vout_cov = vert
+            .unique_output_store(cov_loc, false)
+            .ok_or_else(|| format!("vert skia_solid missing cov Output Location({cov_loc}) store"))?;
+        let vc = vert
+            .trace_input_location(vert.peel_scalar_identity(vout_cov))
+            .ok_or_else(|| format!("vert cov Output Location({cov_loc}) not unmodified Input ({})", vert.describe_def(vert.peel_scalar_identity(vout_cov))))?;
+        Some(vc)
+    } else {
+        None
+    };
+    Ok((vert_color_loc, vert_cov_loc))
 }
 
 /// Proves a specialized `fixed_vert_lpf_spc/fixed_frag_lpf_cpf` solid-color pass writes
@@ -8778,7 +8932,6 @@ impl State {
         let meta = self.rps_meta.get(&qstate.rps_id)?;
         if qstate.cull != 0
             || qstate.fill != 0
-            || qstate.dss != 0
             || qstate.multi_viewport
             || active_pass.multi_scissor
         {
@@ -9050,7 +9203,6 @@ impl State {
         if meta.quad_kind != QuadFastKind::TimgXcIsrc
             || qstate.cull != 0
             || qstate.fill != 0
-            || qstate.dss != 0
             || qstate.multi_viewport
             || active_pass.multi_scissor
         {
@@ -9280,25 +9432,51 @@ impl State {
         Ok(())
     }
 
-    /// Read-only check: returns `true` iff raw `C_RENDER_PASS` targets a Private (non-proxy)
-    /// texture other than `target_color0` with non-Load action so speculative `self.pass()` has
-    /// zero `mark_rect` side effects when probing whether it is an elidable unchanged subpass.
-    fn peek_private_offscreen_elision_candidate(&self, body: &[u8], target_color0: u64) -> bool {
+    /// Read-only check: returns `Some(color0_tex)` iff raw `C_RENDER_PASS` targets a Private
+    /// (non-proxy) texture other than `target_color0` with non-Load action so speculative
+    /// `self.pass()` has zero `mark_rect` side effects when probing whether it is an elidable
+    /// unchanged subpass or a hoistable offscreen pass (`E3-C`).
+    fn peek_private_offscreen_color0(&self, body: &[u8], target_color0: u64) -> Option<u64> {
         let mut c = Rd::new(body);
         let Ok(colors) = decode_color_atts(&mut c, |rd| Ok(read_att(rd))) else {
-            return false;
+            return None;
         };
         let Some(att0) = colors[0].as_ref() else {
-            return false;
+            return None;
         };
         if att0.tex == 0 || att0.tex == target_color0 || att0.load == 1 || att0.resolve_tex != 0 {
-            return false;
+            return None;
         }
         if !colors[1..].iter().all(|slot| slot.as_ref().is_none_or(|a| a.tex == 0)) {
-            return false;
+            return None;
         }
         let root = *self.proxy_views.get(&att0.tex).unwrap_or(&att0.tex);
-        !self.proxies.contains_key(&root)
+        (!self.proxies.contains_key(&root)).then_some(att0.tex)
+    }
+
+    /// Collects the root texture IDs of all `C_RE_TEXTURE` and texture `C_RE_USE` commands in
+    /// `cmds[start + 1..end]` (used by `E3-C` to prevent WAR hazards when hoisting offscreen passes).
+    fn collect_pass_read_roots(&self, cmds: &[(u32, &[u8])], start: usize, end: usize, out: &mut IdSet) {
+        let tg = self.tex_gen_state.borrow();
+        for &(kind, body) in &cmds[start + 1..end] {
+            match kind {
+                C_RE_TEXTURE => {
+                    let mut c = Rd::new(body);
+                    let tid = c.u64();
+                    if !c.short && tid != 0 {
+                        out.insert(tg.root_of(tid));
+                    }
+                }
+                C_RE_USE => {
+                    let mut c = Rd::new(body);
+                    let (res, _raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
+                    if !c.short && is_tex != 0 && res != 0 {
+                        out.insert(tg.root_of(res));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Fail-closed hazard check on a render pass body `cmds[start + 1..end]` before coalescing it
@@ -9621,6 +9799,21 @@ impl State {
                     self.quad_clears_folded.set(self.quad_clears_folded.get() + 1);
                     continue;
                 }
+                if let Some(meta) = self.rps_meta.get(&qstate.rps_id) {
+                    if meta.skia_pixel_quad.is_some() {
+                        static SKIA_CLEAR_MISS_LOGS: AtomicU32 = AtomicU32::new(0);
+                        if SKIA_CLEAR_MISS_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                            let mut c = Rd::new(body);
+                            let (p, n_or_s, c_or_it) = (c.u32(), c.u32(), c.u32());
+                            eprintln!(
+                                "mtlvk: skia_clear_miss conn{} pso={:#x} kind={} p={} a={} b={} solid={} cull={} fill={} sc={:?} load={:?}",
+                                self.id, qstate.rps_id, kind, p, n_or_s, c_or_it,
+                                meta.skia_solid.is_some(), qstate.cull, qstate.fill,
+                                active_pass.scissor, pass.color_attachments[0].load_action
+                            );
+                        }
+                    }
+                }
             }
             // Step 2: bypass eligible 1:1 `VfxU10/TimgXc_Isrc` compositor quads via copy_from_texture
             // (and Stage C 4-strip copy + 1 tiny scissored hole draw for `OpaqueWithHole`).
@@ -9707,12 +9900,46 @@ impl State {
                     if plan.cpu_premul_only {
                         // Should never happen when cpu_clear_ok & conn_gpu_idle hold; fall back safely to Vulkan draw.
                     } else if let Some((hx0, hy0, hx1, hy1)) = plan.hole_dst {
-                        // Stage C optimal 1-RP ordering: render ONLY the tiny hole `H` first
-                        // (folding any `pending_clear` in the same render pass!), then copy the
-                        // up to 4 strictly disjoint opaque strips `D \ H` in one BlitCommandEncoder.
+                        let dx0 = plan.dst_origin[0];
+                        let dy0 = plan.dst_origin[1];
+                        let dx1 = dx0.saturating_add(plan.extent[0]);
+                        let dy1 = dy0.saturating_add(plan.extent[1]);
+                        let (strips, n_strips) = compute_opaque_strips((dx0, dy0, dx1, dy1), (hx0, hy0, hx1, hy1));
+                        // Inv 172 (E3-D): on full-target un-opened quad_hole_blit, emit the 4-strip
+                        // `vkCmdCopyImage` (D \ H) FIRST so the Hole RP can scope `render_area = H`
+                        // even on `LoadAction::Clear` (Vulkan LOAD_OP_CLEAR clears strictly inside
+                        // `renderArea`, preserving D \ H and eliminating ~3.7-5.2 GB of wasted
+                        // full-screen Lavapipe clears on 2x!).
+                        let strip_first = !pass_opened && plan.is_full_target;
+                        if strip_first && n_strips > 0 {
+                            let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
+                            let src_tex = self.tex(plan.src_id)?;
+                            let dst_tex = self.tex(active_pass.color0_id)?;
+                            let mut copy_res = Ok(());
+                            for strip in strips.iter().take(n_strips).flatten() {
+                                let &(sx_dst, sy_dst, ex_dst, ey_dst) = strip;
+                                let src_o = [
+                                    plan.src_origin[0] + (sx_dst - dx0),
+                                    plan.src_origin[1] + (sy_dst - dy0),
+                                    0,
+                                ];
+                                let dst_o = [sx_dst, sy_dst, 0];
+                                let ext = [ex_dst - sx_dst, ey_dst - sy_dst, 1];
+                                if let Err(e) = be
+                                    .copy_from_texture(src_tex, place(0, 0, src_o), ext, dst_tex, place(0, 0, dst_o))
+                                    .map_err(err("quad hole strip copy"))
+                                {
+                                    copy_res = Err(e);
+                                    break;
+                                }
+                            }
+                            be.end_encoding();
+                            copy_res?;
+                            *cb_has_gpu_work = true;
+                        }
                         if !pass_opened {
                             if KNOBS.scoped_render_area
-                                && pass.color_attachments[0].load_action == LoadAction::Load
+                                && (strip_first || pass.color_attachments[0].load_action == LoadAction::Load)
                             {
                                 let hw = hx1.saturating_sub(hx0);
                                 let hh = hy1.saturating_sub(hy0);
@@ -9766,12 +9993,7 @@ impl State {
                         pass.color_attachments[0].load_action = LoadAction::Load;
                         pending_clear = None;
 
-                        let dx0 = plan.dst_origin[0];
-                        let dy0 = plan.dst_origin[1];
-                        let dx1 = dx0.saturating_add(plan.extent[0]);
-                        let dy1 = dy0.saturating_add(plan.extent[1]);
-                        let (strips, n_strips) = compute_opaque_strips((dx0, dy0, dx1, dy1), (hx0, hy0, hx1, hy1));
-                        if n_strips > 0 {
+                        if !strip_first && n_strips > 0 {
                             let mut be = cb.blit_command_encoder().map_err(err("blit encoder"))?;
                             let src_tex = self.tex(plan.src_id)?;
                             let dst_tex = self.tex(active_pass.color0_id)?;
@@ -10130,6 +10352,7 @@ impl State {
                         self.finalize_active_pass(&mut active_pass);
                         let mut pass_ranges = vec![(cmd_idx, first_end)];
                         let mut elided_between: Vec<(usize, usize)> = Vec::new();
+                        let mut hoisted_before: Vec<(usize, usize)> = Vec::new();
                         if KNOBS.coalesce_load_passes {
                             if ap.pending_shadow_capture.is_some() {
                                 self.coalesce_rej[0].set(self.coalesce_rej[0].get() + 1);
@@ -10168,23 +10391,23 @@ impl State {
                                         } else {
                                             None
                                         };
-                                    // Inv 165/166: if Pass 0 is a Clear or unbounded Load pass that may
-                                    // split via quad_blit / quad_hole_blit (closing `enc` and switching
-                                    // load_action to Load), do NOT coalesce trailing passes onto Pass 0:
-                                    // it saves 0 RPs across the blit and previously left `accum_ra=None`,
-                                    // bypassing `rect_union_within_budget` for Pass 1..N (losing 9.35 Gpx
-                                    // of scoped_ra on 2x!). Letting Pass 1 become the next chain head
-                                    // preserves full budget-checked coalescing across Pass 1..N.
+                                    let head_cc = pass.color_attachments[0].clear_color;
                                     let head_dst_clear_zero =
-                                        pass.color_attachments[0].load_action == LoadAction::Clear;
+                                        pass.color_attachments[0].load_action == LoadAction::Clear
+                                            && head_cc.red == 0.0
+                                            && head_cc.green == 0.0
+                                            && head_cc.blue == 0.0
+                                            && head_cc.alpha == 0.0;
                                     let head_allow_cpu_premul = self.is_cpu
                                         && KNOBS.cpu_premul_blit
                                         && !cb_has_gpu_work
                                         && !cb_has_unsignaled_wait
-                                        && !head_dst_clear_zero
+                                        && pass.color_attachments[0].load_action != LoadAction::Clear
                                         && self.in_flight_gpu_cbs.load(std::sync::atomic::Ordering::Acquire) == 0;
+                                    let head_min_blit_px: u64 =
+                                        if head_allow_cpu_premul { 16_384 } else { 65_536 };
                                     let head_splits_unbounded = KNOBS.scoped_render_area
-                                        && Self::render_area_can_reach_blit_min_px(accum_ra, 16_384)
+                                        && Self::render_area_can_reach_blit_min_px(accum_ra, head_min_blit_px)
                                         && self.pass_slice_has_blit_candidate(
                                             &cmds,
                                             cmd_idx,
@@ -10193,6 +10416,8 @@ impl State {
                                             head_allow_cpu_premul,
                                         );
                                     let mut chain_has_draws = head_has_draws;
+                                    let mut chain_read_roots: IdSet = IdSet::default();
+                                    self.collect_pass_read_roots(&cmds, cmd_idx, first_end, &mut chain_read_roots);
                                     let mut next_idx = first_end + 1;
                                     if head_splits_unbounded {
                                         self.coalesce_rej[6].set(self.coalesce_rej[6].get() + 1);
@@ -10215,53 +10440,81 @@ impl State {
                                             target_tex_w,
                                             target_tex_h,
                                         ) {
-                                            // Inv 164: if an intervening Private offscreen Clear pass is an
-                                            // unchanged subpass cache hit (emits zero GPU work), skip right
-                                            // past it so adjacent framebuffer Load passes can still coalesce!
-                                            let mut skipped_unchanged = false;
-                                            if pb == 0
-                                                && KNOBS.elide_unchanged_subpass
-                                                && self.peek_private_offscreen_elision_candidate(
+                                            // Inv 164 + Inv 172 (E3-C): when an intervening Private offscreen
+                                            // Clear/DontCare pass sits between same-target Load passes:
+                                            // 1) If unchanged subpass cache hit (and no prior hoisted passes
+                                            //    mutated gen state), elide it (`elided_between`).
+                                            // 2) Else if provably hazard-free (no reads of `target_root`,
+                                            //    no writes to slots, `off_root` unread by `pass_ranges`,
+                                            //    attachment-free quad-fast pass), hoist it before `pass_ranges`
+                                            //    so adjacent same-target Load passes merge!
+                                            let mut skipped_or_hoisted = false;
+                                            if pb == 0 {
+                                                if let Some(off_tex) = self.peek_private_offscreen_color0(
                                                     cmds[next_idx].1,
                                                     ap.color0_id,
-                                                )
-                                            {
-                                                if let Ok((mut np, nap)) =
-                                                    self.pass(&mut Rd::new(cmds[next_idx].1), false)
-                                                {
-                                                    let (du, su) = self.optimize_scratch_depth_stencil(
-                                                        &mut np, &cmds, next_idx, next_end,
-                                                    );
-                                                    if let Some(SubpassElisionPlan::SameTarget {
-                                                        cache_key,
-                                                        digest,
-                                                    }) = self.compute_subpass_elision_digest(
-                                                        queue,
-                                                        &np,
-                                                        &nap,
-                                                        &cmds,
-                                                        next_idx,
-                                                        next_end,
-                                                        &cb_gpu_written_bufs,
-                                                        du,
-                                                        su,
-                                                    ) {
-                                                        let hit = {
-                                                            let tg = self.tex_gen_state.borrow();
-                                                            let cur_dst_gen = tg.gen_of_root(cache_key.0);
-                                                            tg.subpass_cache.get(&cache_key).is_some_and(|e| {
-                                                                e.dst_gen == cur_dst_gen && e.digest == digest
-                                                            })
-                                                        };
-                                                        if hit {
-                                                            elided_between.push((next_idx, next_end));
-                                                            next_idx = next_end + 1;
-                                                            skipped_unchanged = true;
+                                                ) {
+                                                    if let Ok((mut np, nap)) =
+                                                        self.pass(&mut Rd::new(cmds[next_idx].1), false)
+                                                    {
+                                                        let (du, su) = self.optimize_scratch_depth_stencil(
+                                                            &mut np, &cmds, next_idx, next_end,
+                                                        );
+                                                        if hoisted_before.is_empty() && KNOBS.elide_unchanged_subpass {
+                                                            if let Some(SubpassElisionPlan::SameTarget {
+                                                                cache_key,
+                                                                digest,
+                                                            }) = self.compute_subpass_elision_digest(
+                                                                queue,
+                                                                &np,
+                                                                &nap,
+                                                                &cmds,
+                                                                next_idx,
+                                                                next_end,
+                                                                &cb_gpu_written_bufs,
+                                                                du,
+                                                                su,
+                                                            ) {
+                                                                let hit = {
+                                                                    let tg = self.tex_gen_state.borrow();
+                                                                    let cur_dst_gen = tg.gen_of_root(cache_key.0);
+                                                                    tg.subpass_cache.get(&cache_key).is_some_and(|e| {
+                                                                        e.dst_gen == cur_dst_gen && e.digest == digest
+                                                                    })
+                                                                };
+                                                                if hit {
+                                                                    elided_between.push((next_idx, next_end));
+                                                                    next_idx = next_end + 1;
+                                                                    skipped_or_hoisted = true;
+                                                                }
+                                                            }
+                                                        }
+                                                        if !skipped_or_hoisted
+                                                            && hoisted_before.len() < 4
+                                                            && self.is_quad_fast_pass(&np, &nap)
+                                                        {
+                                                            let off_root = self.tex_gen_state.borrow().root_of(off_tex);
+                                                            if off_root != target_root
+                                                                && !chain_read_roots.contains(&off_root)
+                                                                && self
+                                                                    .pass_slice_coalesce_hazard(
+                                                                        &cmds,
+                                                                        next_idx,
+                                                                        next_end,
+                                                                        ap.color0_id,
+                                                                        target_root,
+                                                                    )
+                                                                    .is_none()
+                                                            {
+                                                                hoisted_before.push((next_idx, next_end));
+                                                                next_idx = next_end + 1;
+                                                                skipped_or_hoisted = true;
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
-                                            if skipped_unchanged {
+                                            if skipped_or_hoisted {
                                                 continue;
                                             }
                                             self.coalesce_rej[3].set(self.coalesce_rej[3].get() + 1);
@@ -10335,6 +10588,7 @@ impl State {
                                         if next_has_draws {
                                             chain_has_draws = true;
                                         }
+                                        self.collect_pass_read_roots(&cmds, next_idx, next_end, &mut chain_read_roots);
                                         pass_ranges.push((next_idx, next_end));
                                         next_idx = next_end + 1;
                                     }
@@ -10342,6 +10596,7 @@ impl State {
                             }
                         }
                         let last_end = pass_ranges.last().unwrap().1;
+                        hoisted_before.retain(|&(_, he)| he < last_end);
                         if pass_ranges.len() > 1 {
                             // Clear single-pass subpass cache token when trailing Load passes merged in.
                             ap.pending_subpass_cache = None;
@@ -10358,6 +10613,36 @@ impl State {
                                 self.unchanged_subpasses_elided
                                     .set(self.unchanged_subpasses_elided.get() + 1);
                             }
+                        }
+                        // Inv 172 (E3-C): execute hoisted Private offscreen Clear/DontCare passes in
+                        // exact original order BEFORE the coalesced `pass_ranges` chain so `tex_gen_state`
+                        // and `tex_alpha_state` are up-to-date when any trailing pass samples them.
+                        for &(hs, he) in &hoisted_before {
+                            for &(pk, pb) in &cmds[hs..=he] {
+                                if let Some(s) = &mut sum {
+                                    self.summarize(s, pk, pb);
+                                }
+                                if track_mirrors {
+                                    self.sync.record_command(&mut self.cb_access, pk, pb);
+                                }
+                            }
+                            let (mut hp, mut hap) = self
+                                .pass(&mut Rd::new(cmds[hs].1), false)
+                                .map_err(|e| format!("hoisted render pass: {e}"))?;
+                            self.optimize_scratch_depth_stencil(&mut hp, &cmds, hs, he);
+                            self.execute_quad_fast_pass(
+                                &cb,
+                                id,
+                                &cmds,
+                                &[(hs, he)],
+                                &mut hp,
+                                &mut hap,
+                                &mut rp_count,
+                                &cb_gpu_written_bufs,
+                                &mut cb_has_gpu_work,
+                                cb_has_unsignaled_wait,
+                            )?;
+                            self.finalize_active_pass(&mut hap);
                         }
                         for &(ps, pe) in &pass_ranges {
                             for &(pk, pb) in &cmds[ps..=pe] {
@@ -13991,6 +14276,7 @@ mod tests {
             pos_offset: 0,
             color_offset: 8,
             color_format: SkiaColorFormat::UChar4Normalized,
+            cov_attr: None,
         };
         let pack_vb = |verts: &[([f32; 2], [u8; 4])]| -> Vec<u8> {
             let mut out = Vec::with_capacity(verts.len() * 12);
@@ -14049,6 +14335,49 @@ mod tests {
         ]);
         assert!(decode_skia_fullscreen_clear_quad(
             &rt, &partial_vb, None, PrimitiveType::TriangleStrip, 0, 4, layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_none());
+
+        // Inv 172 (H1-A): 3-attr Skia AA GrQuadPerEdgeAA (pos + color + Float coverage) with 18-index inset+skirt mesh.
+        let aa_layout = SkiaSolidLayout {
+            vb_slot: 1,
+            stride: 16,
+            pos_offset: 0,
+            color_offset: 8,
+            color_format: SkiaColorFormat::UChar4Normalized,
+            cov_attr: Some((12, SkiaScalarFormat::Float)),
+        };
+        let pack_aa_vb = |verts: &[([f32; 2], [u8; 4], f32)]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(verts.len() * 16);
+            for (p, c, cov) in verts {
+                out.extend_from_slice(&p[0].to_le_bytes());
+                out.extend_from_slice(&p[1].to_le_bytes());
+                out.extend_from_slice(c);
+                out.extend_from_slice(&cov.to_le_bytes());
+            }
+            out
+        };
+        let aa_ok_vb = pack_aa_vb(&[
+            ([0.0, 0.0], [240, 242, 245, 255], 1.0),
+            ([w as f32, 0.0], [240, 242, 245, 255], 1.0),
+            ([0.0, h as f32], [240, 242, 245, 255], 1.0),
+            ([w as f32, h as f32], [240, 242, 245, 255], 1.0),
+        ]);
+        let ib_aa18: Vec<u8> = [0u16, 1, 2, 1, 3, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &aa_ok_vb, Some((&ib_aa18, IndexType::UInt16, 0)), PrimitiveType::Triangle, 0, 18, aa_layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
+        ).is_some());
+        // Partial coverage (< 1.0) must reject fail-closed.
+        let aa_low_cov_vb = pack_aa_vb(&[
+            ([0.0, 0.0], [240, 242, 245, 255], 0.5),
+            ([w as f32, 0.0], [240, 242, 245, 255], 1.0),
+            ([0.0, h as f32], [240, 242, 245, 255], 1.0),
+            ([w as f32, h as f32], [240, 242, 245, 255], 1.0),
+        ]);
+        assert!(decode_skia_fullscreen_clear_quad(
+            &rt, &aa_low_cov_vb, Some((&ib_aa18, IndexType::UInt16, 0)), PrimitiveType::Triangle, 0, 18, aa_layout, RpsBlendKind::PremulSrcOver, vp, None, w, h,
         ).is_none());
     }
 
