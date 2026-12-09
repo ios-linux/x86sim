@@ -1148,6 +1148,8 @@ struct RpsMeta {
     skia_quad: Option<SkiaPixelQuadLayout>,
     /// True unless `desc.slot_writes()` proves no vertex/fragment texture slot is writable.
     may_write_texture: bool,
+    /// True unless `desc.slot_writes()` proves no vertex/fragment texture or buffer slot is writable.
+    may_write_any_slot: bool,
     /// Compiler-proven live read window for fragment `Buffer[1]` (`uniforms`) on `QuadFastKind != None`.
     frag_buf1: QuadFragBufCheck,
     /// True iff fragment `Buffer[2]` (`lod_bias`) is live in compiled `PipelineInterface`.
@@ -1263,6 +1265,7 @@ fn classify_rps_meta_parts(
         single_color_only,
         skia_quad: None,
         may_write_texture: true,
+        may_write_any_slot: true,
         frag_buf1: QuadFragBufCheck::Whole,
         frag_buf2_used: true,
         vfx_pos_stride48: false,
@@ -1382,18 +1385,23 @@ fn is_unit_or_zero_8(b: &[u8]) -> bool {
     h0 == 0x3c00 && h1 == 0x3c00 && h2 == 0x3c00 && h3 == 0x3c00
 }
 
-/// Returns `false` iff `desc.slot_writes()` proves no vertex/fragment texture slot is written.
-fn rps_may_write_texture(desc: &RenderPipelineDescriptor) -> bool {
+/// Returns `(may_write_texture, may_write_any_slot)` from `desc.slot_writes()`; fail-closed
+/// `(true, true)` when slot reflection is unavailable.
+fn rps_slot_write_flags(desc: &RenderPipelineDescriptor) -> (bool, bool) {
     let Ok(sw) = desc.slot_writes(&Budget::default()) else {
-        return true;
+        return (true, true);
     };
-    sw.vertex_slots()
-        .iter()
-        .chain(sw.fragment_slots().iter())
-        .any(|s| match s.binding_type {
-            Some(BindingType::Texture) | None => !s.writes.is_never(),
-            Some(_) => false,
-        })
+    let mut may_write_tex = false;
+    let mut may_write_any = false;
+    for s in sw.vertex_slots().iter().chain(sw.fragment_slots().iter()) {
+        if !s.writes.is_never() {
+            may_write_any = true;
+            if matches!(s.binding_type, Some(BindingType::Texture) | None) {
+                may_write_tex = true;
+            }
+        }
+    }
+    (may_write_tex, may_write_any)
 }
 
 /// Runtime guard verifying QuartzCore's fragment `uniforms` (`Buffer[1]`, 384B) are in pure SDR
@@ -4548,6 +4556,10 @@ pub struct State {
     scoped_render_areas: Cell<u64>,
     scoped_render_area_saved_px: Cell<u64>,
     coalesced_load_passes: Cell<u64>,
+    /// Rejection histogram for same-target Load pass coalescing:
+    /// [0]=subpass_cache/shadow, [1]=first_hazard, [2]=not_adjacent_rp,
+    /// [3]=peek_mismatch, [4]=next_hazard, [5]=ra_budget
+    coalesce_rej: [Cell<u64>; 6],
     cpu_premul_blits: Cell<u64>,
     cpu_copy_blits: Cell<u64>,
     /// Investigation 145: immediate per-connection LRU reuse pool for retired `Kind::TexPrivate`
@@ -4755,7 +4767,7 @@ impl State {
         // dumps' difference is what happened between them (SIGUSR1 before and after a lag)
         eprintln!("mtlvk stats: conn{} {}: {} command buffers committed", self.conn, self.peer, self.commits);
         eprintln!(
-            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
+            "mtlvk stats: conn{} broker_views_created={} empty_passes_elided={} unchanged_subpasses_elided={} quad_clears_folded={} quad_blits_bypassed={} quad_hole_blits_bypassed={} quad_uniforms_rejected={} scoped_ra={} scoped_ra_saved_mpx={:.1} coalesced_load_passes={} coalesce_rej={}/{}/{}/{}/{}/{} tex_pool_hits={} tex_pool_parks={} cpu_premul_blits={} cpu_copy_blits={} empty_cbs_elided={} scratch_stencils_stripped={} scratch_stencil_clears_elided={} shadow_passes_copied={} elision_rej={}/{}/{}/{}/{}/{}/{}/{}",
             self.conn,
             self.broker_views_created,
             self.empty_passes_elided.get(),
@@ -4767,6 +4779,12 @@ impl State {
             self.scoped_render_areas.get(),
             self.scoped_render_area_saved_px.get() as f64 / 1_000_000.0,
             self.coalesced_load_passes.get(),
+            self.coalesce_rej[0].get(),
+            self.coalesce_rej[1].get(),
+            self.coalesce_rej[2].get(),
+            self.coalesce_rej[3].get(),
+            self.coalesce_rej[4].get(),
+            self.coalesce_rej[5].get(),
             self.tex_pool_hits,
             self.tex_pool_parks,
             self.cpu_premul_blits.get(),
@@ -5004,6 +5022,7 @@ impl State {
             scoped_render_areas: Cell::new(0),
             scoped_render_area_saved_px: Cell::new(0),
             coalesced_load_passes: Cell::new(0),
+            coalesce_rej: std::array::from_fn(|_| Cell::new(0)),
             cpu_premul_blits: Cell::new(0),
             cpu_copy_blits: Cell::new(0),
             tex_pool: HashMap::new(),
@@ -6772,7 +6791,7 @@ impl State {
             return Err("truncated RPS_NEW".into());
         }
         let mut meta = classify_rps_meta(&desc, &names);
-        meta.may_write_texture = rps_may_write_texture(&desc);
+        (meta.may_write_texture, meta.may_write_any_slot) = rps_slot_write_flags(&desc);
         if meta.quad_kind != QuadFastKind::None {
             match verify_quad_rps_reflection(meta.quad_kind, &desc, self.device.translator()) {
                 Ok((frag_buf1, frag_buf2_used)) => {
@@ -8644,9 +8663,18 @@ impl State {
     }
 
     /// Pure read-only check: returns `true` iff a raw `C_RENDER_PASS` payload is a single-color
-    /// `LoadAction::Load` pass targeting the exact same `color0_id`, dimensions, mip 0 / slice 0 / plane 0,
-    /// with `Store`/`Unknown` store action, no resolve, no secondary colors, and no depth/stencil attachments.
-    fn peek_coalescible_load_pass(body: &[u8], target_color0: u64, target_w: u32, target_h: u32) -> bool {
+    /// `LoadAction::Load` pass targeting the exact same `color0_id`, effective dimensions
+    /// (`target_pass_w` x `target_pass_h` on a `target_tex_w` x `target_tex_h` texture), mip 0 /
+    /// slice 0 / plane 0, with `Store`/`Unknown` store action, no resolve, no secondary colors,
+    /// and no depth/stencil attachments.
+    fn peek_coalescible_load_pass(
+        body: &[u8],
+        target_color0: u64,
+        target_pass_w: u32,
+        target_pass_h: u32,
+        target_tex_w: u32,
+        target_tex_h: u32,
+    ) -> bool {
         if target_color0 == 0 {
             return false;
         }
@@ -8663,6 +8691,8 @@ impl State {
         let Some(att0) = colors[0].as_ref() else {
             return false;
         };
+        let eff_w = if w > 0 { (w as u32).min(target_tex_w) } else { target_tex_w };
+        let eff_h = if h > 0 { (h as u32).min(target_tex_h) } else { target_tex_h };
         if att0.tex != target_color0
             || att0.load != 1 // LoadAction::Load
             || !matches!(att0.store, 1 | 4) // Store | Unknown (matches is_quad_fast_pass)
@@ -8672,8 +8702,8 @@ impl State {
             || att0.resolve_tex != 0
             || depth.tex != 0
             || stencil.tex != 0
-            || (w as u32) != target_w
-            || (h as u32) != target_h
+            || eff_w != target_pass_w
+            || eff_h != target_pass_h
             || layers > 1
             || samples > 1
         {
@@ -8684,6 +8714,12 @@ impl State {
 
     /// Fail-closed hazard check on a render pass body `cmds[start + 1..end]` before coalescing it
     /// into an open Vulkan render pass targeting `(target_color0, target_root)`.
+    ///
+    /// Uses compiler-proven `RpsMeta::may_write_any_slot` (`desc.slot_writes()`) so read-only
+    /// sampling of `IOSurface`/`TexShared` textures (whose Metal `MTLTextureUsageUnknown` grants
+    /// `SHADER_WRITE` on the descriptor) is NOT falsely rejected, while any pipeline that may
+    /// write to a buffer/texture slot, any self-sampling/aliasing of `target_color0`, any writable
+    /// `C_RE_USE`, or any indirect draw fails closed.
     fn pass_slice_has_coalesce_hazard(
         &self,
         cmds: &[(u32, &[u8])],
@@ -8693,25 +8729,43 @@ impl State {
         target_root: u64,
     ) -> bool {
         let tg = self.tex_gen_state.borrow();
+        let mut rps_safe = false;
         for &(kind, body) in &cmds[start + 1..end] {
             match kind {
+                C_RE_PIPELINE => {
+                    let mut c = Rd::new(body);
+                    let rps_id = c.u64();
+                    if c.short {
+                        return true;
+                    }
+                    rps_safe = self
+                        .rps_meta
+                        .get(&rps_id)
+                        .is_some_and(|m| !m.may_write_any_slot);
+                }
+                C_RE_DRAW | C_RE_DRAW_INDEXED => {
+                    if !rps_safe {
+                        return true;
+                    }
+                }
                 C_RE_TEXTURE => {
                     let mut c = Rd::new(body);
                     let tid = c.u64();
-                    if tid != 0 {
-                        if tid == target_color0 || tg.root_of(tid) == target_root {
-                            return true;
-                        }
-                        if self
-                            .tex(tid)
-                            .ok()
-                            .is_none_or(|t| compute_texture_is_writable(t.descriptor().usage))
-                        {
-                            return true;
-                        }
+                    if tid != 0 && (tid == target_color0 || tg.root_of(tid) == target_root) {
+                        return true;
                     }
                 }
-                C_RE_USE | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => return true,
+                C_RE_USE => {
+                    let mut c = Rd::new(body);
+                    let (res, raw_usage, is_tex) = (c.u64(), c.u32(), c.u32());
+                    if c.short
+                        || (raw_usage & 2) != 0
+                        || (is_tex != 0 && res != 0 && (res == target_color0 || tg.root_of(res) == target_root))
+                    {
+                        return true;
+                    }
+                }
+                C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => return true,
                 _ => {}
             }
         }
@@ -8856,9 +8910,19 @@ impl State {
         for (p_pos, &(pass_idx, end_idx)) in pass_ranges.iter().enumerate() {
             let mut qstate = PassQuadState::default();
             self.skip_draws.set(false);
-            if p_pos > 0 && pass_opened {
-                let Enc::Render(re) = &mut enc else { unreachable!() };
-                Self::reset_render_encoder_defaults(re, active_pass)?;
+            if p_pos > 0 {
+                if pass_opened {
+                    let Enc::Render(re) = &mut enc else { unreachable!() };
+                    Self::reset_render_encoder_defaults(re, active_pass)?;
+                } else {
+                    active_pass.viewport = None;
+                    active_pass.multi_viewport = false;
+                    active_pass.scissor = None;
+                    active_pass.multi_scissor = false;
+                    active_pass.s0_bufs = [(0, 0); 4];
+                    active_pass.s0_inline0 = None;
+                    active_pass.cur_rps = 0;
+                }
             }
 
         for k in (pass_idx + 1)..end_idx {
@@ -9401,80 +9465,100 @@ impl State {
                 if KNOBS.quad_blit_bypass && !render_debug && !KNOBS.quad_diag && self.is_quad_fast_pass(&pass, &ap) {
                     if let Some(first_end) = find_render_pass_end(&cmds, cmd_idx) {
                         let mut pass_ranges = vec![(cmd_idx, first_end)];
-                        if KNOBS.coalesce_load_passes
-                            && ap.pending_subpass_cache.is_none()
-                            && ap.pending_shadow_capture.is_none()
-                        {
-                            let target_root = self.tex_gen_state.borrow().root_of(ap.color0_id);
-                            if !self.pass_slice_has_coalesce_hazard(&cmds, cmd_idx, first_end, ap.color0_id, target_root) {
-                                let mut accum_ra: Option<[u32; 4]> =
-                                    if KNOBS.scoped_render_area
-                                        && pass.color_attachments[0].load_action == LoadAction::Load
-                                    {
-                                        if has_remaining_draws(&cmds, cmd_idx + 1, first_end) {
-                                            self.compute_load_render_area(
-                                                &PassQuadState::default(),
-                                                &cmds,
-                                                cmd_idx + 1,
-                                                first_end,
-                                                ap.pass_w,
-                                                ap.pass_h,
-                                                &cb_gpu_written_bufs,
-                                            )
-                                        } else {
-                                            Some([0, 0, 0, 0])
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                let mut next_idx = first_end + 1;
-                                while next_idx < cmds.len() && cmds[next_idx].0 == C_RENDER_PASS {
-                                    let Some(next_end) = find_render_pass_end(&cmds, next_idx) else {
-                                        break;
-                                    };
-                                    if !Self::peek_coalescible_load_pass(
-                                        cmds[next_idx].1,
-                                        ap.color0_id,
-                                        pass.render_target_width,
-                                        pass.render_target_height,
-                                    ) {
-                                        break;
-                                    }
-                                    if self.pass_slice_has_coalesce_hazard(
-                                        &cmds,
-                                        next_idx,
-                                        next_end,
-                                        ap.color0_id,
-                                        target_root,
-                                    ) {
-                                        break;
-                                    }
-                                    if let Some(a) = accum_ra {
-                                        if has_remaining_draws(&cmds, next_idx + 1, next_end) {
-                                            if let Some(b) = self.compute_load_render_area(
-                                                &PassQuadState::default(),
-                                                &cmds,
-                                                next_idx + 1,
-                                                next_end,
-                                                ap.pass_w,
-                                                ap.pass_h,
-                                                &cb_gpu_written_bufs,
-                                            ) {
-                                                if a[2] == 0 || a[3] == 0 {
-                                                    accum_ra = Some(b);
-                                                } else if let Some(u) = Self::rect_union_within_budget(a, b) {
-                                                    accum_ra = Some(u);
-                                                } else {
-                                                    break;
-                                                }
+                        if KNOBS.coalesce_load_passes {
+                            if ap.pending_subpass_cache.is_some() || ap.pending_shadow_capture.is_some() {
+                                self.coalesce_rej[0].set(self.coalesce_rej[0].get() + 1);
+                            } else {
+                                let target_root = self.tex_gen_state.borrow().root_of(ap.color0_id);
+                                if self.pass_slice_has_coalesce_hazard(&cmds, cmd_idx, first_end, ap.color0_id, target_root) {
+                                    self.coalesce_rej[1].set(self.coalesce_rej[1].get() + 1);
+                                } else {
+                                    let (target_tex_w, target_tex_h) = pass.color_attachments[0]
+                                        .texture
+                                        .as_ref()
+                                        .map(|t| {
+                                            let d = t.descriptor();
+                                            (d.width.max(1), d.height.max(1))
+                                        })
+                                        .unwrap_or((ap.pass_w, ap.pass_h));
+                                    let mut accum_ra: Option<[u32; 4]> =
+                                        if KNOBS.scoped_render_area
+                                            && pass.color_attachments[0].load_action == LoadAction::Load
+                                        {
+                                            if has_remaining_draws(&cmds, cmd_idx + 1, first_end) {
+                                                self.compute_load_render_area(
+                                                    &PassQuadState::default(),
+                                                    &cmds,
+                                                    cmd_idx + 1,
+                                                    first_end,
+                                                    ap.pass_w,
+                                                    ap.pass_h,
+                                                    &cb_gpu_written_bufs,
+                                                )
                                             } else {
-                                                // Next pass is unbounded full-screen: coalescing saves 1 RP with <= pixels.
-                                                accum_ra = None;
+                                                Some([0, 0, 0, 0])
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                    let mut next_idx = first_end + 1;
+                                    if next_idx >= cmds.len() || cmds[next_idx].0 != C_RENDER_PASS {
+                                        self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
+                                    }
+                                    while next_idx < cmds.len() && cmds[next_idx].0 == C_RENDER_PASS {
+                                        let Some(next_end) = find_render_pass_end(&cmds, next_idx) else {
+                                            self.coalesce_rej[2].set(self.coalesce_rej[2].get() + 1);
+                                            break;
+                                        };
+                                        if !Self::peek_coalescible_load_pass(
+                                            cmds[next_idx].1,
+                                            ap.color0_id,
+                                            ap.pass_w,
+                                            ap.pass_h,
+                                            target_tex_w,
+                                            target_tex_h,
+                                        ) {
+                                            self.coalesce_rej[3].set(self.coalesce_rej[3].get() + 1);
+                                            break;
+                                        }
+                                        if self.pass_slice_has_coalesce_hazard(
+                                            &cmds,
+                                            next_idx,
+                                            next_end,
+                                            ap.color0_id,
+                                            target_root,
+                                        ) {
+                                            self.coalesce_rej[4].set(self.coalesce_rej[4].get() + 1);
+                                            break;
+                                        }
+                                        if let Some(a) = accum_ra {
+                                            if has_remaining_draws(&cmds, next_idx + 1, next_end) {
+                                                if let Some(b) = self.compute_load_render_area(
+                                                    &PassQuadState::default(),
+                                                    &cmds,
+                                                    next_idx + 1,
+                                                    next_end,
+                                                    ap.pass_w,
+                                                    ap.pass_h,
+                                                    &cb_gpu_written_bufs,
+                                                ) {
+                                                    if a[2] == 0 || a[3] == 0 {
+                                                        accum_ra = Some(b);
+                                                    } else if let Some(u) = Self::rect_union_within_budget(a, b) {
+                                                        accum_ra = Some(u);
+                                                    } else {
+                                                        self.coalesce_rej[5].set(self.coalesce_rej[5].get() + 1);
+                                                        break;
+                                                    }
+                                                } else {
+                                                    // Next pass is unbounded full-screen: coalescing saves 1 RP with <= pixels.
+                                                    accum_ra = None;
+                                                }
                                             }
                                         }
+                                        pass_ranges.push((next_idx, next_end));
+                                        next_idx = next_end + 1;
                                     }
-                                    pass_ranges.push((next_idx, next_end));
-                                    next_idx = next_end + 1;
                                 }
                             }
                         }
@@ -14524,14 +14608,17 @@ mod tests {
             out
         };
 
-        // Valid same-target LoadAction::Load + StoreAction::Store.
+        // Valid same-target LoadAction::Load + StoreAction::Store (both explicit dims and 0/0 default).
         let ok = build_rp_body(0x42, 1, 1, 0, 0, 804, 1748);
-        assert!(State::peek_coalescible_load_pass(&ok, 0x42, 804, 1748));
+        let ok_default_dims = build_rp_body(0x42, 1, 1, 0, 0, 0, 0);
+        assert!(State::peek_coalescible_load_pass(&ok, 0x42, 804, 1748, 804, 1748));
+        assert!(State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 804, 1748, 804, 1748));
         // Reject LoadAction::Clear (2), different target, secondary color, depth, or different dims.
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748));
-        assert!(!State::peek_coalescible_load_pass(&ok, 0x42, 402, 874));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 2, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x99, 1, 1, 0, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0x77, 0, 804, 1748), 0x42, 804, 1748, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&build_rp_body(0x42, 1, 1, 0, 0x88, 804, 1748), 0x42, 804, 1748, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&ok, 0x42, 402, 874, 804, 1748));
+        assert!(!State::peek_coalescible_load_pass(&ok_default_dims, 0x42, 402, 874, 804, 1748));
     }
 }
