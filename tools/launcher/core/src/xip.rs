@@ -219,9 +219,12 @@ pub const SIRI_SSU: &str = "Contents/Frameworks/SiriSSUKitModel.framework/Versio
 /// MessagesApplicationExtensionStub, ...): Xcode.app/Contents/Developer/Platforms/<P>.platform/<this>
 pub const PLATFORM_SUPPORT: &str = "Library/Application Support";
 
-/// Every platform's PLATFORM_SUPPORT dir out of an Xcode.xip into SDK (a darwin SDK bundle: SDK/Developer/Platforms/...),
-/// in one read; the number of files taken
+/// Every platform's PLATFORM_SUPPORT dir out of an Xcode.xip or unpacked Xcode.app into SDK (a darwin SDK bundle:
+/// SDK/Developer/Platforms/...), in one read; the number of files taken
 pub fn platform_support(xip: &Path, sdk: &Path) -> Result<usize> {
+    if xip.is_dir() {
+        return platform_support_app(xip, sdk);
+    }
     let mut n = 0;
     walk(xip, &mut |e, r| {
         let Some(rest) = e.name.strip_prefix("Contents/Developer/Platforms/") else { return Ok(true) };
@@ -233,6 +236,49 @@ pub fn platform_support(xip: &Path, sdk: &Path) -> Result<usize> {
         Ok(true)
     })?;
     Ok(n)
+}
+
+fn platform_support_app(app: &Path, sdk: &Path) -> Result<usize> {
+    let platforms = app.join("Contents/Developer/Platforms");
+    if !platforms.is_dir() {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for e in std::fs::read_dir(&platforms)? {
+        let e = e?;
+        let name = e.file_name();
+        if !name.to_string_lossy().ends_with(".platform") {
+            continue;
+        }
+        let support = e.path().join(PLATFORM_SUPPORT);
+        if support.is_dir() {
+            n += copy_tree(&support, &sdk.join("Developer/Platforms").join(name).join(PLATFORM_SUPPORT))?;
+        }
+    }
+    Ok(n)
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<usize> {
+    let meta = std::fs::symlink_metadata(src)?;
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        let mut n = 0;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            n += copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(n)
+    } else if ft.is_symlink() {
+        std::fs::create_dir_all(dst.parent().unwrap_or(Path::new(".")))?;
+        let _ = std::fs::remove_file(dst);
+        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)?;
+        Ok(0)
+    } else {
+        std::fs::create_dir_all(dst.parent().unwrap_or(Path::new(".")))?;
+        std::fs::copy(src, dst)?;
+        Ok(1)
+    }
 }
 
 /// The members under each PREFIX of an Xcode.xip (paths as in Xcode.app) into its DEST, in one read; the number of
@@ -428,6 +474,17 @@ pub(crate) mod tests {
         assert_eq!(version_plist(&p).unwrap(), (vp.to_vec(), "27.2 27C5".to_string()));
         std::fs::write(&p, xip(&[("./Xcode.app/Contents/Info.plist", 0o100644, vp)], &[])).unwrap();
         assert!(version_plist(&p).is_err());
+        // platform_support from an unpacked Xcode.app directory (files and symlinks)
+        let app = dir.join("Xcode.app");
+        let stub = app.join("Contents/Developer/Platforms/iPhoneSimulator.platform").join(PLATFORM_SUPPORT).join("MessagesApplicationExtensionStub");
+        std::fs::create_dir_all(&stub).unwrap();
+        std::fs::write(stub.join("MessagesApplicationExtensionStub"), b"stub").unwrap();
+        std::os::unix::fs::symlink("MessagesApplicationExtensionStub", stub.join("Alias")).unwrap();
+        let sdk = dir.join("sdk");
+        assert_eq!(platform_support(&app, &sdk).unwrap(), 1);
+        let out_stub = sdk.join("Developer/Platforms/iPhoneSimulator.platform").join(PLATFORM_SUPPORT).join("MessagesApplicationExtensionStub");
+        assert_eq!(std::fs::read(out_stub.join("MessagesApplicationExtensionStub")).unwrap(), b"stub");
+        assert_eq!(std::fs::read_link(out_stub.join("Alias")).unwrap(), Path::new("MessagesApplicationExtensionStub"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

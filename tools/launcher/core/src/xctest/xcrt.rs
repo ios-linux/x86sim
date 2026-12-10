@@ -364,13 +364,12 @@ pub struct Check {
     pub detail: String,
 }
 
-/// `x86sim xcresulttool ARGS` (as xcrun xcresulttool), `setup --xip Xcode.xip`, `check [--json]`, and `_batch` for
-/// tools: a JSON list of argument lists on stdin, [[status, stdout, stderr], ...] on stdout
+/// `x86sim xcresulttool ARGS` (as xcrun xcresulttool), `setup --xip <Xcode.xip> | --xcode-app <Xcode.app>`,
+/// `check [--json]`, and `_batch` for tools: a JSON list of argument lists on stdin, [[status, stdout, stderr], ...]
 pub fn main(a: Vec<String>) -> Result<i32> {
     match a.first().map(String::as_str) {
         Some("setup") => {
-            let xip = (a.get(1).map(String::as_str) == Some("--xip")).then(|| a.get(2)).flatten().ok_or_else(|| crate::exit::fail(2, "usage: x86sim ctl xcrt setup --xip Xcode.xip"))?;
-            setup(Path::new(xip), &mut |l| eprintln!("{l}"))?;
+            setup(parse_setup_arg(&a)?, &mut |l| eprintln!("{l}"))?;
             Ok(0)
         }
         Some("check") => {
@@ -401,6 +400,13 @@ pub fn main(a: Vec<String>) -> Result<i32> {
             let _ = std::io::stderr().write_all(err.as_bytes());
             Ok(rc)
         }
+    }
+}
+
+fn parse_setup_arg(a: &[String]) -> Result<&Path> {
+    match (a.get(1).map(String::as_str), a.get(2)) {
+        (Some("--xip" | "--xcode-app"), Some(p)) if a.len() == 3 => Ok(Path::new(p)),
+        _ => Err(crate::exit::fail(2, "usage: x86sim ctl xcrt setup --xip <Xcode.xip> | --xcode-app <Xcode.app>")),
     }
 }
 
@@ -437,5 +443,14 @@ mod tests {
             assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap());
             let _ = std::fs::remove_file(&dst);
         }
+    }
+
+    #[test]
+    fn setup_accepts_xip_or_xcode_app() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_setup_arg(&s(&["setup", "--xip", "/a/Xcode.xip"])).unwrap(), Path::new("/a/Xcode.xip"));
+        assert_eq!(parse_setup_arg(&s(&["setup", "--xcode-app", "/a/Xcode.app"])).unwrap(), Path::new("/a/Xcode.app"));
+        assert!(parse_setup_arg(&s(&["setup"])).is_err());
+        assert!(parse_setup_arg(&s(&["setup", "--xip", "/a/Xcode.xip", "extra"])).is_err());
     }
 }

@@ -124,10 +124,15 @@ pub fn extract(src: &Path, members: &[(String, PathBuf)], say: &mut dyn FnMut(&s
 }
 
 fn take(src: &Path, root: &Path, members: &[(String, PathBuf)], say: &mut dyn FnMut(&str)) -> Result<Stamp> {
-    let pkg = if src.is_dir() { src.join(crate::xip::SYSTEM_RESOURCES) } else { src.to_path_buf() };
-    say(&format!("reading {} (the archive is streamed until the parts asked for)", src.display()));
+    let is_app = src.is_dir();
+    let pkg = if is_app { src.join(crate::xip::SYSTEM_RESOURCES) } else { src.to_path_buf() };
+    say(&if is_app {
+        format!("reading {}", src.display())
+    } else {
+        format!("reading {} (the archive is streamed until the parts asked for)", src.display())
+    });
     let (mut files, mut version, mut xcode) = (0, None::<plist::Dictionary>, None::<plist::Dictionary>);
-    let mut left: Vec<&str> = members.iter().map(|m| m.0.as_str()).chain([XCODE_VERSION]).collect();
+    let mut left: Vec<&str> = if is_app { vec![] } else { members.iter().map(|m| m.0.as_str()).chain([XCODE_VERSION]).collect() };
     left.sort();
     left.dedup();
     crate::xip::system_resources(
@@ -172,8 +177,26 @@ fn take(src: &Path, root: &Path, members: &[(String, PathBuf)], say: &mut dyn Fn
             Ok(!left.is_empty())
         },
     )?;
-    left.retain(|m| *m != XCODE_VERSION);
-    anyhow::ensure!(left.is_empty(), "{}: not in it: {}", src.display(), left.join(", "));
+    if is_app {
+        let vp = src.join(XCODE_VERSION);
+        if vp.is_file() {
+            xcode = Some(plist::from_file(&vp)?);
+        }
+        let mut missing = vec![];
+        for (member, dest) in members {
+            let p = src.join(member);
+            if p.is_file() {
+                std::fs::create_dir_all(dest.parent().unwrap_or(Path::new(".")))?;
+                std::fs::copy(&p, dest)?;
+            } else {
+                missing.push(member.as_str());
+            }
+        }
+        anyhow::ensure!(missing.is_empty(), "{}: not in it: {}", src.display(), missing.join(", "));
+    } else {
+        left.retain(|m| *m != XCODE_VERSION);
+        anyhow::ensure!(left.is_empty(), "{}: not in it: {}", src.display(), left.join(", "));
+    }
     anyhow::ensure!(files > 0, "{}: no CoreSimulator platform files in it", src.display());
     let get = |d: &Option<plist::Dictionary>, k: &str| d.as_ref().and_then(|d| d.get(k)).and_then(|v| v.as_string()).map(String::from);
     let meta = std::fs::metadata(src)?;
@@ -235,6 +258,30 @@ mod tests {
         // a member not in the .xip fails and leaves the old tree
         assert!(extract_into(&src, &out, &[("Contents/none".into(), d.join("m/none"))], &mut |_| {}).is_err());
         assert_eq!(problem_in(&out, None), None);
+
+        // unpacked Xcode.app directory fixture: extracts XcodeSystemResources.pkg and direct members
+        let xcode_app = d.join("Xcode.app");
+        let pkg_path = xcode_app.join(crate::xip::SYSTEM_RESOURCES);
+        std::fs::create_dir_all(pkg_path.parent().unwrap()).unwrap();
+        let pkg_bytes = crate::xip::tests::xar(&[("Bom", b"bom"), ("Payload", &crate::xip::tests::pbzx(&crate::xip::tests::cpio(&pkg), 64))]);
+        std::fs::write(&pkg_path, pkg_bytes).unwrap();
+        std::fs::write(xcode_app.join("Contents/version.plist"), &xc).unwrap();
+        std::fs::create_dir_all(xcode_app.join("Contents/Developer/usr/bin")).unwrap();
+        let tool = xcode_app.join("Contents/Developer/usr/bin/tool");
+        std::fs::write(&tool, b"tool-app").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out_app = d.join("applesim-app");
+        let members_app = [("Contents/Developer/usr/bin/tool".to_string(), d.join("m-app/tool")), ("Contents/version.plist".to_string(), d.join("m-app/version.plist"))];
+        let line_app = extract_into(&xcode_app, &out_app, &members_app, &mut |_| {}).unwrap();
+        assert!(line_app.contains("CoreSimulator 1174.21, 16 files"), "{line_app}");
+        assert_eq!(problem_in(&out_app, None), None);
+        assert_eq!(std::fs::read(d.join("m-app/tool")).unwrap(), b"tool-app");
+        assert_eq!(std::fs::metadata(d.join("m-app/tool")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(d.join("m-app/version.plist")).unwrap(), xc);
+        let stamp_app: serde_json::Value = serde_json::from_slice(&std::fs::read(out_app.join("stamp.json")).unwrap()).unwrap();
+        assert_eq!((stamp_app["format"].as_u64(), stamp_app["xcode"].as_str(), stamp_app["files"].as_u64()), (Some(FORMAT), Some("27.2"), Some(16)));
+        assert!(extract_into(&xcode_app, &out_app, &[("Contents/none".into(), d.join("m-app/none"))], &mut |_| {}).is_err());
+        assert_eq!(problem_in(&out_app, None), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

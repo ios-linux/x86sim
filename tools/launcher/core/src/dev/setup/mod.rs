@@ -172,7 +172,7 @@ fn warn_user_tools(say: Say) {
 /// (1 when the SDK still needs an Xcode.xip).
 pub fn run_installer(mode: Option<&str>, xip: Option<&Path>, repair: bool, say: Say) -> Result<i32> {
     if let Some(x) = xip {
-        anyhow::ensure!(x.is_file(), "{} is not a file", x.display());
+        anyhow::ensure!(x.is_file() || x.is_dir(), "{} is not a file or directory", x.display());
     }
     let mut rc = match toolchain(mode, xip, repair, say) {
         Ok(rc) => rc,
@@ -182,19 +182,20 @@ pub fn run_installer(mode: Option<&str>, xip: Option<&Path>, repair: bool, say: 
         }
     };
     // Apple's simulator parts the phones run (SimulatorHID, CoreSimulatorBridge) and Apple's xcresulttool and xctest
-    // agents from the same Xcode, in one read of the archive: needed, so a failure fails the step
-    if let Some(x) = xip.filter(|_| rc == 0) {
+    // agents from the same Xcode, in one read of the archive (or unpacked Xcode.app): needed, so a failure fails the step
+    let app = (!repair && mode != Some("no-xcode")).then(sdk::source_app).flatten();
+    if let Some(x) = xip.or(app.as_deref()).filter(|_| rc == 0) {
         say("== xcode: Apple's simulator parts, xcresulttool for the phones");
         if let Err(e) = crate::xctest::xcrt::setup(x, say) {
-            say(&format!("Apple's simulator parts / xcresulttool: {e:#}; retry: x86sim dev setup sdk --xip <Xcode.xip>"));
+            say(&format!("Apple's simulator parts / xcresulttool: {e:#}; retry: x86sim dev setup sdk --xip <Xcode.xip|Xcode.app>"));
             rc = 1;
         }
-    }
-    // the same Xcode's 3D device models (the iPhone Duo's, for the 3D phone): a failure here fails nothing else
-    if let Some(x) = xip.filter(|_| rc == 0) {
-        say("== xcode: 3D device models");
-        if let Err(e) = crate::devicemodel::extract(x, say) {
-            say(&format!("device models: {e:#} (the 3D phone keeps its own model)"));
+        // the same Xcode's 3D device models (the iPhone Duo's, for the 3D phone): a failure here fails nothing else
+        if rc == 0 {
+            say("== xcode: 3D device models");
+            if let Err(e) = crate::devicemodel::extract(x, say) {
+                say(&format!("device models: {e:#} (the 3D phone keeps its own model)"));
+            }
         }
     }
     Ok(rc)
