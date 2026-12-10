@@ -292,6 +292,19 @@ void fault_call(void *p) {
     }
     if (alt) { old.ss_flags = 0; sigaltstack(&old, nullptr); }
 }
+// guest_backtrace's frame chain, read with process_vm_readv: a bad frame pointer ends the walk instead of faulting
+// inside this fault's handling
+void fault_backtrace(GuestThread &t) {
+    u64 fp = t.x(29);
+    for (int k = 0; k < 32 && fp > 0x10000 && !(fp & 7); k++) {
+        u64 fr[2];
+        iovec l{fr, sizeof fr}, r{(void *)fp, sizeof fr};
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)sizeof fr) break;
+        logf("  #%d %#lx %s", k, (unsigned long)fr[1], where(fr[1]).c_str());
+        if (fr[0] <= fp) break;
+        fp = fr[0];
+    }
+}
 }  // namespace
 int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt) {
     if (!guest_sig_handled(t, sig)) return 0;
@@ -310,8 +323,22 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
     const u64 irsp = (u64)uc->uc_mcontext.gregs[REG_RSP], here = (u64)__builtin_frame_address(0);
     // said before the handler too: a crash reporter's handler that re-raises the signal never returns, so the line after
     // it never came and the log had only the re-raise ("signal 7 sent by pid 0 (code -6), no guest action": x86sim#231)
-    logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: the guest's handler runs", sig, code, (unsigned long)pc,
-         (unsigned long)addr, in_jit ? "" : " (not translated code)");
+    // Where it was: a bare pc is an address nobody can place in another process (x86sim#264, a Unity player's fault
+    // "at pc 0x2dcac9858 (not translated code)"). Guest code (translated or interpreted): the image and offset of pc and
+    // lr, and the guest's frames for the first faults of a process. A thunk's native code: the thunk only (it may
+    // have faulted inside the host's malloc, which naming the image would take again).
+    const bool interp = !in_jit && t.jit->InInterpreter();
+    const char *thunk = !in_jit && !interp && t.in_thunk >= 0 ? g_thunks[t.in_thunk].name.c_str() : nullptr;
+    const char *at = in_jit ? "" : interp ? " (interpreted code)" : " (native code of a thunk)";
+    if (in_jit || interp) {
+        logf("guest signal %d (code %d) at pc %#lx %s%s addr %#lx lr %#lx %s: the guest's handler runs", sig, code,
+             (unsigned long)pc, where(pc).c_str(), at, (unsigned long)addr, (unsigned long)t.x(30), where(t.x(30)).c_str());
+        static std::atomic<int> traced{0};
+        if (traced.fetch_add(1) < 4) fault_backtrace(t);
+    } else {
+        logf("guest signal %d (code %d) at pc %#lx (native code of thunk %s) addr %#lx: the guest's handler runs", sig,
+             code, (unsigned long)pc, thunk ? thunk : "-", (unsigned long)addr);
+    }
     FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
     if (f.switched) {
         // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
@@ -322,7 +349,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
     } else fault_call(&f);
     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
-         in_jit ? "" : " (not translated code)", f.changed ? "changed the context, resuming at pc " : "returned, retrying",
+         at, f.changed ? "changed the context, resuming at pc " : "returned, retrying",
          f.changed ? where(t.jit->GetPC()).c_str() : "");
     return f.changed ? 2 : 1;
 }
