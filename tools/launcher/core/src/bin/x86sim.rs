@@ -39,33 +39,18 @@ const SETTINGS: &[&str] = &["ui", "status_bar", "statusbar", "pbcopy", "pbpaste"
 const SIMTOUCH: &[&str] = &["pinch", "pan2", "home", "lock", "crown", "openurl", "app", "dismiss", "raw", "button", "shake", "rotate", "orientation", "biometric", "gamepad", "memwarn", "pointer", "gesture", "appswitcher", "standby", "trackpad"];
 // the agent commands, in points (ax)
 const AX: &[&str] = &["snapshot", "snap", "find", "long-press", "scroll", "scroll-to", "wait-for", "press", "fill", "drag", "set-value", "expect", "app-state", "ps", "type", "keyboard", "gpu", "translator", "capture", "compare", "documents", "docs", "net", "record"];
-// subcommands handled outside the SIMCTL/SETTINGS/SIMTOUCH/AX tables (for AppRun's fallback routing)
-const CLI_CMDS: &[&str] = &[
-    "tool", "ctl", "aot", "mcp", "help", "wait", "device", "runtime", "logs", "screenshot", "shot", "tap", "swipe", "key",
-    "ax-audit", "ax-inspect", "ax-action", "open", "gui", "launcher", "view", "serve", "share", "inspect", "profile", "text",
-    "fps", "check", "host-check", "test", "xctest", "xcresulttool", "debug", "limits", "start", "stop", "restart", "pool",
-    "env", "saved", "appinfo", "install_app_data", "icloud_sync", "getenv", "upgrade", "logverbose", "monitor", "diagnose",
-    "darwinup", "pair", "unpair", "pair_activate", "pair_set", "list", "build", "dev", "account", "devapp", "repos",
-    "upstream-sync",
-];
-
-/// Whether an `AppRun` fallback leading argument belongs to the `x86sim` CLI rather than `x86sim open [PAGE|DEVICE]`.
-/// `"home"` stays excluded so `x86sim.AppImage home` still opens the hub home page (`serve.rs`); the Home button remains
-/// reachable via `x86sim.AppImage x86sim home` or `--phone NAME home`.
-fn is_cli_arg(arg: &str) -> bool {
-    arg.starts_with('-')
-        || CLI_CMDS.contains(&arg)
-        || SIMCTL.contains(&arg)
-        || SETTINGS.contains(&arg)
-        || AX.contains(&arg)
-        || (arg != "home" && SIMTOUCH.contains(&arg))
+/// Whether an `AppRun` fallback leading argument opens in the hub (`x86sim open [PAGE|DEVICE]`): a hub page, or the
+/// name of a device that exists. Everything else (commands, flags, typos) goes to the `x86sim` CLI, which reports an
+/// unknown command itself, so no list of commands is kept here.
+fn opens_in_hub(arg: &str) -> bool {
+    !arg.starts_with('-') && (serve::PAGES.contains(&arg) || x86sim_core::instance::find(arg).is_some())
 }
 
-/// Resolves an `AppRun` fallback invocation (`_apprun ...`): CLI subcommands and flags strip `_apprun` (`Ok`),
-/// while hub pages and device names rewrite to `x86sim open ...` (`Err`).
+/// Resolves an `AppRun` fallback invocation (`_apprun ...`): hub pages, device names and no argument rewrite to
+/// `x86sim open ...` (`Err`); anything else strips `_apprun` and runs as a CLI command (`Ok`).
 fn resolve_apprun(mut raw: Vec<std::ffi::OsString>) -> std::result::Result<Vec<std::ffi::OsString>, Vec<String>> {
     let rest = raw.split_off(2);
-    if rest.first().is_some_and(|a| is_cli_arg(&a.to_string_lossy())) {
+    if rest.first().is_some_and(|a| !opens_in_hub(&a.to_string_lossy())) {
         raw.truncate(1);
         raw.extend(rest);
         Ok(raw)
@@ -408,7 +393,7 @@ fn logs(a: Vec<String>) -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cli_arg, leading, resolve_apprun};
+    use super::{leading, opens_in_hub, resolve_apprun};
 
     #[test]
     fn leading_device() {
@@ -424,11 +409,11 @@ mod tests {
 
     #[test]
     fn apprun_routing() {
-        for cmd in ["pool", "check", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "--help", "-h", "--phone", "-p"] {
-            assert!(is_cli_arg(cmd), "{cmd} should route to CLI");
+        for cmd in ["pool", "check", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "bogus-cmd", "--help", "-h", "--phone", "-p"] {
+            assert!(!opens_in_hub(cmd), "{cmd} should route to CLI");
         }
-        for page_or_device in ["devices", "versions", "ios", "pretranslate", "pre-translate", "settings", "setup", "develop", "add", "home", "qa", "iphone-17"] {
-            assert!(!is_cli_arg(page_or_device), "{page_or_device} should route to open");
+        for page in ["devices", "versions", "ios", "pretranslate", "pre-translate", "settings", "setup", "develop", "add", "home"] {
+            assert!(opens_in_hub(page), "{page} should route to open");
         }
         let os = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
         assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "--phone", "qa", "snapshot"])), Ok(os(&["x86sim", "--phone", "qa", "snapshot"])));

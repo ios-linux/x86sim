@@ -90,6 +90,9 @@ fn or_exit<T>(r: anyhow::Result<T>) -> T {
     })
 }
 
+/// The hub pages `x86sim open PAGE` takes (anything else is a device name)
+pub const PAGES: &[&str] = &["devices", "home", "versions", "ios", "aot", "pretranslate", "pre-translate", "settings", "setup", "develop", "add"];
+
 pub fn main(args: Vec<String>) {
     // printing into a closed pipe (`| head`) ends quietly; the server itself ignores SIGPIPE (run)
     unsafe {
