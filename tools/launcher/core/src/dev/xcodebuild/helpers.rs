@@ -100,10 +100,18 @@ pub fn namespace(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
     a.extend([tools::exe().display().to_string(), "tool".into(), "binfmt".into(), dir.join("macho").display().to_string()]);
     let ok = Command::new(&bwrap).args(&a).args(["/bin/sh", "-c", "test -x /usr/bin/what && test -x /usr/libexec/PlistBuddy && test -d /private/tmp/ && test -e /proc/sys/fs/binfmt_misc/macho-x86_64 && echo 7 | grep -q '^\\d$'"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("x86sim: bwrap cannot give Swift Build its namespace here (unprivileged user namespaces with overlayfs and binfmt_misc are needed); Core ML models and macOS programs in script phases will not build");
+        eprintln!("{}", bwrap_unavailable_note(crate::setup::apparmor_userns_restricted()));
         return None;
     }
     Some((bwrap, a))
+}
+
+fn bwrap_unavailable_note(apparmor: bool) -> &'static str {
+    if apparmor {
+        "x86sim: bwrap cannot give Swift Build its namespace here (AppArmor restricts unprivileged user namespaces: kernel.apparmor_restrict_unprivileged_userns=1; allow with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0); Core ML models and macOS programs in script phases will not build"
+    } else {
+        "x86sim: bwrap cannot give Swift Build its namespace here (unprivileged user namespaces with overlayfs and binfmt_misc are needed); Core ML models and macOS programs in script phases will not build"
+    }
 }
 
 /// The build parameters (and the request that carries them) as Swift Build should read them:
@@ -1464,5 +1472,16 @@ mod icon_tests {
         let out2: serde_json::Value = serde_json::from_slice(&std::fs::read(&pif).unwrap()).unwrap();
         assert_ne!(out2[1]["signature"], out[1]["signature"]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bwrap_note_tests {
+    #[test]
+    fn apparmor_note_names_sysctl() {
+        let a = super::bwrap_unavailable_note(true);
+        assert!(a.contains("kernel.apparmor_restrict_unprivileged_userns=1") && a.contains("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"), "{a}");
+        let g = super::bwrap_unavailable_note(false);
+        assert!(g.contains("overlayfs and binfmt_misc"), "{g}");
     }
 }

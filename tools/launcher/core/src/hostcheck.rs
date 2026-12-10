@@ -53,11 +53,7 @@ pub fn run(aot: bool) -> Report {
     let mut checks: Vec<Item> = crate::setup::checks().into_iter().map(|c| item(c.name, c.level, c.detail, c.fix)).collect();
     // Darling's mode: the setup check says installed / no-root; say which isolation a phone gets
     if !crate::setup::userns() && !crate::setup::nonroot() {
-        if let Some(why) = crate::setup::userns_blocker() {
-            checks.push(item("User namespaces", Level::Warn, why, "Darling runs setuid root instead (installed once with your password)."));
-        } else {
-            checks.push(item("User namespaces", Level::Ok, "available (Darling here is the setuid build)", ""));
-        }
+        checks.push(userns_item(crate::setup::userns_blocker()));
     }
     // the GPU a phone gets by default (its GPU setting "auto")
     checks.push(match crate::gpu::list() {
@@ -132,6 +128,19 @@ fn limits_item(st: &crate::limits::Status) -> Item {
         item("Limits", Level::Ok, parts.join(", "), "")
     } else {
         item("Limits", Level::Warn, parts.join(", "), format!("A boot now is refused: {}. Settings: ~/.config/x86sim/limits.env or x86sim limits set (docs/LIMITS.md).", st.reasons.join("; ")))
+    }
+}
+
+/// The "User namespaces" line when Darling runs in system (setuid) mode.
+fn userns_item(blocker: Option<&str>) -> Item {
+    match blocker {
+        Some(why) => item(
+            "User namespaces",
+            Level::Warn,
+            why,
+            "Darling runs setuid root instead (installed once with your password); x86sim tool xcodebuild still needs unprivileged user namespaces (bwrap) for Core ML models and macOS script phases.",
+        ),
+        None => item("User namespaces", Level::Ok, "available (Darling here is the setuid build)", ""),
     }
 }
 
@@ -232,5 +241,16 @@ mod translator_tests {
         assert!(m.fix.contains("older than the image"));
         assert_eq!(translator_item(true, None, Some("older than the source".into())).unwrap().level, Level::Warn);
         assert_eq!(translator_item(true, None, None).unwrap().level, Level::Ok);
+    }
+
+    #[test]
+    fn userns_line() {
+        let w = userns_item(Some("AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1; allow with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)"));
+        assert_eq!((w.level, w.name.as_str()), (Level::Warn, "User namespaces"));
+        assert!(w.detail.contains("kernel.apparmor_restrict_unprivileged_userns=1"));
+        assert!(w.fix.contains("setuid root") && w.fix.contains("x86sim tool xcodebuild") && w.fix.contains("bwrap"));
+        let ok = userns_item(None);
+        assert_eq!((ok.level, ok.name.as_str()), (Level::Ok, "User namespaces"));
+        assert!(ok.fix.is_empty());
     }
 }

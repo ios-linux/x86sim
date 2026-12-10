@@ -387,18 +387,35 @@ fn vulkan_icd_files() -> Vec<PathBuf> {
     files
 }
 
-/// Why the AppImage's no-root (userns) mode cannot run here, as AppRun probes it (#13, #35): None when it can.
-pub fn userns_blocker() -> Option<&'static str> {
-    let ok = |args: &[&str]| Command::new("unshare").args(args).arg("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if !ok(&["-r", "-m"]) {
-        Some("this system blocks unprivileged user namespaces")
-    } else if !Path::new("/opt").is_dir() {
+/// Whether Ubuntu/AppArmor restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`).
+pub fn apparmor_userns_restricted() -> bool {
+    apparmor_userns_restricted_in(Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"))
+}
+
+fn apparmor_userns_restricted_in(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| s.trim() == "1")
+}
+
+fn userns_blocker_with(unshare_user: bool, opt_exists: bool, unshare_proc: bool, apparmor: bool) -> Option<&'static str> {
+    if !unshare_user {
+        Some(if apparmor {
+            "AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1; allow with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)"
+        } else {
+            "this system blocks unprivileged user namespaces"
+        })
+    } else if !opt_exists {
         Some("/opt does not exist (create it once: sudo mkdir /opt; on NixOS systemd.tmpfiles.rules = [ \"d /opt 0755 root root -\" ])")
-    } else if !ok(&["-r", "-m", "-p", "-f", "--mount-proc"]) {
+    } else if !unshare_proc {
         Some("a new process namespace cannot mount its /proc here (a container that masks parts of /proc)")
     } else {
         None
     }
+}
+
+/// Why the AppImage's no-root (userns) mode cannot run here, as AppRun probes it (#13, #35): None when it can.
+pub fn userns_blocker() -> Option<&'static str> {
+    let ok = |args: &[&str]| Command::new("unshare").args(args).arg("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    userns_blocker_with(ok(&["-r", "-m"]), Path::new("/opt").is_dir(), ok(&["-r", "-m", "-p", "-f", "--mount-proc"]), apparmor_userns_restricted())
 }
 
 /// Links an iOS runtime that's already on disk (another checkout's runtimes/<dir>, or a previous install) into
@@ -457,4 +474,35 @@ pub fn needed() -> bool {
         return false;
     }
     load_state().done_version.is_empty() || darling_state() != DarlingState::Ready || !crate::host::runtimes().iter().any(|r| r.present)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apparmor_userns_sysctl_parsing() {
+        let d = std::env::temp_dir().join(format!("x86sim-setup-apparmor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("sysctl");
+        assert!(!apparmor_userns_restricted_in(&f));
+        std::fs::write(&f, "1\n").unwrap();
+        assert!(apparmor_userns_restricted_in(&f));
+        std::fs::write(&f, "0\n").unwrap();
+        assert!(!apparmor_userns_restricted_in(&f));
+        std::fs::write(&f, "").unwrap();
+        assert!(!apparmor_userns_restricted_in(&f));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn userns_blocker_messages() {
+        let app = userns_blocker_with(false, true, true, true).unwrap();
+        assert!(app.contains("kernel.apparmor_restrict_unprivileged_userns=1") && app.contains("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"), "{app}");
+        assert_eq!(userns_blocker_with(false, true, true, false), Some("this system blocks unprivileged user namespaces"));
+        assert!(userns_blocker_with(true, false, true, false).unwrap().contains("/opt does not exist"));
+        assert!(userns_blocker_with(true, true, false, false).unwrap().contains("/proc"));
+        assert_eq!(userns_blocker_with(true, true, true, true), None);
+    }
 }
