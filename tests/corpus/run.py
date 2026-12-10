@@ -206,6 +206,14 @@ def run_app(app, a, work, phone, log):
             busy = [p.get("state", "") for p in procs if not p.get("state", "").startswith(("foreground", "running", "background"))]
             if not procs or busy:
                 return dict(res, status="hung" if procs else "died", detail="after %d s: %s" % (app["alive_s"], ", ".join(busy) or "not running"))
+            # and an agent reading its screen must not kill it: the first snapshot turns accessibility on inside the
+            # running app, which then loads ~130 accessibility bundles (#231: a Unity game died within 1 s)
+            m.call("snapshot")
+            time.sleep(5)
+            m.call("app_state", bundle_id=run.get("bundle_id", ""))
+            if not [p for x in m.data().get("apps", []) for p in x.get("processes", [])]:
+                logs, _ = m.call("app_logs", bundle_id=run.get("bundle_id", ""), lines=60)
+                return dict(res, status="died", detail="after a snapshot: " + logs.strip()[-2400:])
         if t.get("passed"):
             return dict(res, status="ok")
         logs, _ = m.call("app_logs", bundle_id=run.get("bundle_id", ""), lines=60)
