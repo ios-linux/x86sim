@@ -39,17 +39,59 @@ const SETTINGS: &[&str] = &["ui", "status_bar", "statusbar", "pbcopy", "pbpaste"
 const SIMTOUCH: &[&str] = &["pinch", "pan2", "home", "lock", "crown", "openurl", "app", "dismiss", "raw", "button", "shake", "rotate", "orientation", "biometric", "gamepad", "memwarn", "pointer", "gesture", "appswitcher", "standby", "trackpad"];
 // the agent commands, in points (ax)
 const AX: &[&str] = &["snapshot", "snap", "find", "long-press", "scroll", "scroll-to", "wait-for", "press", "fill", "drag", "set-value", "expect", "app-state", "ps", "type", "keyboard", "gpu", "translator", "capture", "compare", "documents", "docs", "net", "record"];
+/// Whether an `AppRun` fallback leading argument opens in the hub (`x86sim open [PAGE|DEVICE]`): a hub page, or the
+/// name of a device that exists. Everything else (commands, flags, typos) goes to the `x86sim` CLI, which reports an
+/// unknown command itself, so no list of commands is kept here.
+fn opens_in_hub(arg: &str) -> bool {
+    !arg.starts_with('-') && (serve::PAGES.contains(&arg) || x86sim_core::instance::find(arg).is_some())
+}
+
+/// Resolves an `AppRun` fallback invocation (`_apprun ...`): hub pages, device names and no argument rewrite to
+/// `x86sim open ...` (`Err`); anything else strips `_apprun` and runs as a CLI command (`Ok`).
+fn resolve_apprun(mut raw: Vec<std::ffi::OsString>) -> std::result::Result<Vec<std::ffi::OsString>, Vec<String>> {
+    let rest = raw.split_off(2);
+    if rest.first().is_some_and(|a| !opens_in_hub(&a.to_string_lossy())) {
+        raw.truncate(1);
+        raw.extend(rest);
+        Ok(raw)
+    } else {
+        let mut open_args = vec!["open".to_string()];
+        open_args.extend(rest.into_iter().map(|s| s.to_string_lossy().into_owned()));
+        Err(open_args)
+    }
+}
 
 fn main() -> ExitCode {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw = if raw.get(1).is_some_and(|a| a == "_apprun") {
+        match resolve_apprun(raw) {
+            Ok(cli) => cli,
+            Err(open_args) => {
+                // SAFETY: before any thread; `| head` ends quietly
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                config::apply();
+                x86sim_core::log::init("x86sim");
+                serve::main(open_args);
+                return ExitCode::from(0);
+            }
+        }
+    } else {
+        raw
+    };
+    dispatch(raw)
+}
+
+fn dispatch(raw: Vec<std::ffi::OsString>) -> ExitCode {
     // `x86sim tool NAME`: programs other programs run by name (xcrun runs thousands of times a build): before anything
-    if std::env::args_os().nth(1).is_some_and(|a| a == "tool") {
-        return x86sim_core::dev::tools::main(std::env::args_os().skip(2).collect());
+    if raw.get(1).is_some_and(|a| a == "tool") {
+        return x86sim_core::dev::tools::main(raw.into_iter().skip(2).collect());
     }
+    let str_args: Vec<String> = raw.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     // the tools that were programs of their own: their arguments, signals and environment as then
-    let tool = std::env::args().nth(1).filter(|t| ["ctl", "aot", "mcp"].contains(&t.as_str()));
+    let tool = str_args.get(1).filter(|t| ["ctl", "aot", "mcp"].contains(&t.as_str()));
     if let Some(t) = tool {
-        name_process(&t);
-        let a = std::env::args().skip(2).collect();
+        name_process(t);
+        let a = str_args[2..].to_vec();
         return match t.as_str() {
             "ctl" => ctl::main(a),
             "aot" => aot_cmd::main(a),
@@ -60,7 +102,7 @@ fn main() -> ExitCode {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let ring_given = std::env::var_os("SIMFB_RING_LINUX").is_some();
     config::apply();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(&raw);
     if let Some(p) = &cli.phone {
         let Some(i) = pick(p) else {
             eprintln!("x86sim: no device {p}");
@@ -351,7 +393,7 @@ fn logs(a: Vec<String>) -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
-    use super::leading;
+    use super::{leading, opens_in_hub, resolve_apprun};
 
     #[test]
     fn leading_device() {
@@ -363,5 +405,21 @@ mod tests {
         assert!(l("erase", &["qa"]) && !l("pbcopy", &["text"]) && !l("env", &["--dry-run"]) && !l("env", &["show"]));
         assert!(l("record", &["qa", "stop"]) && !l("record", &["start", "a.mp4"]));
         assert!(!l("snapshot", &["qa"]) && !l("logs", &["job"]) && l("logs", &["qa", "job"]));
+    }
+
+    #[test]
+    fn apprun_routing() {
+        for cmd in ["pool", "check", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "bogus-cmd", "--help", "-h", "--phone", "-p"] {
+            assert!(!opens_in_hub(cmd), "{cmd} should route to CLI");
+        }
+        for page in ["devices", "versions", "ios", "pretranslate", "pre-translate", "settings", "setup", "develop", "add", "home"] {
+            assert!(opens_in_hub(page), "{page} should route to open");
+        }
+        let os = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "--phone", "qa", "snapshot"])), Ok(os(&["x86sim", "--phone", "qa", "snapshot"])));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "pool", "up", "1"])), Ok(os(&["x86sim", "pool", "up", "1"])));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "setup"])), Err(vec!["open".into(), "setup".into()]));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "home"])), Err(vec!["open".into(), "home".into()]));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun"])), Err(vec!["open".into()]));
     }
 }

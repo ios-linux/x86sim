@@ -90,6 +90,9 @@ fn or_exit<T>(r: anyhow::Result<T>) -> T {
     })
 }
 
+/// The hub pages `x86sim open PAGE` takes (anything else is a device name)
+pub const PAGES: &[&str] = &["devices", "home", "versions", "ios", "aot", "pretranslate", "pre-translate", "settings", "setup", "develop", "add"];
+
 pub fn main(args: Vec<String>) {
     // printing into a closed pipe (`| head`) ends quietly; the server itself ignores SIGPIPE (run)
     unsafe {
@@ -108,7 +111,7 @@ pub fn main(args: Vec<String>) {
             d => match x86sim_core::instance::find(d) {
                 Some(i) => format!("phone/{}", share::server::pct_encode(&i.id)),
                 None => {
-                    eprintln!("x86sim open: no page or device {d:?}");
+                    eprintln!("x86sim open: no page or device {d:?} (for CLI commands, run `x86sim help` or `x86sim.AppImage x86sim <command>`)");
                     std::process::exit(2)
                 }
             },

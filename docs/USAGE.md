@@ -57,7 +57,7 @@ running; `x86sim serve stop` stops the hub.
 ## Command line
 
 `x86sim` follows `xcrun simctl` where there is an equivalent. From the AppImage it is
-`./x86sim-*.AppImage x86sim <command>`; in a checkout it is `cli/x86sim`.
+`./x86sim-*.AppImage <command>` (or `./x86sim-*.AppImage x86sim <command>`); in a checkout it is `cli/x86sim`.
 
 ```sh
 x86sim device models                          # the models a device can be
