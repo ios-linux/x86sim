@@ -407,7 +407,7 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `host_pid` | integer | always | the Linux pid |
 | `memory_mb` | number | always |  |
 | `pid` | integer | always | the pid inside the phone (Darling's pid namespace) |
-| `state` | string | always | foreground, background, suspended, running (no UI reader: not a UIKit process, or not yet) |
+| `state` | string | always | foreground, foreground (inactive), background, suspended, busy (main thread not answering), not responding (no thread answers and nothing suspended it: hung, or held by a debugger), running (no UI reader: not a UIKit process, or not yet) |
 | `uptime_ms` | integer | always |  |
 <!-- /fields -->
 
