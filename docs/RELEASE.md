@@ -94,8 +94,8 @@ launcher, so AppRun copies the payload out once per version):
 
 AppRun sets `X86SIM_ROOT`, `X86SIM_SCRATCH`, `PATH` (bundled ipsw/7z), `A64_PREFIX_HEAL=0` (no
 Darling build tree to heal from). Subcommands: `x86sim.AppImage
-[open|aot|mcp|dev|serve|x86sim|shell|install-desktop|uninstall-desktop|version]`; every other command-line tool is
-reached through `x86sim.AppImage x86sim <command>`.
+[open|aot|mcp|dev|serve|x86sim|<command>|shell|install-desktop|uninstall-desktop|version]`; CLI subcommands and flags
+run directly (or through `x86sim.AppImage x86sim <command>`), while a page or device name opens in the hub.
 In the checkout nothing changes: `repo_root()` is still the repo, `setup::needed()` is false, the Setup page only checks.
 
 ## 3. Root: three modes

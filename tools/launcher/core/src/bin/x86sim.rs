@@ -39,17 +39,74 @@ const SETTINGS: &[&str] = &["ui", "status_bar", "statusbar", "pbcopy", "pbpaste"
 const SIMTOUCH: &[&str] = &["pinch", "pan2", "home", "lock", "crown", "openurl", "app", "dismiss", "raw", "button", "shake", "rotate", "orientation", "biometric", "gamepad", "memwarn", "pointer", "gesture", "appswitcher", "standby", "trackpad"];
 // the agent commands, in points (ax)
 const AX: &[&str] = &["snapshot", "snap", "find", "long-press", "scroll", "scroll-to", "wait-for", "press", "fill", "drag", "set-value", "expect", "app-state", "ps", "type", "keyboard", "gpu", "translator", "capture", "compare", "documents", "docs", "net", "record"];
+// subcommands handled outside the SIMCTL/SETTINGS/SIMTOUCH/AX tables (for AppRun's fallback routing)
+const CLI_CMDS: &[&str] = &[
+    "tool", "ctl", "aot", "mcp", "help", "wait", "device", "runtime", "logs", "screenshot", "shot", "tap", "swipe", "key",
+    "ax-audit", "ax-inspect", "ax-action", "open", "gui", "launcher", "view", "serve", "share", "inspect", "profile", "text",
+    "fps", "check", "host-check", "test", "xctest", "xcresulttool", "debug", "limits", "start", "stop", "restart", "pool",
+    "env", "saved", "appinfo", "install_app_data", "icloud_sync", "getenv", "upgrade", "logverbose", "monitor", "diagnose",
+    "darwinup", "pair", "unpair", "pair_activate", "pair_set", "list", "build", "dev", "account", "devapp", "repos",
+    "upstream-sync",
+];
+
+/// Whether an `AppRun` fallback leading argument belongs to the `x86sim` CLI rather than `x86sim open [PAGE|DEVICE]`.
+/// `"home"` stays excluded so `x86sim.AppImage home` still opens the hub home page (`serve.rs`); the Home button remains
+/// reachable via `x86sim.AppImage x86sim home` or `--phone NAME home`.
+fn is_cli_arg(arg: &str) -> bool {
+    arg.starts_with('-')
+        || CLI_CMDS.contains(&arg)
+        || SIMCTL.contains(&arg)
+        || SETTINGS.contains(&arg)
+        || AX.contains(&arg)
+        || (arg != "home" && SIMTOUCH.contains(&arg))
+}
+
+/// Resolves an `AppRun` fallback invocation (`_apprun ...`): CLI subcommands and flags strip `_apprun` (`Ok`),
+/// while hub pages and device names rewrite to `x86sim open ...` (`Err`).
+fn resolve_apprun(mut raw: Vec<std::ffi::OsString>) -> std::result::Result<Vec<std::ffi::OsString>, Vec<String>> {
+    let rest = raw.split_off(2);
+    if rest.first().is_some_and(|a| is_cli_arg(&a.to_string_lossy())) {
+        raw.truncate(1);
+        raw.extend(rest);
+        Ok(raw)
+    } else {
+        let mut open_args = vec!["open".to_string()];
+        open_args.extend(rest.into_iter().map(|s| s.to_string_lossy().into_owned()));
+        Err(open_args)
+    }
+}
 
 fn main() -> ExitCode {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw = if raw.get(1).is_some_and(|a| a == "_apprun") {
+        match resolve_apprun(raw) {
+            Ok(cli) => cli,
+            Err(open_args) => {
+                // SAFETY: before any thread; `| head` ends quietly
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                config::apply();
+                x86sim_core::log::init("x86sim");
+                serve::main(open_args);
+                return ExitCode::from(0);
+            }
+        }
+    } else {
+        raw
+    };
+    dispatch(raw)
+}
+
+fn dispatch(raw: Vec<std::ffi::OsString>) -> ExitCode {
     // `x86sim tool NAME`: programs other programs run by name (xcrun runs thousands of times a build): before anything
-    if std::env::args_os().nth(1).is_some_and(|a| a == "tool") {
-        return x86sim_core::dev::tools::main(std::env::args_os().skip(2).collect());
+    if raw.get(1).is_some_and(|a| a == "tool") {
+        return x86sim_core::dev::tools::main(raw.into_iter().skip(2).collect());
     }
+    let str_args: Vec<String> = raw.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     // the tools that were programs of their own: their arguments, signals and environment as then
-    let tool = std::env::args().nth(1).filter(|t| ["ctl", "aot", "mcp"].contains(&t.as_str()));
+    let tool = str_args.get(1).filter(|t| ["ctl", "aot", "mcp"].contains(&t.as_str()));
     if let Some(t) = tool {
-        name_process(&t);
-        let a = std::env::args().skip(2).collect();
+        name_process(t);
+        let a = str_args[2..].to_vec();
         return match t.as_str() {
             "ctl" => ctl::main(a),
             "aot" => aot_cmd::main(a),
@@ -60,7 +117,7 @@ fn main() -> ExitCode {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let ring_given = std::env::var_os("SIMFB_RING_LINUX").is_some();
     config::apply();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(&raw);
     if let Some(p) = &cli.phone {
         let Some(i) = pick(p) else {
             eprintln!("x86sim: no device {p}");
@@ -351,7 +408,7 @@ fn logs(a: Vec<String>) -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
-    use super::leading;
+    use super::{is_cli_arg, leading, resolve_apprun};
 
     #[test]
     fn leading_device() {
@@ -363,5 +420,21 @@ mod tests {
         assert!(l("erase", &["qa"]) && !l("pbcopy", &["text"]) && !l("env", &["--dry-run"]) && !l("env", &["show"]));
         assert!(l("record", &["qa", "stop"]) && !l("record", &["start", "a.mp4"]));
         assert!(!l("snapshot", &["qa"]) && !l("logs", &["job"]) && l("logs", &["qa", "job"]));
+    }
+
+    #[test]
+    fn apprun_routing() {
+        for cmd in ["pool", "check", "test", "device", "runtime", "snapshot", "launch", "ui", "lock", "ctl", "tool", "view", "--help", "-h", "--phone", "-p"] {
+            assert!(is_cli_arg(cmd), "{cmd} should route to CLI");
+        }
+        for page_or_device in ["devices", "versions", "ios", "pretranslate", "pre-translate", "settings", "setup", "develop", "add", "home", "qa", "iphone-17"] {
+            assert!(!is_cli_arg(page_or_device), "{page_or_device} should route to open");
+        }
+        let os = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "--phone", "qa", "snapshot"])), Ok(os(&["x86sim", "--phone", "qa", "snapshot"])));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "pool", "up", "1"])), Ok(os(&["x86sim", "pool", "up", "1"])));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "setup"])), Err(vec!["open".into(), "setup".into()]));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun", "home"])), Err(vec!["open".into(), "home".into()]));
+        assert_eq!(resolve_apprun(os(&["x86sim", "_apprun"])), Err(vec!["open".into()]));
     }
 }

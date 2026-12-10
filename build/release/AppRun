@@ -9,7 +9,7 @@
 #   $XDG_CACHE_HOME/x86sim (default ~/.cache/x86sim): X86SIM_SCRATCH (AOT images, logs, per-boot Darling prefixes)
 #   $XDG_DATA_HOME/applications/x86sim.desktop: the app menu entry, on request (install-desktop / uninstall-desktop, or
 #     the setup page); it runs $DATA/x86sim.AppImage, a link to this AppImage re-pointed at every start
-# Usage: x86sim.AppImage [open|aot|mcp|dev|serve|x86sim|shell|setup-helper|install-desktop|uninstall-desktop|version] [args]
+# Usage: x86sim.AppImage [open|aot|mcp|dev|serve|x86sim|<command>|shell|install-desktop|uninstall-desktop|version] [args]
 # With no command (the app menu entry) it opens the hub (x86sim serve, started when not running) in an app window.
 set -e
 HERE=$(dirname "$(readlink -f "$0")")
@@ -143,5 +143,5 @@ x86sim) shift; exec "$B/x86sim" "$@" ;;
 install-desktop | uninstall-desktop) exec "$B/x86sim" serve "$cmd" ;;
 shell) shift; cd "$DATA"; exec "${SHELL:-/bin/sh}" "$@" ;;
 version) echo "x86Sim $VER (Darling $X86SIM_DARLING_ID, $mode mode)"; echo "data $DATA"; echo "cache $CACHE" ;;
-*) exec "$B/x86sim" open "$@" ;;
+*) exec "$B/x86sim" _apprun "$@" ;;
 esac

@@ -108,7 +108,7 @@ pub fn main(args: Vec<String>) {
             d => match x86sim_core::instance::find(d) {
                 Some(i) => format!("phone/{}", share::server::pct_encode(&i.id)),
                 None => {
-                    eprintln!("x86sim open: no page or device {d:?}");
+                    eprintln!("x86sim open: no page or device {d:?} (for CLI commands, run `x86sim help` or `x86sim.AppImage x86sim <command>`)");
                     std::process::exit(2)
                 }
             },
