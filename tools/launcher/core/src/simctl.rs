@@ -220,10 +220,32 @@ pub struct Launch {
     pub terminate: bool,
 }
 
+/// The app's own DYLD_* variables (simctl launch's environment) as Apple's simulator gives them to the app. launchd_sim
+/// forces its Bootstrap.Child environment onto every job, and the device's DYLD_INSERT_LIBRARIES (libsimshim, ...) is
+/// in it, so an app's DYLD_INSERT_LIBRARIES never arrived. The app's list joins the device's (the device's first, so
+/// x86Sim's interposers load before the user's libraries; none twice) and every DYLD_* also goes as
+/// X86SIM_A64_GENV_<NAME>, which launchd_sim passes on and the translator hands to the guest in place of <NAME>.
+pub fn dyld_env(env: &mut Map<String, Value>, device_insert: &str) {
+    if let Some(user) = env.get("DYLD_INSERT_LIBRARIES").and_then(Value::as_str) {
+        let mut ins: Vec<&str> = vec![];
+        for p in device_insert.split(':').chain(user.split(':')).filter(|p| !p.is_empty()) {
+            if !ins.contains(&p) {
+                ins.push(p);
+            }
+        }
+        let ins = ins.join(":");
+        env.insert("DYLD_INSERT_LIBRARIES".into(), json!(ins));
+    }
+    let dyld: Vec<(String, Value)> = env.iter().filter(|(k, _)| k.starts_with("DYLD_")).map(|(k, v)| (format!("X86SIM_A64_GENV_{k}"), v.clone())).collect();
+    env.extend(dyld);
+}
+
 /// Opens an app (simctl launch) and answers its pid. A launch answered without a process looks for one a little
 /// longer; none: an error.
 pub fn launch(dev: &Dev, l: &Launch) -> Result<i64> {
-    let mut kw = json!({"args": l.args, "env": l.env, "bundle": l.bundle});
+    let mut env = l.env.clone();
+    dyld_env(&mut env, &dev.sim_env("DYLD_INSERT_LIBRARIES").unwrap_or_default());
+    let mut kw = json!({"args": l.args, "env": env, "bundle": l.bundle});
     for (k, v) in [("stdout", &l.stdout), ("stderr", &l.stderr)] {
         if let Some(v) = v {
             kw[k] = json!(v);
@@ -871,6 +893,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("simctl-test-{tag}-{}-{}", std::process::id(), rand_hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn dyld_env_joins_the_device_insert_list() {
+        let dev = "/s/libsimshim.dylib:/s/libsimaudio.dylib";
+        let mut env = Map::new();
+        env.insert("DYLD_INSERT_LIBRARIES".into(), json!("/u/my.dylib:/s/libsimshim.dylib::/u/two.dylib"));
+        env.insert("DYLD_LIBRARY_PATH".into(), json!("/u/lib"));
+        env.insert("FOO".into(), json!("bar"));
+        dyld_env(&mut env, dev);
+        let all = "/s/libsimshim.dylib:/s/libsimaudio.dylib:/u/my.dylib:/u/two.dylib";
+        assert_eq!(env["DYLD_INSERT_LIBRARIES"], all);
+        assert_eq!(env["X86SIM_A64_GENV_DYLD_INSERT_LIBRARIES"], all);
+        assert_eq!(env["X86SIM_A64_GENV_DYLD_LIBRARY_PATH"], "/u/lib");
+        assert_eq!((env["FOO"].as_str(), env.get("X86SIM_A64_GENV_FOO")), (Some("bar"), None));
+        // no DYLD_* of the app's: nothing added (the device's list stays launchd_sim's)
+        let mut env = Map::new();
+        env.insert("FOO".into(), json!("bar"));
+        dyld_env(&mut env, dev);
+        assert_eq!(env.len(), 1);
     }
 
     #[test]

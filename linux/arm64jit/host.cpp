@@ -1713,13 +1713,22 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
     std::string root, cache_dir;
     // Speed 30: environ when the a64-penv file applied something (its setenv() calls must reach the guest too), envp
     // otherwise (unchanged default)
-    for (char **e = g_penv_applied ? environ : envp; *e; e++) {
+    char **env0 = g_penv_applied ? environ : envp;
+    // Speed 28: X86SIM_A64_GENV_<NAME>=v reaches the guest as NAME=v, in place of any other NAME (launchd jobs only
+    // get X86SIM_A64_*; launchd_sim forces its own DYLD_INSERT_LIBRARIES on every job, and simctl launch sends an
+    // app's own, joined to it, this way): the guest has one NAME, so dyld and getenv see the same value
+    std::vector<std::string> genv_names;
+    for (char **e = env0; *e; e++)
+        if (!strncmp(*e, "X86SIM_A64_GENV_", 16) && strchr(*e, '=')) genv_names.emplace_back(*e + 16, strchr(*e, '=') + 1);
+    for (char **e = env0; *e; e++) {
         std::string s = *e;
         auto pre = [&s](std::string_view p) { return s.compare(0, p.size(), p) == 0; };
+        bool from_genv = pre("X86SIM_A64_GENV_");
         if (pre("X86SIM_A64_DYLD_")) s = s.substr(sizeof("X86SIM_A64_") - 1);
-        // Speed 28 (debug): X86SIM_A64_GENV_<NAME>=v reaches the guest as NAME=v (launchd jobs only get X86SIM_A64_*)
-        else if (pre("X86SIM_A64_GENV_")) s = s.substr(sizeof("X86SIM_A64_GENV_") - 1);
+        else if (from_genv) s = s.substr(sizeof("X86SIM_A64_GENV_") - 1);
         else if (pre("X86SIM_A64_EXE=") || pre("X86SIM_A64_JIT=")) continue;
+        if (!from_genv && std::any_of(genv_names.begin(), genv_names.end(), [&s](const std::string &n) { return s.compare(0, n.size(), n) == 0; }))
+            continue;
         if (!s.compare(0, 15, "DYLD_ROOT_PATH=")) root = s.substr(15);
         if (!s.compare(0, 22, "DYLD_SHARED_CACHE_DIR=")) cache_dir = s.substr(22);
         genv.push_back(strdup(s.c_str()));
