@@ -72,8 +72,18 @@ pub enum Plan {
     NoSource,
 }
 
+fn from_path(p: &Path) -> Option<Source> {
+    if p.is_file() {
+        Some(Source::Xip(p.into()))
+    } else if p.is_dir() {
+        Some(Source::App(p.into()))
+    } else {
+        None
+    }
+}
+
 fn source(xip: Option<&Path>, app: Option<&Path>) -> Option<Source> {
-    xip.filter(|x| x.is_file()).map(|x| Source::Xip(x.into())).or_else(|| app.map(|a| Source::App(a.into())))
+    xip.and_then(from_path).or_else(|| app.filter(|a| a.is_dir()).map(|a| Source::App(a.into())))
 }
 
 /// Setup's SDK step: a registered SDK with the pinned stamp stays; else it is built (a stale one with a note)
@@ -269,6 +279,7 @@ pub fn build_and_register(src: &Source, say: Say) -> Result<PathBuf> {
     say(&format!("SDK cache kept at: {}", cached.display()));
     // ship builds stamp DTXcode / DTXcodeBuild from Xcode's version.plist and train App Shortcuts with its phrase lists
     let side = |ext: &str| PathBuf::from(format!("{}.{ext}", cached.display()));
+    let _ = std::fs::remove_dir_all(side("SiriSSUKitModel"));
     match src {
         Source::App(app) => {
             if app.join("Contents/version.plist").is_file() {
@@ -276,7 +287,6 @@ pub fn build_and_register(src: &Source, say: Say) -> Result<PathBuf> {
             }
             let ssu = app.join("Contents/Frameworks/SiriSSUKitModel.framework/Versions/A/Resources");
             if ssu.is_dir() {
-                let _ = std::fs::remove_dir_all(side("SiriSSUKitModel"));
                 super::pods::sh(Command::new("cp").arg("-R").arg(&ssu).arg(side("SiriSSUKitModel")))?;
             }
         }
@@ -288,18 +298,17 @@ pub fn build_and_register(src: &Source, say: Say) -> Result<PathBuf> {
                 }
                 Err(e) => say(&format!("could not read Xcode's version from the .xip ({e:#}); ship builds will ask for XCODE_VERSION and XCODE_BUILD")),
             }
-            let _ = std::fs::remove_dir_all(side("SiriSSUKitModel"));
             if let Err(e) = crate::xip::siri_ssu(x, &side("SiriSSUKitModel")) {
                 let _ = std::fs::remove_dir_all(side("SiriSSUKitModel"));
                 say(&format!("could not read Xcode's SiriSSUKitModel resources from the .xip ({e:#}); ship builds with App Shortcuts need SSU_RESOURCES"));
             }
-            // the platforms' stub executables Swift Build copies into products (iMessage sticker / app extensions'
-            // MessagesApplicationExtensionStub); xtool's SDK has no Library/Application Support
-            match crate::xip::platform_support(x, &cached) {
-                Ok(n) => say(&format!("Xcode's platform stubs: {n} files")),
-                Err(e) => say(&format!("could not read the platforms' Library/Application Support from the .xip ({e:#}); Messages extensions will not build")),
-            }
         }
+    }
+    // the platforms' stub executables Swift Build copies into products (iMessage sticker / app extensions'
+    // MessagesApplicationExtensionStub); xtool's SDK has no Library/Application Support
+    match crate::xip::platform_support(from, &cached) {
+        Ok(n) => say(&format!("Xcode's platform stubs: {n} files")),
+        Err(e) => say(&format!("could not read the platforms' Library/Application Support from {} ({e:#}); Messages extensions will not build", from.display())),
     }
     register(&cached, say)?;
     Ok(cached)
@@ -594,14 +603,15 @@ pub fn add_platform_support(xip: &Path) -> Result<usize> {
     Ok(n)
 }
 
-/// Setup and repair: a registered bundle without the platform stubs gets them from XIP, else from the Xcode.xip last
-/// typed in (settings); with neither, a note says what to run. Nothing here fails the step.
+/// Setup and repair: a registered bundle without the platform stubs gets them from XIP/Xcode.app, else from
+/// the source last typed in (settings) or ~/xcode-apple-sdk-src/Xcode.app; with none, a note says what to run.
 pub fn backfill_platform_support(bundle: &Path, xip: Option<&Path>, say: Say) {
     if !bundle.exists() || has_platform_support(bundle) {
         return;
     }
     let recorded = PathBuf::from(super::super::load_settings().xip);
-    let Some(x) = xip.map(Path::to_path_buf).or(Some(recorded)).filter(|x| x.is_file()) else {
+    let usable = |p: &Path| p.is_file() || p.is_dir();
+    let Some(x) = xip.map(Path::to_path_buf).filter(|p| usable(p)).or_else(|| Some(recorded).filter(|p| usable(p))).or_else(source_app) else {
         say(&format!("The SDK has no platform stub executables (MessagesApplicationExtensionStub), so iMessage app and sticker extensions won't build, and no Xcode.xip is at hand to read them from: {PLATFORM_SUPPORT_FIX}"));
         return;
     };
@@ -708,16 +718,36 @@ mod tests {
         let (n, p) = plan(true, &old, EXP, Some(&xip), None);
         assert!(n.unwrap().contains("older xtool"));
         assert_eq!(p, Plan::Build(Source::Xip(xip.clone())));
-        // stale + Xcode.app: rebuilt
+        // stale + Xcode.app: rebuilt (via app parameter or passed directly)
         assert_eq!(plan(true, &old, EXP, None, Some(&app)).1, Plan::Build(Source::App(app.clone())));
+        assert_eq!(plan(true, &old, EXP, Some(&app), None).1, Plan::Build(Source::App(app.clone())));
         // stale, no source: asks for the xip (no skip)
         assert_eq!(plan(true, &old, EXP, None, None).1, Plan::NoSource);
         // no stamp + xip: rebuilt
         assert_eq!(plan(true, &nover, EXP, Some(&xip), None).1, Plan::Build(Source::Xip(xip.clone())));
-        // none registered + xip: rebuilt, no stale note
+        // none registered + xip / Xcode.app: rebuilt, no stale note
         assert_eq!(plan(false, &t.join("absent"), EXP, Some(&xip), None), (None, Plan::Build(Source::Xip(xip.clone()))));
-        // an xip path that is not a file is no source
+        assert_eq!(plan(false, &t.join("absent"), EXP, Some(&app), None), (None, Plan::Build(Source::App(app))));
+        // an xip path that is not a file or directory is no source
         assert_eq!(plan(false, &t.join("absent"), EXP, Some(&t.join("nope.xip")), None).1, Plan::NoSource);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn platform_support_from_xcode_app() {
+        let t = tmp("app-stubs");
+        let app = t.join("Xcode.app");
+        let src_stub = app.join("Contents/Developer/Platforms/iPhoneSimulator.platform").join(crate::xip::PLATFORM_SUPPORT).join("MessagesApplicationExtensionStub");
+        std::fs::create_dir_all(&src_stub).unwrap();
+        std::fs::write(src_stub.join("MessagesApplicationExtensionStub"), b"stub-bin").unwrap();
+        let bundle = sdk(&t.join("darwin.xtoolsdk"), Some(EXP));
+        assert!(!has_platform_support(&bundle));
+        assert_eq!(crate::xip::platform_support(&app, &bundle).unwrap(), 1);
+        assert!(has_platform_support(&bundle));
+        assert_eq!(
+            std::fs::read(bundle.join("Developer/Platforms/iPhoneSimulator.platform").join(crate::xip::PLATFORM_SUPPORT).join("MessagesApplicationExtensionStub/MessagesApplicationExtensionStub")).unwrap(),
+            b"stub-bin"
+        );
         std::fs::remove_dir_all(&t).unwrap();
     }
 

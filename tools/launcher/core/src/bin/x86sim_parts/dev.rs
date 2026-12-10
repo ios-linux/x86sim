@@ -8,11 +8,11 @@ const USAGE: &str = "usage: x86sim dev <command> [args]
 
 Toolchain (Swift, xtool, the iOS SDK; nothing needs root)
   status [--json]      every piece: Swift, xtool, SDK, device tools, and a running setup job
-  setup [STEP] [--mode full|no-xcode] [--xip Xcode.xip] [--bg]
+  setup [STEP] [--mode full|no-xcode] [--xip PATH | --xcode-app DIR] [--bg]
                        STEP: all (default: Swift if missing, then the installer), swift (swift.org's toolchain into
                        ~/.local/share/x86sim-dev), toolchain (xtool, rcodesign, ipsw, pymobiledevice3; the SDK too with
-                       --xip; --mode no-xcode: the sysroot from a connected iPhone, or Apple's iOS update with
-                       --ipsw[=BUILD] [--device MODEL]), sdk --xip PATH, repair (after an x86Sim
+                       --xip/--xcode-app; --mode no-xcode: the sysroot from a connected iPhone, or Apple's iOS update with
+                       --ipsw[=BUILD] [--device MODEL]), sdk --xip PATH | --xcode-app DIR, repair (after an x86Sim
                        update or a Swift swap: rewrites the tool files, re-registers the SDK; downloads nothing), verify (build a
                        new app end to end),
                        lldb (the Swift toolchain's lldb for x86sim debug: a private libpython, about 75 MB; also
@@ -157,6 +157,8 @@ struct Setup {
     mode: Option<String>,
     #[arg(long)]
     xip: Option<PathBuf>,
+    #[arg(long, conflicts_with = "xip")]
+    xcode_app: Option<PathBuf>,
     #[arg(long)]
     bg: bool,
     /// no-xcode: Apple's iOS update (latest, or a build) for a device model
@@ -391,7 +393,10 @@ fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
     if let Some(i) = &o.ipsw {
         std::env::set_var("SDKFREE_IPSW", i);
     }
-    let xip = o.xip.or_else(|| std::env::var_os("XCODE_XIP").map(PathBuf::from));
+    if let Some(a) = &o.xcode_app {
+        anyhow::ensure!(a.is_dir(), "{} is not a directory", a.display());
+    }
+    let xip = o.xip.or(o.xcode_app).or_else(|| std::env::var_os("XCODE_XIP").map(PathBuf::from));
     if let Some(x) = &xip {
         let mut s = dev::load_settings();
         s.xip = x.to_string_lossy().into_owned();
@@ -404,7 +409,10 @@ fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
         "swift-frontend" => setup::swiftfe::install(&mut say)?,
         "toolchain" | "sdk" | "all" => {
             if kind == "sdk" {
-                anyhow::ensure!(xip.is_some() || mode == Some("no-xcode"), "setup sdk needs --xip /path/to/Xcode.xip (or --mode no-xcode)");
+                anyhow::ensure!(
+                    xip.is_some() || setup::sdk::source_app().is_some() || mode == Some("no-xcode"),
+                    "setup sdk needs --xip /path/to/Xcode.xip, --xcode-app /path/to/Xcode.app (or --mode no-xcode)"
+                );
             }
             if dev::swift().is_none() {
                 println!("== swift (none on PATH: swift.org's {} into {})", dev::SWIFT_VERSION, dev::dev_home().display());
@@ -470,6 +478,8 @@ mod tests {
         }
         assert!(matches!(parse(&["setup"]), Ok(Cmd::Setup(Setup { ref step, .. })) if step == "all"));
         assert!(matches!(parse(&["setup", "--ipsw", "--mode", "no-xcode"]), Ok(Cmd::Setup(Setup { ipsw: Some(ref i), .. })) if i == "auto"));
+        assert!(matches!(parse(&["setup", "sdk", "--xcode-app", "/tmp/Xcode.app"]), Ok(Cmd::Setup(Setup { xcode_app: Some(ref a), xip: None, .. })) if a == Path::new("/tmp/Xcode.app")));
+        assert!(matches!(parse(&["setup", "sdk", "--xip", "/tmp/Xcode.xip", "--xcode-app", "/tmp/Xcode.app"]), Err(e) if x86sim_core::exit::code(&e) == 2));
         assert!(matches!(parse(&["build", "--bogus"]), Err(e) if x86sim_core::exit::code(&e) == 2));
     }
 }
