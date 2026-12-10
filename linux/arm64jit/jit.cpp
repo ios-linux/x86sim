@@ -339,7 +339,8 @@ extern "C" __attribute__((visibility("default"), used)) int a64_gbt_dump() {
                 fprintf(o, "  msg bits %#x size %u remote %#x local %#x voucher %#x id %u (%#x)\n", h[0], h[1], h[2], h[3], h[4], h[5], h[5]);
         }
         auto fr = [&](int k, u64 a) {
-            std::string w = a >= 0x180000000ull && a < 0x300000000ull ? "" : where(a);
+            std::string w = where(a);
+            if (w == "cache") w.clear();  // tools/debug/gbt.py names cache addresses
             fprintf(o, "  #%-2d %#lx %s\n", k, (unsigned long)a, w.c_str());
         };
         fr(-1, pc); fr(0, lr);
@@ -1491,14 +1492,19 @@ static std::string stub_symbol(const char *path, u64 off) {  // "/memfd:libsyste
     char b[300]; snprintf(b, sizeof b, " (%s+%#lx)", u->second.c_str(), (unsigned long)(off - u->first));
     return b;
 }
+// "cache" for the dyld cache (its file's mappings, its private anonymous pieces, or nothing mapped in its window),
+// else the file and offset. An app's own images also load inside the cache's window (a Unity 6 player's
+// UnityFramework and UnityRuntime at 0x2c...-0x2f...): called "cache" by address alone, their frames were looked up
+// among the cache's images and named wrongly or not at all (GitHub issue #264).
 std::string where(u64 a) {
-    if (a >= 0x180000000ull && a < 0x300000000ull) return "cache";
+    const bool window = a >= 0x180000000ull && a < 0x300000000ull;
     std::string r;
     if (FILE *m = fopen("/proc/self/maps", "r")) {
         char line[768];
         while (fgets(line, sizeof line, m)) {
             unsigned long lo, hi, off; char path[600] = "";
             if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %599[^\n]", &lo, &hi, &off, path) >= 3 && a >= lo && a < hi) {
+                if (window && (!path[0] || strstr(path, "/dyld_sim_shared_cache"))) break;
                 char b[700]; snprintf(b, sizeof b, "%s+%#lx", path[0] ? path : "anon", a - lo + off); r = b;
                 r += stub_symbol(path, a - lo + off);
                 break;
@@ -1506,6 +1512,7 @@ std::string where(u64 a) {
         }
         fclose(m);
     }
+    if (r.empty() && window) return "cache";
     return r;
 }
 
