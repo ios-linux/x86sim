@@ -365,10 +365,13 @@ struct Http {
 
 impl Http {
     fn new(cookies: &str) -> Result<Http> {
+        use rand_core::RngCore;
         use std::os::unix::fs::DirBuilderExt;
         let base = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| config_dir().join("run"));
         std::fs::create_dir_all(&base)?;
-        let dir = base.join(format!("x86sim-account-{}-{}", std::process::id(), now()));
+        let mut suffix = [0; 16];
+        rand_core::OsRng.try_fill_bytes(&mut suffix).map_err(|e| anyhow!("generating an Apple Account scratch directory name: {e}"))?;
+        let dir = base.join(format!("x86sim-account-{}-{}", std::process::id(), hex(&suffix)));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let h = Http { dir };
         write_private(&h.jar(), cookies.as_bytes())?;
@@ -1636,6 +1639,18 @@ pub fn get_xcode(o: &GetXcode, say: &mut dyn FnMut(&str)) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_requests_keep_separate_cookie_jars() -> Result<()> {
+        let first = Http::new("first session")?;
+        let second = Http::new("second session")?;
+        let third = Http::new("third session")?;
+
+        assert_eq!(first.cookies(), "first session");
+        assert_eq!(second.cookies(), "second session");
+        assert_eq!(third.cookies(), "third session");
+        Ok(())
+    }
 
     fn resp(status: u16, body: &str, headers: &[(&str, &str)]) -> Resp {
         Resp { status, headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: body.as_bytes().to_vec() }
