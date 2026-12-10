@@ -267,16 +267,29 @@ bool guest_sync_signal(GuestThread &t, int sig, int code, u64 addr, u64 pc, u64 
 
 extern "C" void a64_call_on_stack(void (*fn)(void *), void *arg, void *stack_top);  // callconv.S
 namespace {
-struct FaultCall { GuestThread *t; int sig; bool changed, switched; };
+struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; };
+// rt_sigprocmask without glibc's filtering (its sigprocmask leaves its own internal signals alone)
+void raw_mask(int how, const unsigned long *set, unsigned long *old) { syscall(SYS_rt_sigprocmask, how, set, old, sizeof(unsigned long)); }
 void fault_call(void *p) {
     auto *f = (FaultCall *)p;
     // Off the Linux sigaltstack now (Darling's, which this SA_ONSTACK handler runs on): a signal during the guest's
     // handler (suspension, a timer) would build its frame over this handler's at the top of that stack. Off for the
     // handler; such a signal goes on the current stack instead.
+    // Every signal stays blocked from the switch to this stack until the alternate stack is off, and again from the
+    // moment it is back on until the switch back (guest_fault_now): one arriving in between found the alternate stack
+    // on while the thread was not running on it, so the kernel put its frame at the stack's top, over this handler's
+    // frames and the fault's signal frame. The fault's sigreturn then resumed translated code with another context's
+    // registers (GitHub issue #231: a GC's thread_suspend, whose 1 ms re-send timer fires in that window, during a
+    // runtime's null-dereference handler; dynarmic "Segfault wasn't at a fastmem patch location", rip 0x120).
     stack_t old{}, off{};
     off.ss_flags = SS_DISABLE;
     const bool alt = f->switched && sigaltstack(nullptr, &old) == 0 && !(old.ss_flags & SS_DISABLE) && sigaltstack(&off, nullptr) == 0;
+    if (f->switched) raw_mask(SIG_SETMASK, &f->mask, nullptr);
     f->changed = deliver_one(*f->t, f->sig);
+    if (f->switched) {
+        const unsigned long all = ~0ul;
+        raw_mask(SIG_SETMASK, &all, nullptr);
+    }
     if (alt) { old.ss_flags = 0; sigaltstack(&old, nullptr); }
 }
 }  // namespace
@@ -299,9 +312,14 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
     // it never came and the log had only the re-raise ("signal 7 sent by pid 0 (code -6), no guest action": x86sim#231)
     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: the guest's handler runs", sig, code, (unsigned long)pc,
          (unsigned long)addr, in_jit ? "" : " (not translated code)");
-    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20))};
-    if (f.switched) a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
-    else fault_call(&f);
+    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
+    if (f.switched) {
+        // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
+        const unsigned long all = ~0ul;
+        raw_mask(SIG_SETMASK, &all, &f.mask);
+        a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
+        raw_mask(SIG_SETMASK, &f.mask, nullptr);
+    } else fault_call(&f);
     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
          in_jit ? "" : " (not translated code)", f.changed ? "changed the context, resuming at pc " : "returned, retrying",

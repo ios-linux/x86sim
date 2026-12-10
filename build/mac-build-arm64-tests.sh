@@ -29,6 +29,8 @@ $SIM -o "$O/getstaterun.sim" "$S/getstaterun.c"
 $SIM -Wall -o "$O/dyldscan.sim" "$S/dyldscan.c"
 # and its install race: a memory entry of a 16K unit holding 4K pages of other mappings leaves those alone
 $SIM -Wall -o "$O/memshare.sim" "$S/memshare.c"
+# and a null-dereference handler that edits the context while a GC suspends and reads the faulting threads
+$SIM -Wall -o "$O/sigctxgc.sim" "$S/sigctxgc.c"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -mcpu=apple-m1 -O1 -o "$O/fp16x.sim" "$S/fp16x.c"
 for k in sim mac; do
   if [ $k = sim ]; then sdk=iphonesimulator; tgt=arm64-apple-ios17.0-simulator; else sdk=macosx; tgt=arm64-apple-macos14.0; fi
