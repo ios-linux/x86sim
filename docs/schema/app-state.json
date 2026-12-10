@@ -98,7 +98,7 @@
           "type": "integer"
         },
         "state": {
-          "description": "foreground, background, suspended, running (no UI reader: not a UIKit process, or not yet)",
+          "description": "foreground, foreground (inactive), background, suspended, busy (main thread not answering), not responding (no\nthread answers and nothing suspended it: hung, or held by a debugger), running (no UI reader: not a UIKit\nprocess, or not yet)",
           "type": "string"
         },
         "uptime_ms": {

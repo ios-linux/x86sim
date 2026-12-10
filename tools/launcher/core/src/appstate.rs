@@ -1,6 +1,7 @@
 //! What an app is doing on a phone (`x86sim app-state`, MCP `app_state`): installed or not, its process(es) (the
 //! Darwin pid inside the phone, as simctl launch answers), state (foreground / background from the app's own simax
-//! reader, suspended when its process is stopped or does not answer), memory and CPU, uptime, and how its last run
+//! reader, suspended when RunningBoard suspended it, not responding when nothing did and its reader still does not
+//! answer), memory and CPU, uptime, and how its last run
 //! ended (launchd's exit line). Processes are found in /proc below the phone's launchd_sim, by the app's executable
 //! path, as simctl's pidof (crate::simctl::pidof) does.
 use crate::instance::Instance;
@@ -11,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Default, JsonSchema)]
@@ -20,7 +21,9 @@ pub struct Proc {
     pub pid: u32,
     /// the Linux pid
     pub host_pid: u32,
-    /// foreground, background, suspended, running (no UI reader: not a UIKit process, or not yet)
+    /// foreground, foreground (inactive), background, suspended, busy (main thread not answering), not responding (no
+    /// thread answers and nothing suspended it: hung, or held by a debugger), running (no UI reader: not a UIKit
+    /// process, or not yet)
     pub state: String,
     pub memory_mb: f64,
     /// over the last fraction of a second
@@ -183,7 +186,7 @@ fn app_pids(app: &Value, pids: &[u32]) -> Vec<u32> {
 /// asking then read "foreground (inactive)" for an app behind the home screen. So an inactive app is asked again
 /// for up to INACTIVE_SETTLE until it is something else; one that stays inactive is on screen under something
 /// (Control Center, an alert, Notification Center) or behind the Lock Screen (`locked`).
-fn ui_state(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>, sb: &Springboard) -> String {
+fn ui_state(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>, sb: &Springboard, marks: &Path, start: f64) -> String {
     // FrontBoard suspended it: not asked (a request to a suspended app waits in its socket after the client gave up,
     // and its answer went into a closed connection when it came back: SIGPIPE killed it)
     if sb.suspended.contains(&pid) {
@@ -192,7 +195,7 @@ fn ui_state(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>,
     let locked = sb.locked;
     let t0 = std::time::Instant::now();
     loop {
-        let st = ui_state_now(inst, pid, host_pid, procs);
+        let st = ui_state_now(inst, pid, host_pid, procs, marks, start);
         if st != "foreground (inactive)" {
             return st;
         }
@@ -220,8 +223,9 @@ impl Springboard {
 /// How long an inactive app is given to become active or go to the background (ui_state)
 const INACTIVE_SETTLE: Duration = Duration::from_secs(2);
 
-fn ui_state_now(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>) -> String {
-    if procs.get(&host_pid).is_some_and(|r| r.state == 'T' || r.state == 't') {
+fn ui_state_now(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, Row>, marks: &Path, start: f64) -> String {
+    let marked = || marked_now(suspend_mark(marks, pid), start);
+    if marked() || procs.get(&host_pid).is_some_and(|r| r.state == 'T' || r.state == 't') {
         return "suspended".into();
     }
     let has_reader = crate::ax::endpoints(inst).iter().any(|e| crate::ax::pid_of_sock(&e.sock) == pid);
@@ -236,9 +240,29 @@ fn ui_state_now(inst: &Instance, pid: u32, host_pid: u32, procs: &HashMap<u32, R
             "background" => "background".into(),
             s => s.to_string(),
         },
-        // a reader that does not even accept: its process is held (RunningBoard's suspension)
-        Err(_) => "suspended".into(),
+        // (looked at again: RunningBoard may have suspended it while it was asked)
+        Err(_) => unanswered(marked()),
     }
+}
+
+/// A reader that does not even accept. Suspended only when RunningBoard suspended the process (`marked`: its
+/// pid_suspend mark); else every thread of the app is stuck (issue #231: a Unity app no thread of which answered read
+/// "suspended", and so did not look like the hang it was)
+fn unanswered(marked: bool) -> String {
+    if marked { "suspended" } else { "not responding (no thread answers: hung, or held by a debugger)" }.into()
+}
+
+/// When RunningBoard suspended this pid, None when it is not suspended: pid_suspend's mark in `marks` (Darling's
+/// libsystem_kernel writes <prefix>/private/var/run/x86sim-suspended/<pid> and removes it on pid_resume)
+fn suspend_mark(marks: &Path, pid: u32) -> Option<f64> {
+    let m = std::fs::metadata(marks.join(pid.to_string())).ok()?;
+    use std::os::unix::fs::MetadataExt;
+    Some(m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9)
+}
+
+/// A pid_suspend mark of this process, not of an earlier one that had its pid (`start`: the process's start, epoch s)
+fn marked_now(mark: Option<f64>, start: f64) -> bool {
+    mark.is_some_and(|m| m + 1.0 >= start)
 }
 
 /// The state dir and Darling prefix this boot of the phone uses
@@ -353,6 +377,7 @@ pub fn app_state(inst: &Instance, bundle: Option<&str>) -> Result<Vec<AppState>>
 pub fn states(inst: &Instance, bundle: Option<&str>) -> Result<AppStates> {
     let apps = installed(inst)?;
     let sb = Springboard::of(inst);
+    let marks = dirs(inst).1.join("private/var/run/x86sim-suspended");
     let of = |apps: Vec<AppState>| AppStates { phone: inst.name.clone(), apps, locked: sb.locked, ..Default::default() };
     if let Some(b) = bundle.filter(|b| !apps.contains_key(*b)) {
         return Ok(of(vec![system_state(inst, b)]));
@@ -394,7 +419,7 @@ pub fn states(inst: &Instance, bundle: Option<&str>) -> Result<AppStates> {
                 Proc {
                     pid,
                     host_pid: p,
-                    state: ui_state(inst, pid, p, &procs2, &sb),
+                    state: ui_state(inst, pid, p, &procs2, &sb, &marks, start),
                     memory_mb: mb(status_kb(&read(&format!("/proc/{p}/status")), "VmRSS:")),
                     cpu_pct: cpu.round(),
                     uptime_ms: ((now - start).max(0.0) * 1000.0) as u64,
@@ -563,6 +588,18 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_or_hung() {
+        // a reader that does not answer: suspended only with RunningBoard's mark of this process
+        assert_eq!(unanswered(true), "suspended");
+        assert_eq!(unanswered(false), "not responding (no thread answers: hung, or held by a debugger)");
+        // a mark made after the process started is its own; one from before is an earlier process's (a reused pid)
+        assert!(marked_now(Some(1000.0), 990.0));
+        assert!(marked_now(Some(999.5), 1000.0));
+        assert!(!marked_now(Some(900.0), 1000.0));
+        assert!(!marked_now(None, 1000.0));
+    }
 
     #[test]
     fn exit_lines() {
