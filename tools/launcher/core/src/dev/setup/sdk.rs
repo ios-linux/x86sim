@@ -135,10 +135,16 @@ pub fn fetch_commit(repo: &str, sha: &str, dir: &Path) -> Result<()> {
     git(&["checkout", "-q", "FETCH_HEAD"])
 }
 
-/// `swift build ARGS` in DIR with the toolchain first on PATH, stdout dropped (its errors stay on stderr)
+/// SwiftPM's own build system for host builds: Swift Build (the default from Swift 6.4) first identifies the linker by
+/// running /usr/sbin/ld -version_details and stops on GNU ld versions it can't parse, as binutils 2.47's
+/// "GNU ld version 2.47.20260726" (Fedora, #271). Passed to --show-bin-path too, whose path depends on it.
+pub const NATIVE: [&str; 2] = ["--build-system", "native"];
+
+/// `swift build ARGS` in DIR (SwiftPM's native build system) with the toolchain first on PATH, stdout dropped (its
+/// errors stay on stderr)
 fn swift_build(dir: &Path, args: &[&str], say: Say) -> Result<()> {
     let mut c = tc_command("swift");
-    c.arg("build").args(args).current_dir(dir);
+    c.arg("build").args(NATIVE).args(args).current_dir(dir);
     let mut out = vec![];
     let rc = stream(c, &mut |l| out.push(l.to_string()))?;
     if rc != 0 {
@@ -167,7 +173,7 @@ pub fn install_xtool(say: Say) -> Result<()> {
         fetch_commit(&p.repo, &p.commit, &src)?;
         say(&format!("Building xtool {} (first run: about 7 minutes)", p.commit));
         swift_build(&src, &["-c", "release", "--product", "xtool", "-Xswiftc", "-no-toolchain-stdlib-rpath"], say)?;
-        let o = tc_command("swift").args(["build", "-c", "release", "--show-bin-path"]).current_dir(&src).output()?;
+        let o = tc_command("swift").args(["build", "-c", "release", "--show-bin-path"]).args(NATIVE).current_dir(&src).output()?;
         let bin = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
         let runtime = toolchain_root()?.join("usr/lib/swift/linux");
         std::fs::create_dir_all(&dest)?;
@@ -551,7 +557,7 @@ pub fn install_oam(say: Say) -> Result<()> {
         }
     }
     say(&format!("Building OpenAppleMacrosServer {} (first run: about 5 minutes)", p.commit));
-    swift_build(&src, &["-c", "release", "--build-system", "native", "--static-swift-stdlib", "--product", "OpenAppleMacrosServer"], say)?;
+    swift_build(&src, &["-c", "release", "--static-swift-stdlib", "--product", "OpenAppleMacrosServer"], say)?;
     install(&src.join(".build/release/OpenAppleMacrosServer"), &bundle.join("OpenAppleMacrosServer"), 0o755)?;
     let plugins = bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins");
     std::fs::create_dir_all(&plugins)?;

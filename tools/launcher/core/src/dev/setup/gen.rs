@@ -72,13 +72,13 @@ fn git(dir: &Path) -> Command {
     c
 }
 
-/// `swift build -c release -j 4` in DIR (nice), its output to `say`
+/// `swift build -c release -j 4` in DIR (nice; native build system: sdk::NATIVE), its output to `say`
 fn swift_build(dir: &Path, extra: &[&str], say: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let swift = which("swift").context("needs the Linux Swift toolchain: x86sim dev setup swift")?;
     let mut c = super::super::command("nice");
-    c.arg(&swift).args(["build", "-c", "release", "-j", "4"]).args(extra).current_dir(dir);
+    c.arg(&swift).args(["build", "-c", "release", "-j", "4"]).args(super::sdk::NATIVE).args(extra).current_dir(dir);
     anyhow::ensure!(stream(c, say)? == 0, "swift build failed in {}", dir.display());
-    let o = super::super::command(&swift).args(["build", "-c", "release", "--show-bin-path"]).current_dir(dir).output()?;
+    let o = super::super::command(&swift).args(["build", "-c", "release", "--show-bin-path"]).args(super::sdk::NATIVE).current_dir(dir).output()?;
     Ok(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
