@@ -66,6 +66,28 @@ impl Pbxproj {
 // NeXTSTEP bytes 0x80-0xFD as Unicode (CoreFoundation's table; 0xFE and 0xFF are not characters)
 const NEXTSTEP_HIGH: &str = "\u{a0}\u{c0}\u{c1}\u{c2}\u{c3}\u{c4}\u{c5}\u{c7}\u{c8}\u{c9}\u{ca}\u{cb}\u{cc}\u{cd}\u{ce}\u{cf}\u{d0}\u{d1}\u{d2}\u{d3}\u{d4}\u{d5}\u{d6}\u{d9}\u{da}\u{db}\u{dc}\u{dd}\u{de}\u{b5}\u{d7}\u{f7}\u{a9}\u{a1}\u{a2}\u{a3}\u{2044}\u{a5}\u{192}\u{a7}\u{a4}\u{2019}\u{201c}\u{ab}\u{2039}\u{203a}\u{fb01}\u{fb02}\u{ae}\u{2013}\u{2020}\u{2021}\u{b7}\u{a6}\u{b6}\u{2022}\u{201a}\u{201e}\u{201d}\u{bb}\u{2026}\u{2030}\u{ac}\u{bf}\u{b9}\u{2cb}\u{b4}\u{2c6}\u{2dc}\u{af}\u{2d8}\u{2d9}\u{a8}\u{b2}\u{2da}\u{b8}\u{b3}\u{2dd}\u{2db}\u{2c7}\u{2014}\u{b1}\u{bc}\u{bd}\u{be}\u{e0}\u{e1}\u{e2}\u{e3}\u{e4}\u{e5}\u{e7}\u{e8}\u{e9}\u{ea}\u{eb}\u{ec}\u{c6}\u{ed}\u{aa}\u{ee}\u{ef}\u{f0}\u{f1}\u{141}\u{d8}\u{152}\u{ba}\u{f2}\u{f3}\u{f4}\u{f5}\u{f6}\u{e6}\u{f9}\u{fa}\u{fb}\u{131}\u{fc}\u{fd}\u{142}\u{f8}\u{153}\u{df}\u{fe}\u{ff}";
 
+/// Decode UTF-8 (with optional BOM) or UTF-16LE/BE (with BOM) property list text.
+fn decode_openstep_text(data: &[u8]) -> Result<String> {
+    if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).map(str::to_string).context("invalid UTF-8");
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 {
+            bail!("odd byte count in UTF-16BE property list");
+        }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).context("invalid UTF-16BE");
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            bail!("odd byte count in UTF-16LE property list");
+        }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).context("invalid UTF-16LE");
+    }
+    std::str::from_utf8(data).map(str::to_string).context("invalid UTF-8")
+}
+
 /// Parses an OpenStep plist (a whole project.pbxproj, or one value)
 pub fn parse(text: &str) -> Result<Value> {
     let mut p = Parser { s: text.as_bytes(), text, i: 0 };
@@ -73,6 +95,76 @@ pub fn parse(text: &str) -> Result<Value> {
     let v = p.value()?;
     p.ws();
     Ok(v)
+}
+
+/// Parses an OpenStep / `.strings` property list from raw bytes (UTF-8 or UTF-16 with BOM),
+/// supporting both braced `{...}` / `(...)` / `<hex>` / string roots and top-level braceless
+/// `.strings` `key = value;` dictionaries, and verifying no trailing garbage remains.
+pub fn parse_openstep(data: &[u8]) -> Result<Value> {
+    let text = decode_openstep_text(data)?;
+    let mut p = Parser { s: text.as_bytes(), text: &text, i: 0 };
+    let had_comment = p.ws_had_comment();
+    let Some(&first_byte) = p.s.get(p.i) else {
+        if had_comment {
+            return Ok(Value::Dictionary(Dictionary::new()));
+        }
+        return p.error("unexpected end of file");
+    };
+    if matches!(first_byte, b'{' | b'(' | b'<') {
+        let v = p.value()?;
+        p.ws();
+        if p.i != p.s.len() {
+            return p.error("unexpected trailing data");
+        }
+        return Ok(v);
+    }
+    let first = match p.value()? {
+        Value::String(s) => s,
+        _ => return p.error("expected string"),
+    };
+    p.ws();
+    if p.i == p.s.len() {
+        return Ok(Value::String(first));
+    }
+    if !matches!(p.s.get(p.i), Some(b'=' | b';')) {
+        return p.error("unexpected trailing data");
+    }
+    let mut d = Dictionary::new();
+    let mut pending_key = Some(first);
+    loop {
+        let k = match pending_key.take() {
+            Some(k) => k,
+            None => {
+                p.ws();
+                if p.i == p.s.len() {
+                    return Ok(Value::Dictionary(d));
+                }
+                match p.value()? {
+                    Value::String(s) => s,
+                    _ => return p.error("a key must be a string"),
+                }
+            }
+        };
+        p.ws();
+        match p.s.get(p.i) {
+            Some(b'=') => {
+                p.i += 1;
+                let v = p.value()?;
+                d.insert(k, v);
+                p.ws();
+                if p.s.get(p.i) == Some(&b';') {
+                    p.i += 1;
+                } else if p.i < p.s.len() {
+                    return p.error("expected ; after value");
+                }
+            }
+            Some(b';') => {
+                p.i += 1;
+                d.insert(k.clone(), Value::String(k));
+            }
+            _ => return p.error("expected = after key"),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -93,17 +185,25 @@ impl Parser<'_> {
 
     /// white space and comments
     fn ws(&mut self) {
+        let _ = self.ws_had_comment();
+    }
+
+    fn ws_had_comment(&mut self) -> bool {
+        let mut comment = false;
         while let Some(&c) = self.s.get(self.i) {
             if b" \t\r\n".contains(&c) {
                 self.i += 1;
             } else if self.at("/*") {
+                comment = true;
                 self.i = find(self.s, self.i + 2, b"*/").map_or(self.s.len(), |e| e + 2);
             } else if self.at("//") {
+                comment = true;
                 self.i = find(self.s, self.i, b"\n").unwrap_or(self.s.len());
             } else {
-                return;
+                return comment;
             }
         }
+        comment
     }
 
     fn value(&mut self) -> Result<Value> {
@@ -113,19 +213,57 @@ impl Parser<'_> {
             Some(b'"') => self.quoted().map(Value::String),
             Some(b'{') => self.dict(),
             Some(b'(') => self.array(),
+            Some(b'<') => self.data(),
             Some(_) => self.bare().map(Value::String),
         }
     }
 
+    /// OpenStep `<hex data>` literal (even number of hex digits, optional ASCII whitespace)
+    fn data(&mut self) -> Result<Value> {
+        self.i += 1;
+        let mut nibbles: Vec<u8> = Vec::new();
+        while let Some(&c) = self.s.get(self.i) {
+            self.i += 1;
+            match c {
+                b'>' => {
+                    if nibbles.len() % 2 != 0 {
+                        return self.error("odd number of hex digits in data");
+                    }
+                    let bytes = nibbles.chunks_exact(2).map(|pair| (pair[0] << 4) | pair[1]).collect();
+                    return Ok(Value::Data(bytes));
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'0'..=b'9' => nibbles.push(c - b'0'),
+                b'a'..=b'f' => nibbles.push(c - b'a' + 10),
+                b'A'..=b'F' => nibbles.push(c - b'A' + 10),
+                _ => return self.error("invalid hex digit in data"),
+            }
+        }
+        self.error("unterminated data")
+    }
+
     /// A backslash escape at s[i..]: the character and its length. \n \t \r \a \b \f \v; \U and one to four hex
-    /// digits; one to three octal digits, a byte in the NeXTSTEP encoding; any other character stands for itself.
-    /// Xcode writes shell scripts with \n and \t and other characters as \Uxxxx.
+    /// digits (including UTF-16 surrogate pairs); one to three octal digits, a byte in the NeXTSTEP encoding; any
+    /// other character stands for itself. Xcode writes shell scripts with \n and \t and other characters as \Uxxxx.
     fn escape(&self, i: usize) -> Result<(char, usize)> {
         let digits = |from: usize, max: usize, ok: fn(&u8) -> bool| self.s[from..].iter().take(max).take_while(|c| ok(c)).count();
         let e = self.s[i];
         if e == b'U' {
             let n = digits(i + 1, 4, u8::is_ascii_hexdigit);
             let v = u32::from_str_radix(&self.text[i + 1..i + 1 + n], 16).unwrap_or(0);
+            if n > 0 && (0xD800..=0xDBFF).contains(&v) {
+                let next = i + 1 + n;
+                if self.s.get(next..next + 2) == Some(b"\\U") {
+                    let n2 = digits(next + 2, 4, u8::is_ascii_hexdigit);
+                    let low = u32::from_str_radix(&self.text[next + 2..next + 2 + n2], 16).unwrap_or(0);
+                    if n2 > 0 && (0xDC00..=0xDFFF).contains(&low) {
+                        let cp = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00);
+                        if let Some(c) = char::from_u32(cp) {
+                            return Ok((c, 1 + n + 2 + n2));
+                        }
+                    }
+                }
+            }
             return match char::from_u32(v).filter(|_| n > 0 && v != 0) {
                 Some(c) => Ok((c, 1 + n)),
                 None => self.error("bad \\U escape"),
@@ -236,7 +374,10 @@ impl Parser<'_> {
         let dollar = self.s[start] == b'$';
         while let Some(&c) = self.s.get(self.i) {
             // (the fork's parser stopped before a `$(VAR)`'s ")": Xcode quotes those, CocoaPods may not)
-            if b" \t\r\n".contains(&c) || b"=;,\"{}()".contains(&c) && !(b"()".contains(&c) && dollar) {
+            if b" \t\r\n".contains(&c)
+                || b"=;,\"{}()<>".contains(&c) && !(b"()".contains(&c) && dollar)
+                || c == b'/' && matches!(self.s.get(self.i + 1), Some(b'*' | b'/'))
+            {
                 break;
             }
             self.i += 1;
@@ -297,6 +438,45 @@ mod tests {
         assert!(parse(r#""\000""#).is_err());
         assert!(parse("\"open").unwrap_err().to_string().contains("unterminated string"));
         assert!(parse("{a = b;\n c d}").unwrap_err().to_string().contains("line 2: expected ="));
+    }
+
+    #[test]
+    fn openstep_strings_and_utf16_and_hex_data() {
+        let src = "/* Localized metadata */\n// English\n\"CFBundleDisplayName\" = \"Parlor\";\n\"Greeting\" = \"Hi \\\"there\\\" \\U00e9 \\UD83D\\UDE00\";\nbare_key = (one, <de ad be ef>);\n\"SelfKey\";\n";
+        let d = parse_openstep(src.as_bytes()).unwrap().into_dictionary().unwrap();
+        assert_eq!(str(&d, "CFBundleDisplayName"), Some("Parlor"));
+        assert_eq!(str(&d, "Greeting"), Some("Hi \"there\" é 😀"));
+        assert_eq!(str(&d, "SelfKey"), Some("SelfKey"));
+        let arr = d.get("bare_key").and_then(Value::as_array).unwrap();
+        assert_eq!(arr[0].as_string(), Some("one"));
+        assert_eq!(arr[1].as_data(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+
+        // UTF-16LE with BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in "\"CFBundleDisplayName\" = \"Parlor\";\n".encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        let d_le = parse_openstep(&utf16le).unwrap().into_dictionary().unwrap();
+        assert_eq!(str(&d_le, "CFBundleDisplayName"), Some("Parlor"));
+
+        // UTF-16BE with BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in "\"CFBundleDisplayName\" = \"Parlor\";\n".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        let d_be = parse_openstep(&utf16be).unwrap().into_dictionary().unwrap();
+        assert_eq!(str(&d_be, "CFBundleDisplayName"), Some("Parlor"));
+
+        // Comments-only .strings -> empty dictionary
+        let empty = parse_openstep(b"/* nothing yet */\n").unwrap().into_dictionary().unwrap();
+        assert!(empty.is_empty());
+
+        // Invalid inputs must fail
+        assert!(parse_openstep(b"").is_err());
+        assert!(parse_openstep(b"not a property list").is_err());
+        assert!(parse_openstep(b"<?xml version=\"1.0\"?><broken").is_err());
+        assert!(parse_openstep(b"<abc>").is_err());
+        assert!(parse_openstep(b"{\"a\": }").is_err());
     }
 
     /// PBXPROJ_CORPUS=list.txt PBXPROJ_OUT=out.json: every file parsed, as JSON (the oracle against the fork's parser)

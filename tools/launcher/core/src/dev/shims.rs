@@ -136,8 +136,28 @@ use super::build::xtool::sorted;
 use crate::dev::tools::strings;
 use plist::Value as P;
 
-/// A plist (XML or binary) or JSON file ("-": stdin)
-fn load(path: &str) -> Result<P> {
+/// Parse a property list (binary1, xml1, json, or OpenStep / .strings in UTF-8 or UTF-16 with BOM)
+/// and return the value along with its detected write-back format ("binary1", "json", or "xml1").
+fn parse_plist_bytes(data: &[u8]) -> Result<(P, &'static str)> {
+    if data.starts_with(b"bplist") {
+        let v = plist::from_bytes(data)?;
+        return Ok((v, "binary1"));
+    }
+    if data.trim_ascii_start().first().is_some_and(|c| b"{[".contains(c)) {
+        // (in the file's order; null has no plist form)
+        if let Ok(v) = serde_json::from_slice::<P>(data) {
+            return Ok((v, "json"));
+        }
+    }
+    if let Ok(v) = plist::from_bytes(data) {
+        return Ok((v, "xml1"));
+    }
+    let v = super::pbxproj::parse_openstep(data)?;
+    Ok((v, "xml1"))
+}
+
+/// A plist (XML, binary, JSON, or OpenStep / .strings) file ("-": stdin) with detected write-back format
+fn load_with_format(path: &str) -> Result<(P, &'static str)> {
     let data = if path == "-" {
         let mut v = vec![];
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut v)?;
@@ -145,13 +165,12 @@ fn load(path: &str) -> Result<P> {
     } else {
         std::fs::read(path).with_context(|| path.to_string())?
     };
-    if data.trim_ascii_start().first().is_some_and(|c| b"{[".contains(c)) {
-        // (in the file's order; null has no plist form)
-        if let Ok(v) = serde_json::from_slice::<P>(&data) {
-            return Ok(v);
-        }
-    }
-    plist::from_bytes(&data).with_context(|| format!("{path}: not a property list"))
+    parse_plist_bytes(&data).with_context(|| format!("{path}: not a property list"))
+}
+
+/// A plist (XML, binary, JSON, or OpenStep / .strings) file ("-": stdin)
+fn load(path: &str) -> Result<P> {
+    load_with_format(path).map(|(v, _)| v)
 }
 
 /// a plist as JSON, dictionaries in their order
@@ -235,11 +254,11 @@ fn dump(v: &P, fmt: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn write(out: &str, data: &[u8]) -> Result<()> {
+fn write(out: &str, data: &[u8], append_nl: bool) -> Result<()> {
     if out == "-" {
         let mut o = std::io::stdout().lock();
         o.write_all(data)?;
-        if !data.ends_with(b"\n") {
+        if append_nl && !data.ends_with(b"\n") {
             o.write_all(b"\n")?;
         }
         Ok(())
@@ -324,10 +343,15 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
     match cmd.as_str() {
         "-help" => println!("{PLUTIL_USAGE}"),
         "-lint" => {
+            let silent = args.iter().any(|x| x == "-s");
             let mut rc = 0;
-            for f in args.iter().filter(|x| !x.starts_with('-')) {
+            for f in args.iter().filter(|x| *x == "-" || !x.starts_with('-')) {
                 match load(f) {
-                    Ok(_) => println!("{f}: OK"),
+                    Ok(_) => {
+                        if !silent {
+                            println!("{f}: OK");
+                        }
+                    }
                     Err(e) => {
                         println!("{f}: {}", e.root_cause());
                         rc = 1;
@@ -341,7 +365,10 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
                 println!("{}", pretty(&load(f)?, 0));
             }
         }
-        "-create" => write(args.get(1).context("-create FORMAT FILE")?, &dump(&P::Dictionary(Default::default()), &args[0])?)?,
+        "-create" => {
+            let fmt = &args[0];
+            write(args.get(1).context("-create FORMAT FILE")?, &dump(&P::Dictionary(Default::default()), fmt)?, fmt != "binary1")?;
+        }
         "-convert" => {
             let fmt = args.first().context("-convert FORMAT FILE")?;
             let (mut out, mut ext, mut files) = (None, None, vec![]);
@@ -360,7 +387,7 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
                     (None, Some(e)) => format!("{}.{e}", super::xcbuild::path::splitext(f).0),
                     (None, None) => f.clone(),
                 };
-                write(&dest, &dump(&load(f)?, fmt)?)?;
+                write(&dest, &dump(&load(f)?, fmt)?, fmt != "binary1")?;
             }
         }
         "-extract" => {
@@ -375,22 +402,15 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
             let Some(v) = walk(&mut root, &parts) else {
                 return fail(format!("{f}: Could not extract value, error: No value at that key path or invalid key path: {kp}"));
             };
-            write(out.as_deref().unwrap_or("-"), &dump(v, if raw { "raw" } else { fmt })?)?;
+            let out_fmt = if raw { "raw" } else { fmt };
+            write(out.as_deref().unwrap_or("-"), &dump(v, out_fmt)?, out_fmt != "binary1")?;
         }
         "-replace" | "-insert" | "-remove" => {
             let kp = args.first().context("KEYPATH")?;
             let mut rest: Vec<String> = args[1..].to_vec();
             let out = take_out(&mut rest);
             let f = rest.last().context("no file")?.clone();
-            let mut root = load(&f)?;
-            let head: Vec<u8> = std::fs::read(&f).map(|d| d.into_iter().take(8).collect()).unwrap_or_default();
-            let in_fmt = if head.starts_with(b"bplist") {
-                "binary1"
-            } else if head.trim_ascii_start().first().is_some_and(|c| b"{[".contains(c)) {
-                "json"
-            } else {
-                "xml1"
-            };
+            let (mut root, in_fmt) = load_with_format(&f)?;
             let parts: Vec<&str> = if kp.is_empty() { vec![] } else { kp.split('.').collect() };
             let (last, up) = parts.split_last().context("an empty key path")?;
             let parent = walk(&mut root, up).with_context(|| format!("{f}: no value at {kp}"))?;
@@ -428,7 +448,7 @@ pub fn plutil(argv: Vec<OsString>) -> Result<i32> {
                     _ => bail!("{f}: {kp}: not in a dictionary or array"),
                 }
             }
-            write(out.as_deref().unwrap_or(&f), &dump(&root, in_fmt)?)?;
+            write(out.as_deref().unwrap_or(&f), &dump(&root, in_fmt)?, in_fmt != "binary1")?;
         }
         c => {
             eprintln!("plutil: {c} is not supported here");
@@ -633,8 +653,7 @@ pub fn plist_buddy(argv: Vec<OsString>) -> Result<i32> {
 
     let (mut root, in_fmt, existed) = match std::fs::read(&path) {
         Ok(raw) if !raw.is_empty() => {
-            let fmt = if raw.starts_with(b"bplist") { "binary1" } else { "xml1" };
-            let val: P = plist::from_bytes(&raw).with_context(|| format!("{path}: not a property list"))?;
+            let (val, fmt) = parse_plist_bytes(&raw).with_context(|| format!("{path}: not a property list"))?;
             (val, fmt, true)
         }
         _ => {
@@ -650,7 +669,7 @@ pub fn plist_buddy(argv: Vec<OsString>) -> Result<i32> {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        write(&path, &dump(val, in_fmt)?)
+        write(&path, &dump(val, in_fmt)?, in_fmt != "binary1")
     };
 
     for raw_cmd in &commands {
@@ -1224,6 +1243,75 @@ mod tests {
         assert_eq!(dict.get("NSUserActivityTypes").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
         assert_eq!(dict.get("CopiedTypes").and_then(|v| v.as_array()).map(|a| a.len()), Some(0));
         assert_eq!(pb_split_entry(r":A\:B:0:C"), vec!["A:B", "0", "C"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plutil_and_plist_buddy_read_openstep_strings() {
+        let dir = std::env::temp_dir().join(format!("x86sim-strings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let strings_path = dir.join("InfoPlist.strings");
+        let bin_path = dir.join("out.strings");
+        let xml_path = dir.join("out.xml");
+        let json_path = dir.join("out.json");
+        let utf16_path = dir.join("utf16.strings");
+        let bad_path = dir.join("bad.strings");
+
+        std::fs::write(
+            &strings_path,
+            "/* en.lproj */\n\"CFBundleDisplayName\" = \"Parlor\";\n\"NSLocalNetworkUsageDescription\" = \"Parlor uses your local network to host or join nearby game rooms over Wi-Fi.\";\n",
+        )
+        .unwrap();
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in "\"CFBundleDisplayName\" = \"Parlor UTF-16\";\n".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&utf16_path, &utf16).unwrap();
+        std::fs::write(&bad_path, b"not a valid plist at all").unwrap();
+
+        let run_plutil = |args: &[&str]| plutil(args.iter().map(OsString::from).collect()).unwrap();
+        let run_pb = |args: &[&str]| plist_buddy(args.iter().map(OsString::from).collect()).unwrap();
+
+        let s = strings_path.to_str().unwrap();
+        let b = bin_path.to_str().unwrap();
+        let x = xml_path.to_str().unwrap();
+        let j = json_path.to_str().unwrap();
+        let u = utf16_path.to_str().unwrap();
+        let bad = bad_path.to_str().unwrap();
+
+        assert_eq!(run_plutil(&["-lint", s]), 0);
+        assert_eq!(run_plutil(&["-lint", u]), 0);
+        assert_eq!(run_plutil(&["-lint", bad]), 1);
+
+        assert_eq!(run_plutil(&["-convert", "binary1", "-o", b, s]), 0);
+        let raw_bin = std::fs::read(&bin_path).unwrap();
+        assert!(raw_bin.starts_with(b"bplist00"));
+
+        // PlistBuddy updates the converted binary1 InfoPlist.strings (exact Xcode Run Script flow)
+        assert_eq!(run_pb(&["-c", "Set :CFBundleDisplayName Parlor Dev", b]), 0);
+        let updated_raw = std::fs::read(&bin_path).unwrap();
+        assert!(updated_raw.starts_with(b"bplist00"));
+        let updated = load(b).unwrap();
+        let ud = updated.as_dictionary().unwrap();
+        assert_eq!(ud.get("CFBundleDisplayName").and_then(P::as_string), Some("Parlor Dev"));
+        assert_eq!(
+            ud.get("NSLocalNetworkUsageDescription").and_then(P::as_string),
+            Some("Parlor uses your local network to host or join nearby game rooms over Wi-Fi.")
+        );
+
+        // Convert UTF-16 .strings to XML and JSON
+        assert_eq!(run_plutil(&["-convert", "xml1", "-o", x, u]), 0);
+        assert_eq!(run_plutil(&["-convert", "json", "-o", j, u]), 0);
+        assert_eq!(load(x).unwrap().as_dictionary().unwrap().get("CFBundleDisplayName").and_then(P::as_string), Some("Parlor UTF-16"));
+        let parsed_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(parsed_json["CFBundleDisplayName"], "Parlor UTF-16");
+
+        // PlistBuddy can also read an unconverted .strings file directly
+        assert_eq!(run_pb(&["-c", "Print :CFBundleDisplayName", s]), 0);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

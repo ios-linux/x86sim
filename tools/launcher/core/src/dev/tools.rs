@@ -42,7 +42,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "pod", places: &[Place::Dir(super::setup::pods::bin_dir)], run: super::setup::pods::run },
     Tool { name: "xcbuild", places: &[], run: super::xcbuild::run },
     Tool { name: "intentbuilderc", places: &[], run: super::intentbuilder::run },
-    Tool { name: "plutil", places: &[Place::Shims("cocoapods")], run: super::shims::plutil },
+    Tool { name: "plutil", places: &[Place::Bin, Place::Shims("cocoapods")], run: super::shims::plutil },
     Tool { name: "PlistBuddy", places: &[Place::Bin, Place::Shims("cocoapods")], run: super::shims::plist_buddy },
     Tool { name: "ditto", places: &[Place::Shims("cocoapods")], run: super::shims::ditto },
     Tool { name: "command", places: &[Place::Shims("cocoapods")], run: super::shims::command },
