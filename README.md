@@ -40,15 +40,6 @@ Vision Pro, and run them all at once.
 </picture></a>
 </div>
 
-> [!IMPORTANT]
-> **Apple's terms:** x86Sim ships no Apple software—runtimes download on your machine from Apple's public catalogue, and
-> SDK pieces come from your own copy of Xcode. Apple's Xcode and Apple SDKs Agreement restricts its SDKs and simulators
-> to Apple-branded computers, so running them on a non-Apple PC is outside Apple's terms. On copyright, the Eleventh
-> Circuit held in *Apple Inc. v. Corellium, LLC* (2023) that virtualizing iOS on non-Apple hardware for research and
-> testing was fair use (x86Sim also cannot run encrypted App Store apps). That covers copyright, not Apple's developer
-> contracts—check the Apple Developer Program License Agreement if you ship to the App Store or run a commercial
-> service. *(Not legal advice.)*
-
 ## Quick start
 
 1. Download `x86sim-*-x86_64.AppImage` from the [latest release](https://github.com/x86sim/x86sim/releases/latest).
@@ -177,6 +168,9 @@ Agents that work from a shell can use the skill file in [skills/x86sim/SKILL.md]
 
 Everything else is inside the AppImage. It updates itself, on a stable or a pre-release channel.
 
+Apple's license allows its simulators only on Apple-branded computers. Read
+[Apple's software and terms](#apples-software-and-terms) before you use x86Sim.
+
 ## Supported devices
 
 | Device | System | Models | Input |
@@ -252,6 +246,21 @@ cli/x86sim open                                  # the hub in an app window
 
 Everything builds on Linux. [DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the dependencies and day-to-day use.
 
+## Apple's software and terms
+
+x86Sim contains no Apple software, and Apple's simulator runtimes, SDKs and Xcode are never redistributed. Simulator
+runtimes download on your own machine from Apple's public catalogue, and SDK pieces come from your own copy of Xcode.
+Apple's Xcode and Apple SDKs Agreement allows its SDKs and simulators only on Apple-branded computers, so running them
+on any other PC is outside Apple's terms.
+
+On copyright, the Eleventh Circuit held in *Apple Inc. v. Corellium, LLC* (2023) that running iOS virtually on
+non-Apple hardware for security research and testing was fair use. That ruling covers copyright only: it sent Apple's
+DMCA claim back to the lower court (the two companies settled later that year), and it does not change Apple's
+developer agreements. If you publish to the App Store or run a commercial service with x86Sim, read the Apple
+Developer Program License Agreement first. x86Sim cannot run encrypted App Store apps.
+
+*This is not legal advice.*
+
 ## License and credits
 
 x86Sim is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE). Bundled components
@@ -268,8 +277,5 @@ x86Sim builds on:
 
 Each fork carries its changes on a branch named `x86sim`.
 
-Thanks to [agent-sim](https://github.com/Developing-Gamer/agent-sim) for ideas on driving phones from AI agents.
-
-Apple's simulator runtimes, SDKs and Xcode are not included and are never redistributed. Apple, iPhone, iPad,
-Apple TV, Apple Watch, Apple Vision Pro, iOS, Xcode and Metal are trademarks of Apple Inc. x86Sim is not affiliated
-with or endorsed by Apple.
+Apple, iPhone, iPad, Apple TV, Apple Watch, Apple Vision Pro, iOS, Xcode and Metal are trademarks of Apple Inc.
+x86Sim is not affiliated with or endorsed by Apple.
