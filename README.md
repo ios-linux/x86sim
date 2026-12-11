@@ -40,6 +40,15 @@ Vision Pro, and run them all at once.
 </picture></a>
 </div>
 
+> [!IMPORTANT]
+> **Apple's terms:** x86Sim ships no Apple software—runtimes download on your machine from Apple's public catalogue, and
+> SDK pieces come from your own copy of Xcode. Apple's Xcode and Apple SDKs Agreement restricts its SDKs and simulators
+> to Apple-branded computers, so running them on a non-Apple PC is outside Apple's terms. On copyright, the Eleventh
+> Circuit held in *Apple Inc. v. Corellium, LLC* (2023) that virtualizing iOS on non-Apple hardware for research and
+> testing was fair use (x86Sim also cannot run encrypted App Store apps). That covers copyright, not Apple's developer
+> contracts—check the Apple Developer Program License Agreement if you ship to the App Store or run a commercial
+> service. *(Not legal advice.)*
+
 ## Quick start
 
 1. Download `x86sim-*-x86_64.AppImage` from the [latest release](https://github.com/x86sim/x86sim/releases/latest).
