@@ -83,6 +83,10 @@ its scene's place on the display, the FBSSceneSettings frame; on visionOS the wi
 `enabled` (only when
 false), `selected`, `focused`, `offscreen`, `win` (an index into `windows`), `depth`, `in` (the label of the
 enclosing container), `class`, `key` and, for web elements, `web`, `href` and `frame_url` (content of an iframe).
+A switch element that is a whole row (a SwiftUI `Toggle` in a `Form`: its label and switch are one element) also has
+`hit` `[x, y]`: the center of its `UISwitch`, where the host's `tap` touches (a touch on the label does not flip it).
+A modal view (`accessibilityViewIsModal`) hides its siblings behind it: the front-most modal one and what is in
+front of it are walked (a sheet's modal dimming view sits behind the sheet in the same transition view).
 
 `key` names what stays when the object does not. A table or collection view recycles its cells while it scrolls,
 so the same object shows another row. An element inside a cell gets `<list oid>:<section>.<item>/<role><n>`, its

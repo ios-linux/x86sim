@@ -123,9 +123,18 @@ pub struct El {
     /// a table / collection view on screen that shows no cell (yet): its rows are usually still loading
     #[serde(skip_serializing_if = "is_false", default)]
     pub empty: bool,
+    /// where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a
+    /// Form, whose label a touch does not flip)
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub hit: Option<[f64; 2]>,
 }
 
 impl El {
+    /// Where a tap goes: the control inside the element when simax named one (`hit`), else the visible centre
+    pub fn tap_point(&self, screen: (f64, f64)) -> (f64, f64) {
+        self.hit.map(|[x, y]| (x, y)).unwrap_or_else(|| self.center(screen))
+    }
+
     pub fn center(&self, screen: (f64, f64)) -> (f64, f64) {
         // the visible part's center (a cell half under the toolbar is tapped where it shows)
         let [x, y, w, h] = self.frame;
@@ -1105,6 +1114,7 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
                 frame_url: s(&e["frame_url"]),
                 ocr: false,
                 empty: e["empty"].as_bool().unwrap_or(false),
+                hit: e["hit"].as_array().filter(|a| a.len() == 2).map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]),
             });
         }
         for p in v["pixels"].as_array().into_iter().flatten() {
@@ -1663,6 +1673,82 @@ pub fn resolve(inst: &Instance, target: &str) -> Result<(El, Snapshot)> {
     Err(err)
 }
 
+/// resolve, waiting a moment for a target not on screen yet (a navigation bar's Back button comes at the end of the
+/// push animation): up to 2 s while the screen is still changing
+fn resolve_soon(inst: &Instance, target: &str) -> Result<(El, Snapshot)> {
+    let t0 = Instant::now();
+    loop {
+        match resolve(inst, target) {
+            Ok(r) => return Ok(r),
+            Err(e) if matches!(parse_target(target), Target::Ref(_)) || t0.elapsed() >= Duration::from_secs(2) => return Err(e),
+            Err(e) if !e.to_string().starts_with("nothing on screen matches") => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+}
+
+/// The height of the home indicator's gesture zone at the bottom of the screen, on a device that has one: a phone
+/// without a home button (taller than 2:1, either way up). 0 elsewhere.
+fn gesture_zone(platform: &str, screen: (f64, f64)) -> f64 {
+    let (w, h) = screen;
+    if platform != "ios" || w <= 0.0 || h <= 0.0 || w.max(h) / w.min(h) < 2.0 {
+        return 0.0;
+    }
+    if h > w { 34.0 } else { 21.0 }
+}
+
+/// An app element only partly on screen (cut by a screen edge) or whose visible centre is in the home indicator's
+/// gesture zone: a tap there misses it, or is taken by the system
+fn in_the_edge(e: &El, snap: &Snapshot) -> bool {
+    if e.layer != "app" || e.web && e.role == "webview" {
+        return false;
+    }
+    let sp = snap.space_of(e);
+    let (sw, sh) = sp.size;
+    let [x, y, w, h] = e.frame;
+    if w <= 0.0 || h <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return false;
+    }
+    // bigger than the screen (a list, a full-screen view): nothing to scroll it to
+    if w >= sw || h >= sh {
+        return false;
+    }
+    let cut = y < 0.0 || x < 0.0 || y + h > sh + 0.5 || x + w > sw + 0.5;
+    cut || e.tap_point(sp.size).1 > sh - gesture_zone(&snap.platform, (sw, sh))
+}
+
+/// An element half out of view, or whose visible part is in the home indicator's gesture zone (a touch there is the
+/// system's), scrolled fully into view, as XCUITest does: the app's own scroll first (accessibilityScrollToVisible),
+/// then, when that did not move it (SwiftUI's for an element already partly shown), a short scroll toward the edge it
+/// is cut by. None when it stays where it was (content that does not scroll): it is tapped as it is.
+fn clear_of_edges(inst: &Instance, e: &El, snap: &Snapshot, target: &str) -> Option<(El, Snapshot)> {
+    let again = |s: &Snapshot| s.get(&e.r).cloned().or_else(|| find(s, target).ok().cloned());
+    let mut best = None;
+    if scroll_into_view(inst, e).is_ok() {
+        if let Ok(s2) = snapshot(inst, SnapOpts::default()) {
+            if let Some(e2) = again(&s2) {
+                if !in_the_edge(&e2, &s2) {
+                    return Some((e2, s2));
+                }
+                best = Some((e2, s2));
+            }
+        }
+    }
+    let cur = best.as_ref().map(|b| &b.0).unwrap_or(e);
+    let sh = snap.space_of(cur).size.1;
+    // down: see what is below (the element is cut by the bottom edge or in the gesture zone)
+    let dir = if cur.frame[1] < 0.0 { "up" } else if cur.frame[1] + cur.frame[3] / 2.0 > sh / 2.0 { "down" } else { return best };
+    // a little over the element's height, in screens
+    let amount = ((cur.frame[3] + 60.0) / sh.max(1.0)).clamp(0.08, 0.4);
+    if scroll(inst, dir, amount, None, After::None).is_err() {
+        return best;
+    }
+    settle(inst, Duration::from_millis(200), Duration::from_millis(1500));
+    let s3 = snapshot(inst, SnapOpts::default()).ok()?;
+    let e3 = again(&s3)?;
+    (!e3.offscreen).then_some((e3, s3)).or(best)
+}
+
 /// `x86sim find TARGET --json`: the elements a target matches, best first
 #[derive(Debug, Clone, Serialize, Default, JsonSchema)]
 pub struct Found {
@@ -1748,7 +1834,13 @@ pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<
     let (x, y, what, before, sp) = match parse_target(target) {
         Target::Point(x, y) => (x, y, format!("({x:.0},{y:.0})"), last(inst), front_space(inst)),
         _ => {
-            let (mut e, mut snap) = resolve(inst, target)?;
+            let (mut e, mut snap) = resolve_soon(inst, target)?;
+            if !e.offscreen && in_the_edge(&e, &snap) {
+                if let Some((e2, s2)) = clear_of_edges(inst, &e, &snap, target) {
+                    e = e2;
+                    snap = s2;
+                }
+            }
             if e.offscreen {
                 bring_into_view(inst, &e)?;
                 let s2 = snapshot(inst, SnapOpts::default())?;
@@ -1761,7 +1853,7 @@ pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<
                 bail!("@{} is under {front}'s window: bring {} to the front first (tap a part of its window that shows, or its icon in the dock)", e.r, e.app);
             }
             let sp = snap.space_of(&e);
-            let (x, y) = e.center(sp.size);
+            let (x, y) = e.tap_point(sp.size);
             (x, y, e.brief(), Some(snap), sp)
         }
     };

@@ -283,6 +283,38 @@ static NSArray* children_of(id o) {
 	return @[];
 }
 
+// The visible UISwitch inside a switch element's frame `f` (placed, screen points): searched in the view that holds
+// the element (a SwiftUI node's hosting view) and a few of its ancestors. Its center, placed, in *pt. (By name: tvOS
+// has no UISwitch.)
+static UIView* find_switch(UIView* v, Walk* w, CGRect f, int depth) {
+	if (depth > 12 || view_hidden(v)) return nil;
+	if (is(v, @"UISwitch")) {
+		CGRect r = place(w, to_screen(v, v.bounds));
+		return CGRectContainsPoint(f, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r))) ? v : nil;
+	}
+	for (UIView* s in v.subviews) {
+		UIView* sw = find_switch(s, w, f, depth + 1);
+		if (sw) return sw;
+	}
+	return nil;
+}
+static BOOL switch_point(id e, CGRect f, Walk* w, CGPoint* pt) {
+	id o = e;
+	for (int i = 0; o && ![o isKindOfClass:[UIView class]] && i < 8; i++) {
+		@try { o = [o respondsToSelector:@selector(accessibilityContainer)] ? [o accessibilityContainer] : nil; } @catch (id ex) { o = nil; }
+	}
+	UIView* v = [o isKindOfClass:[UIView class]] ? o : nil;
+	for (int up = 0; v && up < 4; up++, v = v.superview) {
+		UIView* sw = find_switch(v, w, f, 0);
+		if (sw) {
+			CGRect r = place(w, to_screen(sw, sw.bounds));
+			*pt = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+			return YES;
+		}
+	}
+	return NO;
+}
+
 static void emit(Walk* w, id e, int depth, NSString* container) {
 	CGRect f = CGRectZero;
 	@try { f = [e accessibilityFrame]; } @catch (id ex) { return; }
@@ -316,6 +348,12 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 	}
 	if (is(e, @"UISwitch")) value = [[e valueForKey:@"on"] boolValue] ? @"1" : @"0";
 	NSMutableDictionary* d = [NSMutableDictionary dictionary];
+	// a switch element that is a whole row (a SwiftUI Toggle in a Form: label and switch, one element): a touch at its
+	// center lands on the label, which does not flip it; its UISwitch is where a finger would go (#274)
+	if ([role isEqualToString:@"switch"] && !is(e, @"UISwitch")) {
+		CGPoint hp;
+		if (switch_point(e, f, w, &hp)) d[@"hit"] = @[ @(round(hp.x * 10) / 10), @(round(hp.y * 10) / 10) ];
+	}
 	d[@"oid"] = hex(e);
 	d[@"role"] = role;
 	if (label) d[@"label"] = label.length > 400 ? [label substringToIndex:400] : label;
@@ -452,12 +490,16 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		if (!deeper) return;
 	}
 	NSArray* kids = children_of(o);
-	// a modal child hides its siblings (VoiceOver's rule)
-	for (id c in kids) {
+	// a modal child hides its siblings behind it (VoiceOver's rule): the front-most modal one (subviews are back to
+	// front) and what is in front of it stay. A sheet's UITransitionView holds a modal UIDimmingView with the sheet
+	// (UIDropShadowView) in front of it: keeping only the first modal child kept the empty dimming view, and the
+	// sheet's content and the app with it went from the snapshot (#274)
+	for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
+		id c = kids[i];
 		@try {
 			if ([c respondsToSelector:@selector(accessibilityViewIsModal)] && [c accessibilityViewIsModal] &&
 			    !([c isKindOfClass:[UIView class]] && view_hidden(c))) {
-				kids = @[ c ];
+				kids = [kids subarrayWithRange:NSMakeRange(i, kids.count - i)];
 				break;
 			}
 		} @catch (id ex) {
