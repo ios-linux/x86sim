@@ -449,31 +449,54 @@ fn discover_xpc_frameworks(runtime: &Path) -> Vec<(PathBuf, String)> {
     found
 }
 
-fn extract_cached_framework(runtime: &Path, fw_dir: &Path, scratch: &Path, cache: &Path, name: &str) -> Result<()> {
+fn extract_cached_framework(
+    runtime: &Path,
+    fw_dir: &Path,
+    scratch: &Path,
+    cache: &Path,
+    dsc: Option<&crate::dyldcache::Cache>,
+    name: &str,
+) -> Result<()> {
     let out = fw_dir.join(name);
     if std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
         return Ok(());
     }
+    let rel = fw_dir.strip_prefix(runtime).unwrap_or(fw_dir);
+    let cache_path = format!("/{}/{name}", rel.to_string_lossy().trim_start_matches('/'));
+    let stage = fw_dir.join(format!(".{name}.extract.{}.tmp", std::process::id()));
+    if let Some(dsc) = dsc {
+        match dsc.extract_image(&cache_path, &stage) {
+            Ok(bytes) => {
+                std::fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+                std::fs::rename(&stage, &out)?;
+                info!("extracted {cache_path} from the dyld cache ({} KB)", bytes >> 10);
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&stage);
+                warn!("native dyld cache extract failed for {cache_path} ({e:#}); falling back to ipsw");
+            }
+        }
+    }
     let tmp = scratch.join(format!("xpc-framework-extract-{name}"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let rel = fw_dir.strip_prefix(runtime).unwrap_or(fw_dir);
-    let cache_path = format!("/{}/{name}", rel.to_string_lossy().trim_start_matches('/'));
-    info!("extracting {cache_path} from the dyld cache...");
-    let res = std::process::Command::new("ipsw")
-        .args(["dyld", "extract"])
-        .arg(cache)
-        .args([cache_path.as_str(), "-o"])
-        .arg(&tmp)
-        .output()
-        .map_err(|e| anyhow::anyhow!("need ipsw (dyld extract): {e}"))?;
+    info!("extracting {cache_path} from the dyld cache via ipsw...");
+    let mut cmd = std::process::Command::new("ipsw");
+    cmd.args(["dyld", "extract"]).arg(cache).args([cache_path.as_str(), "-o"]).arg(&tmp);
+    if std::env::var_os("GOGC").is_none() {
+        cmd.env("GOGC", "25");
+    }
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        cmd.env("GOMEMLIMIT", "3GiB");
+    }
+    let res = cmd.output().map_err(|e| anyhow::anyhow!("need ipsw (dyld extract): {e}"))?;
     let extracted = [tmp.join(name), tmp.join(rel).join(name)].into_iter().find(|p| p.is_file());
     if !res.status.success() || extracted.is_none() {
         let stderr = String::from_utf8_lossy(&res.stderr);
         let _ = std::fs::remove_dir_all(&tmp);
         anyhow::bail!("ipsw dyld extract {cache_path} failed ({}): {}", res.status, stderr.trim());
     }
-    let stage = fw_dir.join(format!(".{name}.extract.tmp"));
     std::fs::copy(extracted.unwrap(), &stage)?;
     std::fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     std::fs::rename(&stage, &out)?;
@@ -482,8 +505,12 @@ fn extract_cached_framework(runtime: &Path, fw_dir: &Path, scratch: &Path, cache
 }
 
 /// Extracts on-disk executables for cache-only frameworks hosting embedded `XPCServices/*.xpc` bundles.
-/// Runs up to 4 extractions concurrently (bounded by available CPU cores) so cold boot does not
-/// serialize 8× `ipsw dyld extract` invocations.
+///
+/// Streams each target Mach-O directly from the read-only memory-mapped dyld shared cache (`crate::dyldcache::Cache`)
+/// in-process (~milliseconds, ~tens of MB RAM). Previously this ran up to 4 concurrent `ipsw dyld extract` Go
+/// processes (~3.5-4 GB anonymous RSS each), causing a ~13-14.5 GB transient spike before Darling's overlay mount
+/// that starved 16 GB CI runners. If native extraction ever fails on an unexpected cache layout, it falls back
+/// strictly sequentially to `ipsw dyld extract` with a bounded Go heap (`GOGC=25`, `GOMEMLIMIT=3GiB`).
 pub fn extract_xpc_frameworks(runtime: &Path, scratch: &Path) -> Result<()> {
     let cache = runtime.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64");
     anyhow::ensure!(cache.is_file(), "missing cache {}", cache.display());
@@ -494,32 +521,24 @@ pub fn extract_xpc_frameworks(runtime: &Path, scratch: &Path) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 4)
-        .min(pending.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let metal_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                while let Some((fw_dir, name)) = {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    pending.get(idx)
-                } {
-                    if let Err(e) = extract_cached_framework(runtime, fw_dir, scratch, &cache, name) {
-                        if name == "Metal" {
-                            *metal_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                        } else {
-                            warn!("{name}.framework: {e:#}; embedded XPC services may not resolve");
-                        }
-                    }
-                }
-            });
+    let dsc = match crate::dyldcache::Cache::open(runtime) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            warn!("failed to open dyld cache for native extraction ({e:#}); falling back to sequential ipsw");
+            None
         }
-    });
-    if let Some(e) = metal_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+    };
+    let mut metal_err: Option<anyhow::Error> = None;
+    for (fw_dir, name) in &pending {
+        if let Err(e) = extract_cached_framework(runtime, fw_dir, scratch, &cache, dsc.as_ref(), name) {
+            if name == "Metal" {
+                metal_err = Some(e);
+            } else {
+                warn!("{name}.framework: {e:#}; embedded XPC services may not resolve");
+            }
+        }
+    }
+    if let Some(e) = metal_err {
         return Err(e);
     }
     Ok(())
@@ -588,5 +607,61 @@ mod tests {
         let got: Vec<String> = discover_xpc_frameworks(&root).into_iter().map(|(_, n)| n).collect();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(got, vec!["Metal".to_string(), "CustomDocMgr".to_string()]);
+    }
+
+    #[test]
+    fn extracts_xpc_framework_natively_without_ipsw() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("x86sim-prep-native-xpc-{}", std::process::id()));
+        let scratch = root.join("scratch");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc")).unwrap();
+        let cache_dir = crate::dyldcache::Cache::cache_dir(&root);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let text_vm: u64 = 0x1_8000_0000;
+        let mut dsc = vec![0u8; 0x8000];
+        dsc[..16].copy_from_slice(b"dyld_v1   arm64\0");
+        dsc[0x10..0x14].copy_from_slice(&0x200u32.to_le_bytes());
+        dsc[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        dsc[0x1c0..0x1c4].copy_from_slice(&0x300u32.to_le_bytes());
+        dsc[0x1c4..0x1c8].copy_from_slice(&1u32.to_le_bytes());
+        dsc[0x200..0x208].copy_from_slice(&text_vm.to_le_bytes());
+        dsc[0x208..0x210].copy_from_slice(&0x4000u64.to_le_bytes());
+        dsc[0x210..0x218].copy_from_slice(&0x4000u64.to_le_bytes());
+        let img_path = b"/System/Library/Frameworks/Metal.framework/Metal";
+        dsc[0x300..0x308].copy_from_slice(&text_vm.to_le_bytes());
+        dsc[0x318..0x31c].copy_from_slice(&0x340u32.to_le_bytes());
+        dsc[0x340..0x340 + img_path.len()].copy_from_slice(img_path);
+
+        // Minimal 64-bit arm64 MH_DYLIB with a single __TEXT segment at 0x4000
+        let mut lc = [0u8; 72];
+        lc[0..4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        lc[4..8].copy_from_slice(&72u32.to_le_bytes());
+        lc[8..14].copy_from_slice(b"__TEXT");
+        lc[24..32].copy_from_slice(&text_vm.to_le_bytes());
+        lc[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+        lc[40..48].copy_from_slice(&0x4000u64.to_le_bytes());
+        lc[48..56].copy_from_slice(&0x4000u64.to_le_bytes());
+        lc[56..60].copy_from_slice(&5u32.to_le_bytes());
+        lc[60..64].copy_from_slice(&5u32.to_le_bytes());
+        let mh: [u32; 8] = [0xfeed_facf, 0x0100_000c, 0, 0x6, 1, 72, 0x8000_0085, 0];
+        for (i, w) in mh.into_iter().enumerate() {
+            dsc[0x4000 + i * 4..0x4000 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        dsc[0x4020..0x4020 + 72].copy_from_slice(&lc);
+        std::fs::write(cache_dir.join(crate::dyldcache::CACHE_NAME), &dsc).unwrap();
+
+        extract_xpc_frameworks(&root, &scratch).expect("native extraction succeeds without ipsw");
+
+        let out = root.join("System/Library/Frameworks/Metal.framework/Metal");
+        let meta = std::fs::metadata(&out).unwrap();
+        assert_eq!(meta.len(), 0x4000);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(crate::macho::FileImage::parse(&bytes).is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
