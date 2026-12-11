@@ -336,8 +336,13 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
         static std::atomic<int> traced{0};
         if (traced.fetch_add(1) < 4) fault_backtrace(t);
     } else {
-        logf("guest signal %d (code %d) at pc %#lx (native code of thunk %s) addr %#lx: the guest's handler runs", sig,
-             code, (unsigned long)pc, thunk ? thunk : "-", (unsigned long)addr);
+        // the thunk's arguments and the guest code that called it (x86sim#264: which caller passed the bad pointer)
+        logf("guest signal %d (code %d) at pc %#lx (native code of thunk %s) addr %#lx args %#lx %#lx %#lx %#lx %#lx "
+             "lr %#lx %s: the guest's handler runs", sig, code, (unsigned long)pc, thunk ? thunk : "-", (unsigned long)addr,
+             (unsigned long)t.x(0), (unsigned long)t.x(1), (unsigned long)t.x(2), (unsigned long)t.x(3),
+             (unsigned long)t.x(4), (unsigned long)t.x(30), where(t.x(30)).c_str());
+        static std::atomic<int> traced{0};
+        if (traced.fetch_add(1) < 4) fault_backtrace(t);
     }
     FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
     if (f.switched) {
