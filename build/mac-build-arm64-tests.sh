@@ -18,6 +18,8 @@ xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/threxit.sim" "$S/threxit.m"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/plist.sim" "$S/plist.m"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/crashsig.sim" "$S/crashsig.m"
+# GitHub issue #264: open_dprotected_np & co. with a bad path (EFAULT, not a fault in the thunk), openat_dprotected_np
+xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -fobjc-arc -framework Foundation -o "$O/dprotfault.sim" "$S/dprotfault.m"
 # probes that had no line here (built by hand from their headers' commands)
 for t in threadstack deadname forkstress sigmaskprobe fcntlprobe setattrprobe gheapzero dualbind; do $SIM -O1 -o "$O/$t.sim" "$S/$t.c"; done
 # GitHub issue #231: a stop-the-world GC over many threads, and the library its dyld workers dlopen / dlclose

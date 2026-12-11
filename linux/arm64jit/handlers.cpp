@@ -1078,6 +1078,35 @@ static void h_task_info(GuestThread &t, u32 i) {
     h_generic(t, i);
 }
 
+// open_dprotected_np and its openat / guarded forms with a path that is no readable pointer: XNU's copyin answers
+// EFAULT, but Darling reads the path in user space (sys_openat_common's strcmp), so the call faulted inside the thunk,
+// where the guest's SIGSEGV handler can change nothing: it returned, the access was retried and the process hung
+// (x86sim#264: a Unity player's open_dprotected_np with path 0xca after a tap). The path is checked with
+// process_vm_readv (one byte: a string crossing into an unmapped page still faults, as before).
+template <int PathArg, Handler H> static void h_path_efault(GuestThread &t, u32 i) {
+    const u64 p = t.x(PathArg);
+    char c;
+    iovec l{&c, 1}, r{(void *)p, 1};
+    if (p && process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 8)
+            logf("%s: path %#lx is not readable (lr %#lx %s): EFAULT", g_thunks[i].name.c_str(), (unsigned long)p,
+                 (unsigned long)t.x(30), where(t.x(30)).c_str());
+        *g_darwin->error() = EFAULT;
+        t.set_x(0, ~0ull);
+        return;
+    }
+    H(t, i);
+}
+// openat_dprotected_np(fd, path, flags, class, dpflags, mode): Darling's libsystem_kernel has no such function (the
+// thunk answered ENOSYS, even for a real path), only open_dprotected_np, which opens as plain open and ignores the
+// data protection class (Linux has none). The same here: openat(fd, path, flags, mode) (native "openat",
+// special_handler). The variadic wrapper's mode is its first stack slot, the syscall stub's x5.
+template <bool Variadic> static void h_openat_dprotected(GuestThread &t, u32 i) {
+    t.set_x(3, Variadic ? t.stack_slot(0) : t.x(5));
+    h_generic(t, i);
+}
+
 // Special handlers that don't use g_thunks[i].native (everything else does)
 bool special_needs_native(const std::string &n) {
     static const char *own[] = {"___libkernel_init", "_pthread_create_with_workgroup_np", "__simple_dprintf", "__simple_vdprintf",
@@ -1120,7 +1149,15 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_shmsys", 1}, {"_open_dprotected_np", 4}, {"_openat_dprotected_np", 5}, {"_guarded_open_np", 4},
         {"_guarded_open_dprotected_np", 6}, {"_panic", 1},
     };
-    if (auto it = variadic.find(n); it != variadic.end()) { *nfixed = it->second; return h_variadic; }
+    if (auto it = variadic.find(n); it != variadic.end()) {
+        *nfixed = it->second;
+        if (n == "_open_dprotected_np" || n == "_guarded_open_np" || n == "_guarded_open_dprotected_np") return h_path_efault<0, h_variadic>;
+        if (n == "_openat_dprotected_np") { *native_name = "openat"; return h_path_efault<1, h_openat_dprotected<true>>; }
+        return h_variadic;
+    }
+    // the syscall stubs (fixed arguments): see h_path_efault
+    if (n == "___open_dprotected_np" || n == "___guarded_open_np" || n == "___guarded_open_dprotected_np") return h_path_efault<0, h_generic>;
+    if (n == "___openat_dprotected_np") { *native_name = "openat"; return h_path_efault<1, h_openat_dprotected<false>>; }
     // Darling (x86_64) keeps the 32-bit-inode structs under the plain names; arm64 only has the 64-bit ones.
     static const std::map<std::string, const char *> renamed = {
         {"_stat", "stat$INODE64"}, {"_fstat", "fstat$INODE64"}, {"_lstat", "lstat$INODE64"}, {"_fstatat", "fstatat$INODE64"},
