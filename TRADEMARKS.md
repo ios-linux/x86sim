@@ -38,6 +38,15 @@ input, platform support, screenshots, recordings, demos or benchmark numbers), s
 - **Don't credit your project with x86Sim's numbers.** Boot times, memory use, frame rates and other results measured
   on x86Sim are x86Sim's: say so when you publish them.
 
+### Examples of what not to do
+
+- [This post](https://x.com/anshpay/status/2131126582819582349) presents x86Sim's simulators, iPhone Duo, Metal on
+  Vulkan and WSL support, in a demo of x86Sim's own hub, as a project it "open sourced", while that project's license
+  is non-commercial and x86Sim is credited only inside the repository.
+- [This post](https://x.com/Armaan_Jain123/status/2124968547369763040) says "I got Apple's iOS simulator running on
+  Linux" with no mention of x86Sim, which is what runs it. Its repository put x86Sim's credit at the top of the README
+  the day after.
+
 ## Not allowed
 
 - **Implying endorsement or official status**: that your project is made by, part of, endorsed or certified by, or the
