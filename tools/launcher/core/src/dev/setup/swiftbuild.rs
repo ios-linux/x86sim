@@ -2,7 +2,7 @@
 //! (pinned, checksummed), in $XDG_DATA_HOME/omarchy-apple-dev/swiftbuild/sweetpad-<version> with `current` pointing at
 //! it; and what Swift Build looks for in the Darwin SDK bundle besides what xtool puts there.
 use super::super::status::Piece;
-use super::super::{data_dir, home, pins, sdk_bundle, stream, which};
+use super::super::{data_dir, home, pins, sdk_bundle, stream};
 use super::{download, pods::sh, pods::tempdir, sdk};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -86,8 +86,8 @@ pub fn complete_bundle(bundle: &Path, say: &mut dyn FnMut(&str)) -> Result<()> {
             std::fs::copy(p, bundle.join("version.plist"))?;
         }
     }
-    if let Some(swift) = which("swift").and_then(|s| std::fs::canonicalize(s).ok()) {
-        let inc = swift.parent().unwrap().join("../include/swift");
+    if let Ok(root) = super::sdk::toolchain_root() {
+        let inc = root.join("usr/include/swift");
         if !tc.join("usr/include/swift/bridging").exists() && inc.join("bridging").exists() {
             std::fs::create_dir_all(tc.join("usr/include"))?;
             if !tc.join("usr/include/swift").exists() {

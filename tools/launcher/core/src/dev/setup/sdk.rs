@@ -150,11 +150,26 @@ fn swift_build(dir: &Path, args: &[&str], say: Say) -> Result<()> {
     Ok(())
 }
 
-/// The Swift toolchain's root (its usr/bin/swift's parent's parent)
+/// The Swift toolchain's root (its usr/bin/swift's parent's parent). The swift on PATH can be a proxy that lives
+/// outside the toolchain: swiftly's ~/.local/share/swiftly/bin/swift is a link to the swiftly binary, which runs the
+/// selected toolchain's swift. Then the compiler names its own toolchain: -print-target-info's runtimeResourcePath
+/// is <root>/usr/lib/swift.
 pub fn toolchain_root() -> Result<PathBuf> {
-    let s = super::super::which("swift").context("no swift on PATH")?;
-    let real = std::fs::canonicalize(&s)?;
-    Ok(real.parent().and_then(Path::parent).and_then(Path::parent).context("swift's toolchain")?.to_path_buf())
+    root_of(&super::super::which("swift").context("no swift on PATH")?)
+}
+
+fn root_of(s: &Path) -> Result<PathBuf> {
+    let up3 = |p: &Path| p.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf);
+    let root = up3(&std::fs::canonicalize(s)?).context("swift's toolchain")?;
+    if root.join("usr/bin/swift-frontend").is_file() {
+        return Ok(root);
+    }
+    let o = Command::new(s).arg("-print-target-info").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    let info: serde_json::Value = serde_json::from_slice(&o.stdout).with_context(|| format!("{} -print-target-info", s.display()))?;
+    let res = info["paths"]["runtimeResourcePath"].as_str().with_context(|| format!("{} -print-target-info names no runtimeResourcePath", s.display()))?;
+    let root = up3(&std::fs::canonicalize(res)?).context("swift's toolchain")?;
+    anyhow::ensure!(root.join("usr/bin/swift-frontend").is_file(), "no usr/bin/swift-frontend in {}, the toolchain {} runs", root.display(), s.display());
+    Ok(root)
 }
 
 /// xtool at the pinned commit, with the Swift runtime libraries next to it ($ORIGIN only); ~/.local/bin/xtool links to it
@@ -638,6 +653,27 @@ pub fn survive_status(from: &str, say: Say) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a swift on PATH outside its toolchain (swiftly's proxy) is resolved through the compiler's own answer
+    #[test]
+    fn toolchain_root_through_a_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::env::temp_dir().join(format!("tcroot-test-{}", std::process::id()));
+        let (tc, proxy) = (t.join("toolchains/6.4.3"), t.join("swiftly/bin"));
+        for d in [tc.join("usr/bin"), tc.join("usr/lib/swift"), proxy.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(tc.join("usr/bin/swift-frontend"), b"").unwrap();
+        std::fs::write(tc.join("usr/bin/swift"), b"").unwrap();
+        assert_eq!(root_of(&tc.join("usr/bin/swift")).unwrap(), std::fs::canonicalize(&tc).unwrap(), "a swift inside its toolchain");
+        let res = std::fs::canonicalize(tc.join("usr/lib/swift")).unwrap();
+        let script = format!("#!/bin/sh\necho '{{\"paths\": {{\"runtimeResourcePath\": \"{}\"}}}}'\n", res.display());
+        std::fs::write(t.join("swiftly/swiftly"), script).unwrap();
+        std::fs::set_permissions(t.join("swiftly/swiftly"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(t.join("swiftly/swiftly"), proxy.join("swift")).unwrap();
+        assert_eq!(root_of(&proxy.join("swift")).unwrap(), std::fs::canonicalize(&tc).unwrap(), "swiftly's proxy");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 
     const EXP: &str = "epoch=6,darwinTools=1.2.0-x86sim.1,oam=1.4.1";
     const STALE: &str = "epoch=3,darwinTools=1.0.0,oam=1.3.0";

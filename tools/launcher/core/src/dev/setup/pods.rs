@@ -148,8 +148,7 @@ pub fn run(args: Vec<OsString>) -> Result<i32> {
         _ => format!("--require \"{}\"", d.join("node-linux.js").display()),
     };
     // the Swift toolchain's clang (the shims call it) and the shims first
-    let swift = super::super::which("swift").unwrap_or_else(|| "/usr/bin/swift".into());
-    let tc = std::fs::canonicalize(&swift).unwrap_or(swift).parent().map(Path::to_path_buf).unwrap_or_default();
+    let tc = super::sdk::toolchain_root().map(|r| r.join("usr/bin")).unwrap_or_else(|_| "/usr/bin".into());
     let mut path = super::super::shims::path_dirs();
     path.extend([h.join("gems/bin"), h.join("ruby/bin"), tc]);
     path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
