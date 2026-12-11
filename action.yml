@@ -15,7 +15,7 @@ inputs:
     description: The simulator runtime build, downloaded from Apple (24B8117 is iOS 27.2).
     default: 24B8117
   version:
-    description: The x86Sim release (latest or a tag such as v0.8.0), or the path of an AppImage on the runner.
+    description: The x86Sim release (latest or a tag, v0.10.0 or newer), or the path of an AppImage on the runner.
     default: latest
   fidelity:
     description: fast (fewer pixels, reduced effects; quicker on a CPU-only runner) or high (native scale, every effect).
@@ -32,7 +32,8 @@ inputs:
   data-dir:
     description: >
       Where x86Sim keeps runtimes, devices and pre-translated code. The runtime needs about 45 GB free while it
-      unpacks; on GitHub's hosted runners /mnt has the room. Empty: /mnt/x86sim when /mnt exists, else the home directory.
+      unpacks; on GitHub's hosted runners /mnt has the room. Empty: /mnt/x86sim when /mnt exists and sudo needs no
+      password, else the home directory.
     default: ""
 
 outputs:

@@ -1,7 +1,7 @@
 # x86Sim releases: one AppImage, set up by the hub
 
 Goal: download one file, run it, and get a booted phone with as little work as possible. GitHub CI builds it.
-Full releases are tagged `v<version>` (first: `v0.1.0`, 2026-11-11; this document describes `v0.7.2`); pre-releases
+Full releases are tagged `v<version>` (first: `v0.1.0`, 2026-11-11); pre-releases
 `v<version>-pre<N>`. The repository and its releases are public (`x86sim/x86sim`).
 
 What a release is: one AppImage built by `.github/workflows/release.yml` from a tag, with its `.zsync` and
@@ -54,7 +54,8 @@ usr/share/x86sim/
   darling-userns.sh            the no-root Darling wrapper (userns mode)
   darling-nonroot.sh           the no-root, no-namespace Darling wrapper (nonroot mode)
   licenses/                    Darling (GPL-3 / APSL parts), dynarmic (0BSD), metal2vulkan (GPL-2+/LGPL-3+), astcenc (Apache-2),
-                               lzfse (BSD-3), omarchy-apple-dev (MIT), webinspector (BSD-2 + MIT); NOTICE lists them all
+                               lzfse (BSD-3), omarchy-apple-dev (MIT), webinspector (BSD-2 + MIT), lavapipe (MIT +
+                               Apache-2.0 with LLVM exceptions), x86Sim's own (GPL-3); NOTICE lists them all
 ```
 
 The committed simulator-side binaries in `host/` (simfb, indigohid, simshim, simax, simnet, simaudio, metalhostd,
@@ -65,8 +66,8 @@ code. The release build does not rebuild them: it packs the committed files, so 
 refuses to pack if it finds a dyld shared cache, a `.simruntime`, an SDK, GeoServicesData, a RuntimeRoot or a
 CoreSimulator Profiles tree.
 
-Up to v0.7.2 the AppImage lacked the `x86sim-account` binary (`x86sim account` on the command line; the launcher's
-Settings > Apple Account has the same sign-in built in) and the dev toolchain's parts for Xcode projects, CocoaPods
+Up to v0.7.2 the AppImage lacked the Apple Account sign-in (now `x86sim account`; the hub's Settings > Apple Account
+has the same sign-in built in) and the dev toolchain's parts for Xcode projects, CocoaPods
 (React Native, Expo), Rust, .NET and the app shells ([BUILDING-APPS.md](BUILDING-APPS.md)). The dev toolchain is now
 the `x86sim` program itself plus `tools/dev/` (its Swift, Ruby, JS and C# files, patches and pins). An install set up by
 a release that ran it from omarchy-apple-dev's scripts is brought over by `x86sim dev setup repair`.
@@ -129,6 +130,11 @@ Darling's `bin/darling` must be setuid root and its prefix is fixed; an AppImage
   work) in a bwrap sandbox standing in for a container: no user namespaces, a PID namespace of its own, the prefix on
   overlayfs. Not tested on a bare host, where guests get the host's pids (above XNU's 99999; `ps` refuses them).
 
+When none of the three applies (this Darling build not installed in `/opt`, user namespaces refused, not in a
+container), AppRun falls back to system mode, but keeps a `darling-prefix` that already works, and its mode (#270: a
+launch where only this process is refused user namespaces, such as a systemd service outside the caller's AppArmor
+profile, must not repoint it at a missing `/opt/x86sim/darling`). With no prefix yet, the Setup page asks to install.
+
 Prefix filesystem: the kernel's overlayfs cannot take its upper layer on another overlay (a container's root file
 system) or a network file system and refuses with EINVAL. Darling's launcher then goes on by itself when nobody can
 be asked (no terminal, as for every phone): fuse-overlayfs if the tool and `/dev/fuse` are there, else the copy, and
@@ -156,7 +162,7 @@ it stays in the sidebar afterwards. The same steps from a terminal: `x86sim.AppI
    installed version's image up to date on its own (at start, after a device stops, when versions change, every
    30 min, while a hub page is open), niced and while devices run; stopping a run pauses it until the hub restarts
    (Pre-translate > Options > Automatic off, or `X86SIM_NO_AUTO_AOT=1`: no automatic pass).
-5. **First phone**: the Add phone dialog; then Done.
+5. **First phone**: the Add device dialog; then Done.
 
 ## 5. Updates and versioning
 

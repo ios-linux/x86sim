@@ -17,9 +17,10 @@ Its pages:
 
 - **Devices**: search, device type and sort over every device, then one row per device in groups: each pool, Standalone
   (running, in no pool) and Offline (off, in no pool). A row has the device's state, model and OS, memory, CPU and GPU
-  while it runs, Open, Start or Stop, and a ⋯ menu to restart, open it in a window of its own, rename, clone, erase or
-  remove it. Drop an .app, .ipa or .xcarchive on a running device's row to install it. A device's
-  page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs (copied or saved).
+  while it runs, Open, Start or Stop, and a ⋯ menu to restart, pause or resume, park or keep, open it in a window of
+  its own, rename, clone, erase or remove it. Drop an .app, .ipa or .xcarchive on a running device's row to install
+  it. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
+  (copied or saved).
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
   or clones the device. Further folds hold Share, Web Inspector, Network (an app's requests), Accessibility, a CPU
   profile, sound and the stream's quality; Advanced has the device's boot settings (graphics, background services,
@@ -97,7 +98,7 @@ x86sim pair my-watch work                     # as simctl pair (prints the pair)
 x86sim pair_set PAIR --together off           # start / stop the pair's devices apart (default: together)
 
 x86sim tap 200 400                            # also: swipe, pinch, type, key, home, lock, crown
-x86sim --phone work snapshot                  # the screen as text (see "Agents" below); --phone on any command
+x86sim --phone work snapshot                  # the screen as text (AGENT-TOOLS.md); --phone on any command
 x86sim screenshot shot.png
 x86sim io recordVideo --secs 10 out.mp4
 x86sim record start out.mp4                   # in the background; record stop finishes the file
@@ -157,9 +158,9 @@ A watch paired with an iPhone (`x86sim pair`, MCP `sim_pair`) shows beside it: i
 Crown, crown and side buttons; its name opens its own page), and the watch's page has the iPhone at its right. Both
 rows in the device list carry a pair badge.
 
-- **Pairing from the UI**: the device menu (the device page's Pair fold) has Pair with watch (a free watch, or
-  New watch: made for the iPhone) / Pair with iPhone, Make active, Together and Unpair; the web page has the same in
-  its Pair section. They run the same code as `x86sim pair` (x86sim ctl pairs, core pairs.rs).
+- **Pairing from the hub**: the device page's Pair fold has Pair (on an iPhone a free watch, or New watch: made for
+  the iPhone; on a watch an iPhone), Make active, Together and Unpair. They run the same code as `x86sim pair`
+  (x86sim ctl pairs, core pairs.rs).
 - **Together** (per pair, default on): starting either device of the iPhone's active pair starts the other (the watch
   shares the iPhone's GPU helper), stopping one stops the other. Everywhere: the hub, MCP, `x86sim aot sim`.
 - **Applying a change**: the pairing is set when a device boots. The hub and MCP restart the booted
@@ -239,7 +240,7 @@ lacks it, e.g. plain HTTP on the LAN); quality, size and frame rate are picked o
   other controls below; fingers touch, two fingers pinch, rotate and pan.
 - **Capture**: a full-size PNG screenshot (also with element marks), and recording the stream to a video file.
 - **Panels** (control links): Logs (copy and save), Network (an app's requests, picked from the device's apps),
-  Accessibility (inspect and audit), Web pages… (the Web Inspector), Profile 5 s, and the device's GPU.
+  Accessibility (inspect and audit), Web Inspector, Profile 5 s, and the device's GPU.
 - **Look**: light or dark as the system sets it, or as Settings › Appearance picks.
 - **Links**: a control link (watch and drive) and a view-only link; more links with their own expiry, limited to
   one device or not, from the Share dialog (with a QR code) or `x86sim serve link`; revoke them there.
@@ -275,6 +276,15 @@ from your browser is refused. Elsewhere, a page without a token asks for the own
 
 AI agents on other machines get the MCP tools at `/mcp` of the same addresses, with the owner token or an agent link
 (`x86sim serve link --agent`) as `Authorization: Bearer`, or by signing in with OAuth (claude.ai, ChatGPT): see [MCP over HTTP](AGENT-TOOLS.md#from-another-machine-mcp-over-http).
+
+## Windows (WSL 2)
+
+x86Sim runs on Windows inside WSL 2, as on any other Linux. Two things differ:
+
+- **Open the hub in a Windows browser.** The hub is a web page: start its server with `x86sim serve --bg` and open
+  `http://127.0.0.1:7380` in Windows (WSL 2 passes localhost through).
+- **Devices render on the CPU**, with the lavapipe that comes with x86Sim. The default GPU setting, `auto`, picks it
+  by itself.
 
 ## NixOS and containers
 

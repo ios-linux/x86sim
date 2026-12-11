@@ -58,9 +58,9 @@ has = the same feature, partial = some of it, missing = not there. "core" names 
 | Performance (processes) | has | has |
 | CPU profile 5 s | has | has |
 | Simulate (appearance, text size, contrast, keyboard, fidelity) | has | has |
-| Simulate: Clone…, Erase… | missing | has |
+| Simulate: Clone…, Erase… | missing | has (in the device's ⋯ menu) |
 | Hardware keyboard toggle (Connect Hardware Keyboard) | has | has |
-| Advanced › GPU (auto / cpu / device) | has | has |
+| Advanced › GPU (auto / cpu / device) | has | has (a GPU fold of its own) |
 | Advanced › Memory cap (`X86SIM_MEM_MAX`) | missing | has |
 | Advanced › Extra environment (A64_ENV) | missing | has |
 | Advanced › Graphics (`X86SIM_METAL`), background services (`A64_JOBS`), share the GPU helper | missing | has |
@@ -101,9 +101,9 @@ has = the same feature, partial = some of it, missing = not there. "core" names 
 |---|---|---|
 | Hub: appearance, live previews, open on start, card size | missing | appearance, open on start; previews and card size dropped with the cards |
 | This computer: GPU helpers running, disk use (measure) | missing | has |
-| Apple Account: sign in (Apple ID, password), 2FA (trusted device code, SMS), sign out, check, xtool signing | missing | has (this machine's browser only; the password is wiped after the SRP proof, never logged) |
+| Apple Account: sign in (Apple ID, password), 2FA (trusted device code, SMS), sign out, check, xtool signing | missing | has (this machine's browser, or the owner on their own tailnet; the password is wiped after the SRP proof, never logged) |
 | Updates: version, channel (stable / pre-release), check, download, restart into the new version | missing | has (the new AppImage's server takes over; devices keep running) |
-| Share: tunnels (Tailscale, Funnel, Cloudflare), links, QR | partial (Share dialog) | has (Share dialog; the server itself is the hub, always on) |
+| Share: tunnels (Tailscale, Funnel, Cloudflare), links, QR | partial (Share dialog) | has (tunnels in Settings › Remote access, links and QR in the Share dialog; the server itself is the hub, always on) |
 | Resource limits (PR #119) | n/a | web hub only: Settings › Limits (limits.env), a badge on Devices (running of the limit · free memory · load), a Limits fold on the device page |
 
 ## Setup page (setup.rs)
@@ -147,22 +147,20 @@ has = the same feature, partial = some of it, missing = not there. "core" names 
 | Desktop entry and icon (`install-desktop`) | GUI binary | `x86sim serve install-desktop` (Setup step 6); the entry opens the app window |
 | `x86sim.AppImage` with no command opens the GUI | GUI binary | opens the hub in an app window |
 | Every key reaches the phone (Ctrl+W, Ctrl+T, F11 …) | GUI window | app window (`--app`): Ctrl+T/N/W/L/R/P/F, F5, F11, F12, Alt+Left reach the page (tests/hub-latency/keys.sh); Super and the compositor's own bindings stay the desktop's, as for the egui window |
-</content>
-</invoke>
 
 ## The page's stack
 
 | | |
 |---|---|
 | UI | Rust, [Dioxus](https://dioxuslabs.com) 0.7 (MIT / Apache-2.0) compiled to `wasm32-unknown-unknown` |
-| Components | [DioxusLabs' headless components](https://github.com/DioxusLabs/components) (MIT / Apache-2.0; not on crates.io, so vendored at one commit in `web/vendor/dioxus-components`, with the dialog, popover, date picker and calendar behind a feature that stays off: their focus-trap `asset!()` bakes an absolute source path into the WebAssembly): the toggle group (segmented choices) and the collapsible (the device page's folds). The others run JavaScript strings through `document::eval` (dialog, popover, tooltip, menus, select, slider, toast, checkbox) or set an inline style (switch, progress), which the CSP refuses; those are native `<dialog>`, `<select>`, range input, popover menus, CSS tooltips and a switch button |
+| Components | [DioxusLabs' headless components](https://github.com/DioxusLabs/components) (MIT / Apache-2.0; not on crates.io, so vendored at one commit in `web/vendor/dioxus-components`, with the dialog, popover, date picker and calendar behind a feature that stays off: their focus-trap `asset!()` bakes an absolute source path into the WebAssembly): the radio group (segmented choices) and the collapsible (the device page's folds). The others run JavaScript strings through `document::eval` (dialog, popover, tooltip, menus, select, slider, toast, checkbox) or set an inline style (switch, progress), which the CSP refuses; those are native `<dialog>`, `<select>`, range input, popover menus, CSS tooltips and a switch button |
 | API types | `tools/launcher/web/hubapi`, shared by the server and the page (serde only) |
 | CSS | Tailwind 4 standalone binary, pinned by SHA-256 in build/web.sh; Tailwind's default palette (zinc; red, amber, green, blue for states), radii and type, light and dark; no theme of our own |
-| Icons | Lucide (ISC), 72 SVGs inlined in `web/src/icons.rs` |
-| JS kept | `web/js/`: engine.js (the screen: socket, WebCodecs, canvas, input), pairview.js, mic.js, duo3d.js, constructed from Rust |
+| Icons | Lucide (ISC), 85 SVGs inlined in `web/src/icons.rs` |
+| JS kept | `web/js/`: boot.js (starts the WebAssembly), engine.js (the screen: socket, WebCodecs, canvas, input), pairview.js, mic.js, duo3d.js, constructed from Rust |
 | Build | `build/web.sh`: cargo (toolchain and wasm32 target pinned by `web/rust-toolchain.toml`), wasm-bindgen-cli (version from Cargo.lock), Tailwind; no wasm-opt; every source root (home, checkout, CARGO_HOME, toolchain) remapped to a fixed name, SOURCE_DATE_EPOCH set, no compiler wrapper. Output committed in `core/src/share/dist`, embedded by `core/build.rs`; CI `build/web.sh --check` |
 | Node | none, at build or run time (the React page and its npm tree are gone) |
-| Size | hub_bg.wasm 2.8 MB (0.7 MB gzip, as served), hub.js 97 KB, app.css 52 KB |
+| Size | hub_bg.wasm 3.4 MB (0.9 MB gzip, as served), hub.js 95 KB, app.css 71 KB |
 | CSP | `script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`: no inline script or style |
 
 ## Latency: the old desktop viewer and the web viewer

@@ -126,7 +126,7 @@ MCP: `sim_translator` (`set` {KEY: value}, `unset` [KEY], `program`, `clear`). K
 `X86SIM_A64_`. The file has one line per program, `<program|*> X86SIM_A64_KEY=VALUE ...`, the same format as the
 host-wide debug file `$X86SIM_SCRATCH/a64-penv` (read first; the device's file wins). A process started after a change
 has it: relaunch the app, or restart the device for its daemons. Each process that took a setting logs
-`translator settings (device): ...` in its translator log (`x86sim logs`, the launcher's Translator logs).
+`translator settings (device): ...` in its translator log (`x86sim logs`, the hub's Translator logs).
 
 Settings that only steer the translator at run time (code cache size and overflow, `INTERP`, `STATS`, `GBT`, logging,
 ...: `RUNTIME_ONLY` in `tools/launcher/core/src/jitconf.rs`) keep the shared pre-translated (AOT) image. Any other
@@ -166,8 +166,8 @@ x86sim inspect qa --url example.com # straight to the inspector on the first pag
 x86sim inspect qa --list            # only list them (id, app, kind, title, URL)
 ```
 
-The viewer of `x86sim serve` has the same under **Web pages…** (control links only: an inspector runs code in the
-page). Agents get MCP tools that need no browser: `web_targets` (pages per app), `web_eval` (JavaScript, its value;
+The device page of `x86sim serve` has the same in its **Web Inspector** section (**Find web pages**; control links
+only: an inspector runs code in the page). Agents get MCP tools that need no browser: `web_targets` (pages per app), `web_eval` (JavaScript, its value;
 promises are awaited), `web_console` (the page's messages, then new ones for `follow_s`), `web_dom` (outerHTML of a
 CSS selector or the document) and `web_network` (every request since the page loaded, then live ones). WebKit keeps
 a page's console messages only from its first inspection on; `reload: true` reloads the page and collects its load's
@@ -179,8 +179,8 @@ console messages or requests (with status codes).
   inspectable `JSContext` is what there is to inspect (`web_eval`, `web_console`). Apple Watch has no web content to
   inspect.
 - The phone side is the runtime's `webinspectord`, started on demand at the first inspect (the `webinspector`
-  feature, on by default; nothing runs until then). Its socket is `/run/user/<uid>/x86sim-rwi-<UDID>.sock` and speaks
-  Apple's Remote Web Inspector protocol (`tools/launcher/core/src/rwi.rs`). On a Mac launchd hands
+  feature, on by default; nothing runs until then). Its socket is `x86sim-rwi-<UDID>.sock` next to the frame ring
+  (core `rundir.rs`) and speaks Apple's Remote Web Inspector protocol (`tools/launcher/core/src/rwi.rs`). On a Mac launchd hands
   webinspectord that socket; here libsimshim binds the listener at the host-visible path instead (`shim_rwi_listen` in
   `host/simshim/compat/simshim.c`). webinspectord exits when its last debugger leaves and is started again at the
   next inspect.

@@ -428,12 +428,12 @@ What still differs from Xcode 27.2 on a Mac, measured with the fixtures above (n
 
 What Xcode's Accessibility Inspector does, for any app on a phone:
 
-- **Inspection.** In the browser viewer (`x86sim serve`) and the launcher's phone page, *Inspect* outlines the element
+- **Inspection.** In the hub's device page (`x86sim serve`), *Inspect* outlines the element
   under the mouse; a click shows its properties: label, value, hint, traits, identifier, frame, activation point,
   actions and custom actions, custom rotors, input labels, language, whether it responds to user interaction, its
   class, view and view controller, the accessibility hierarchy above it, and its text's font, color and whether it is
   cut off. `x86sim ax-inspect [TARGET | X Y]` (MCP `ax_inspect`) prints the same.
-- **Audit.** `x86sim ax-audit [PHONE]` (MCP `ax_audit`, the viewer's and the launcher's *Run audit*) checks the app in
+- **Audit.** `x86sim ax-audit [PHONE]` (MCP `ax_audit`, the device page's *Run audit*) checks the app in
   front: controls and images without a label, labels that are file names, SF Symbol names or identifiers, touch
   targets under 44 x 44 pt (60 on Vision Pro), text contrast under WCAG 4.5:1 (3:1 for large text: the app's text
   color against the background sampled from the screen), text cut off, Dynamic Type (`--dynamic-type`: the screen

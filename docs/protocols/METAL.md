@@ -1,6 +1,7 @@
 # Metal Simulator transport ("com.apple.metal.simulator")
 
-Sources (all x86_64 slices unless noted):
+Sources (all x86_64 slices of the iOS 26.5 runtime unless noted: the path removed in 32c0e84f; offsets may differ in
+iOS 27's arm64 slices; the disassembly files named below are not in the repository):
 - Client: RuntimeRoot `System/Library/PrivateFrameworks/MTLSimDriver.framework/MTLSimDriver`
   (+ `MetalSerializer.framework`, loaded by sim `Metal.framework` with dlopen).
 - Server: **the sim runtime ships the server code too.** `MTLSimImplementation.framework`
@@ -47,7 +48,7 @@ alternative, a full clean-room server.
 - **Service lookup** (`createNewConnection`, 0x30a0) **[C]**:
   1. `name = "com.apple.metal.simulator." + getprogname()`; `bootstrap_look_up(bootstrap_port, name)`. If that succeeds, use it (port deallocated, name kept).
   2. Otherwise use `"com.apple.metal.simulator"`.
-  3. `xpc_connection_create_mach_service(name, queue, 0)`, `xpc_connection_enable_sim2host_4sim(conn)` (a stub in Darling's libxpc, which is fine), set event handler, activate.
+  3. `xpc_connection_create_mach_service(name, queue, 0)`, `xpc_connection_enable_sim2host_4sim(conn)` (packs messages in the host's macOS format, which the simulator's libxpc drops; libsimshim skips it for these names, as metalhostd runs inside the simulator), set event handler, activate.
 - **Handshake** (sync, `xpc_connection_send_message_with_reply_sync`) **[C]**:
   ```
   request: { messageType: u64 0, connectionType: u64 {0|1|2}, processRef: u64, version: u64 1 }
@@ -55,9 +56,10 @@ alternative, a full clean-room server.
              hostFeatureProfile: u64, [error: u64] }
   ```
   On an XPC error reply ("XPC_ERROR_CONNECTION_INVALID", etc.) `createNewConnection` returns NULL. Then
-  `-[MTLSimDevice init]` returns nil. So **MTLCreateSystemDefaultDevice() == nil today**. That is why
-  CA falls back to `CA::OGL::SWContext`, IconRendering says "No Metal renderer available", and MercuryPoster
-  fails with `WallpaperCoordinatorError.unavailable`.
+  `-[MTLSimDevice init]` returns nil, and `MTLCreateSystemDefaultDevice()` is nil. Before metalhostd that was every
+  process's state: CA fell back to `CA::OGL::SWContext`, IconRendering said "No Metal renderer available", and
+  MercuryPoster failed with `WallpaperCoordinatorError.unavailable`. Now every process gets a device by default
+  (`X86SIM_METAL`, docs/METAL.md).
 - **Capabilities**: there is no big caps struct. The client gets one enum, `hostFeatureProfile` (`MTLDeviceFeatureProfile`).
   Server side, it comes from `[device featureProfile]` (private selector). Sim `Metal.framework` maps it with
   `getSupportedFamilies(MTLDeviceFeatureProfile)` (0xc828f): valid values 0..12 and >10000. The highest case pushes
@@ -182,8 +184,8 @@ composites into IOSurfaces that are the SimFramebuffer display surfaces. "Presen
 
 - QuartzCore (sim) has `CA::OGL::MetalContext` (220 symbols), `SWContext`/`SW*` (software rasterizer), `GLESContext`, `NullContext`.
   With a device, CA renders layer trees with Metal (its own `metallib` from the QuartzCore bundle, "com.apple.coreanimation.metal-library",
-  render + compute + tile pipelines, `MetalBufferPool`) into IOSurface-backed textures. Without one it uses `SWContext`, which works today
-  (boot logo, home screen).
+  render + compute + tile pipelines, `MetalBufferPool`) into IOSurface-backed textures. Without one it uses `SWContext`, which works
+  (boot logo, home screen; `X86SIM_METAL=0`).
 - **Minimum subset** for a working device:
   - backboardd/CA: handshake; buffers (shmem); IOSurface textures + private 2D textures (BGRA8/RGBA8/R8/RG8/RGBA16F, MSAA unlikely);
     samplers; render pipelines with blending; load/store actions (clear); draw (indexed) primitives; blit copies; a few compute kernels
@@ -195,5 +197,5 @@ composites into IOSurfaces that are the SimFramebuffer display surfaces. "Presen
   - Typical UIKit apps: nothing directly; they get Metal through CA if backboardd uses Metal. Apps with their own `CAMetalLayer`/SwiftUI
     `.drawingGroup` need the full path.
 - Important: CA in **each** app process (not only backboardd) may pick Metal for offscreen work once a device exists. A device that
-  appears and then fails is worse than none. Stage gates should keep `MTLCreateSystemDefaultDevice` nil (service absent) until the
-  CA subset passes.
+  appears and then fails is worse than none, which is why metalhostd refuses clients while mtlvk is missing (docs/METAL.md,
+  "Robustness").

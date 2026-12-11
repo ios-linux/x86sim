@@ -28,12 +28,13 @@ design, see [ARCHITECTURE.md](ARCHITECTURE.md), which also has the map of all do
 ## Layout
 
 ```
-cli/        x86sim front end; cli/libexec: the scripts it wraps (cli/libexec/arm64: boot, runtime fetch, placement,
-            prefetch, shipped training); cli/lib: configuration and device types
+cli/        x86sim front end (a link to the x86sim binary); cli/libexec: repos.sh (cli/libexec/arm64: the features
+            list, placement tables and shipped pre-translate training); cli/lib: configuration and device types
 host/       simulator-side code (Mach-O, run inside Darling): simhost (x86_64), arm64host, and arm64 builds under
             host/<name>/arm64 (iOS), arm64-tvos, arm64-watchos, arm64-xros of simfb, indigohid, simaudio, simax (the
             accessibility reader), simnet (network capture), iosurfaced, metalhostd (+ vkmtl), fpsim2host, fseventsd,
-            netconfig, nisimhost, openurl, mmhost, simshim/{compat,diag}
+            netconfig, nisimhost, openurl, mmhost, pairsimhost, coremlc, ideagent (XCTest's IDE session), simswt
+            (Swift Testing's events), xcrt, simshim/{compat,diag}
 linux/      native Linux pieces: arm64jit (the JIT host library), mtlvk (Rust, Metal on Vulkan)
 tests/      sample apps and sdkcov (tests/apps), arm64 JIT tests (tests/arm64), Metal (tests/metal: mtlprobe +
             shaders), end-to-end checks through MCP (tests/ax, tests/dev, tests/mcp, tests/share, tests/account),
@@ -41,8 +42,7 @@ tests/      sample apps and sdkcov (tests/apps), arm64 JIT tests (tests/arm64), 
             frames.mjs for every device type's bezel and screen; tests/hub-latency)
 tools/      launcher/: the hub (web/: its page, Rust/Dioxus → WebAssembly; web/hubapi: the API types; core: the one program x86sim, whose subcommands
             include the hub (serve), ctl, aot, mcp and dev); dev/: the dev toolchain's non-Rust files and pins; debug/: core dumps, stacks, stuck processes, Darling install (dinstall.sh);
-            devicetypes/, devicemodels/: device types and the iPhone Duo's 3D model out of Xcode.xip; count_round.py:
-            the line count of a port round
+            count_round.py: the line count of a port round
 build/      build scripts for the host/ and tests/ binaries, run on Linux (mac-build-*.sh keep their names;
             linux-env.sh, linux-swiftc.sh, linux-metal.sh, linux-bin/); sdk/: the SDKs; release/: the AppImage
 docs/       ARCHITECTURE (with the map of all documents), protocols/, screens/
@@ -55,8 +55,12 @@ external/   git submodules: darling, dynarmic and metal2vulkan (x86sim branches 
 Pre-built: the AppImage from the GitHub releases sets itself up (host checks, Darling, iOS download, first
 phone) from the hub's Setup page; see [docs/RELEASE.md](RELEASE.md). From source:
 
-1. **Clone with submodules.**
+1. **Clone with submodules.** The submodules we change are named by SSH URLs (`git@github.com:`); without an SSH
+   key on GitHub, fetch them over HTTPS as CI does. darling-icu's data is in Git LFS, so the LFS filter must be on
+   first ([REPOS.md](REPOS.md)).
    ```sh
+   git config --global url."https://github.com/".insteadOf "git@github.com:"   # only without an SSH key
+   git lfs install
    git clone --recursive https://github.com/x86sim/x86sim.git && cd x86sim
    cp x86sim.env.example x86sim.env      # then edit if needed: paths, GPU settings
    ```
@@ -170,8 +174,8 @@ clang + ld64.lld, `build/linux-swiftc.sh`). Two ways to fill `sdks/`:
   which are the same for everything our C and Objective-C code includes (where iOS differs, a patched copy or a minimal
   header of our own). Against the 27.2 runtime and macOS 27.2 SDK it rebuilds every C / Objective-C binary in `host/`
   and `tests/` byte-identically to Xcode's SDK (apart from clang's random temp-object names). Not covered: Swift and
-  UIKit (`tests/arm64/objcswift`, `sleepprobe`, `tests/apps`), which need Xcode's own SDK. Using these files means
-  accepting Apple's SDK agreement.
+  UIKit (`tests/arm64/objcswift.swift`, `sleepprobe.swift`, `tests/apps`), which need Xcode's own SDK. Using these
+  files means accepting Apple's SDK agreement.
 - **From Xcode.xip** (a free Apple ID; `x86sim account download-xcode` fetches it, and it is unpacked on Linux, never
   copied from a Mac): Xcode's own `iPhoneSimulator.sdk` and `MacOSX.sdk` in `sdks/`, its watchOS and visionOS SDKs as
   `sdks/WatchSimulator-xcode.sdk` and `sdks/XRSimulator-xcode.sdk` (the test apps and simax build against those: the

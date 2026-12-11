@@ -7,8 +7,9 @@ scope with its own caps.
 
 ## Host-wide limits
 
-Set once for the whole machine, in `~/.config/x86sim/limits.env` (`x86sim limits set`, or the web hub: the pill next to
-**Devices**, owner only). `x86sim.env` in a checkout and the environment override the file, in that order.
+Set once for the whole machine, in `~/.config/x86sim/limits.env` (`x86sim limits set`, or the web hub's
+Settings › Limits, owner only; the badge on the Devices page opens it). `x86sim.env` in a checkout and the environment
+override the file, in that order.
 
 | Setting | Default | What |
 |---|---|---|
@@ -96,7 +97,7 @@ when it may write the setting, and otherwise says to run `x86sim pool ksm idle` 
 |---|---|
 | web hub Start / Restart | refused; the reason shows as a message |
 | MCP `sim_start` | refused with the reason; `wait_s` waits in the queue for up to that long |
-| MCP `sim_restart`, `x86sim aot sim restart` | the device keeps its slot across the restart; refused only if it was not running and there is no room |
+| MCP `sim_restart`, `x86sim restart NAME`, `x86sim aot sim restart` | the device keeps its slot across the restart; refused only if it was not running and there is no room |
 | `x86sim start NAME [--wait S]` | refused (exit 1, the reason), or waits in the queue for up to S seconds |
 | `x86sim pool up N` | boots as many as fit and stops there, saying why (as for memory). `--force` passes the pool's own memory reserve, never the host limits. Its reserve is the larger of 3 GB and `X86SIM_MIN_FREE_MEM` |
 | `x86sim test` (clones), stand-in `xcodebuild` | go through the pool: fewer clones, the rest of the tests run on the device itself |
@@ -119,7 +120,7 @@ makes room. `tools/launcher/core/src/queue.rs`; its state is `queue.json` beside
 |---|---|---|
 | MCP `phone_take`, MCP `sim_start` (a device that was off) | the session (`mcp:<pid>`); ends with it | every tool call on the device |
 | the hub's Start | the hub | its screen being watched |
-| `x86sim pool take` | the text given, and `--pid` / `--hold-parent` | `x86sim pool renew` |
+| `x86sim pool take` | `--holder` (default `cli:$USER`), and `--pid` / `--hold-parent` | `x86sim pool renew` |
 | a pool, for a free member | the pool | (always parked) |
 | `x86sim start`, `x86sim ctl boot` from a terminal | none | |
 

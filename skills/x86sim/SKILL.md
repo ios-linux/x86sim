@@ -31,9 +31,9 @@ x86sim translator qa set --program SpringBoard CODECACHE_MB=1024   # translator 
 Each device renders on its own GPU setting (auto by default; `cpu` = no GPU, lavapipe), applied at its next start.
 Devices on the same GPU share one GPU helper (mtlvk); `phones_list` says which GPU a running one renders on (`gpu_name`).
 
-`device delete` leaves the Darling overlay's root-owned work folder (`a64prefix-qa.workdir`) and prints the `pkexec rm`
-that removes it; `--privileged` runs it (a password dialog for the person at the desktop). The default device is never
-deleted.
+`device delete` also removes the Darling overlay's root-owned work folder (`a64prefix-qa.workdir`) through Darling's
+launcher. With an older Darling, `--privileged` removes it through pkexec (a password dialog for the person at the
+desktop); without it the folder is reported with the command that removes it. The default device is never deleted.
 
 Or take a booted one from a pool (someone ran `x86sim pool up N`):
 
@@ -65,7 +65,8 @@ x86sim privacy qa grant photos com.example.myapp     # skip the permission promp
 FairPlay-encrypted App Store downloads and binaries without arm64 are refused; `x86sim devapp inspect X.ipa` says why.
 
 Every `--json` output and MCP structured result is an object with `"schema"` (its layout version); docs/JSON.md lists
-the fields of each. Durations are milliseconds (`_ms`), a device is `phone`, its OS version `os`.
+the fields of each. Durations are milliseconds (`_ms`), a device is `phone`, its OS version `os`; the test results
+keep XCTest's units (`duration` in seconds).
 
 ## 3. The loop: snapshot, act, read the answer
 
@@ -183,7 +184,7 @@ time=9:41 ...` (MCP `sim_env`) puts the device in a known setup first.
 Without a divisor the PNG is full device pixels, while snapshot coordinates are points. The MCP `screenshot` tool
 returns points by default; `marks=true` / `marks=actionable` (and `ocr=true` for the whole screen's text) answer the
 marked image with the snapshot's text, `target=@e7` the crop. When working from an image, ask for marks: each tag is
-the ref to `tap`. The browser page's Capture group has "With marks" too.
+the ref to `tap`. The hub's More tools menu (beside the screen) has "Screenshot with marks" too.
 
 Playing a game over MCP: `screenshot format=jpeg` (an eighth of the PNG for a 3D frame), `region=[x, y, w, h]` (points)
 for the part that matters, 15-30 ms a shot when no action just happened (right after one it waits for the screen to
@@ -218,8 +219,9 @@ x86sim --phone qa log stream --app com.example.myapp --match ERROR
 x86sim --phone qa launch --console com.example.myapp  # stdout / stderr here
 x86sim --phone qa logs                        # the phone's service logs; logs LABEL tails one
 x86sim --phone qa app-state com.example.myapp # running? pid, foreground / background / suspended, MB, CPU, last exit
-x86sim --phone qa terminate com.example.myapp --kill   # SIGKILL, as a crash would (MCP app_terminate signal=kill)
 ```
+
+MCP `app_terminate signal=kill` ends an app with SIGKILL, as a crash would (the CLI's `terminate` only asks it to quit).
 
 Why an app died at launch shows in three places: `app_launch` fails when no process started or it died within 3 s,
 saying how (exit code, signal) and why when it was recorded; `app-state` has it as the last exit's reason; `logs`
@@ -342,8 +344,9 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
   create or take.
 - **Coordinates**: `x86sim tap X Y` and `swipe X1 Y1 X2 Y2` with plain numbers are *device pixels* (the old input
   path). Snapshot points go through refs, text or `id:`; the MCP `tap` takes `x`/`y` in points.
-- The **first snapshot** of a running process turns on accessibility automation (as XCUITest does) and loads UIKit's
-  accessibility bundles: it is 0.1-0.2 s slower, and the setting stays on in that phone.
+- A phone's **first snapshot** turns on accessibility automation (as XCUITest does) and waits for SpringBoard to load
+  its accessibility bundles, so it is slower than later ones (docs/AGENT-TOOLS.md "First snapshot"); the setting
+  stays on in that phone.
 - An empty or thin snapshot means the screen has no accessibility elements (a game, a Metal view, a custom-drawn
   control): try `snapshot --ocr` (text read from pixels, tappable by text or ref), then a screenshot with `--marks`,
   and only then `tap X Y`.
@@ -363,7 +366,8 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
     the system pointer by display position.
   - tvOS and watchOS have no `ui appearance` and no `status_bar` overrides (unsupported, as in Apple's simulator),
     and no software keyboard to toggle.
-- Settings changes (`ui`, `status_bar`, `locale`) on a phone that is off apply at its next boot.
+- `ui` and `locale` on a phone that is off apply at its next boot; `status_bar` needs the phone running (the
+  overrides live in its SpringBoard, as in Apple's simulator).
 - Stop a phone with `x86sim aot --device NAME sim stop` (or MCP `sim_stop`), never by signalling processes; kill only
   PIDs you started, never `pkill -f`.
 - A boot reaches the home screen in roughly 10-20 s with an up-to-date pre-translated image, longer on a phone's
@@ -372,8 +376,8 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
 ## MCP
 
 The same features are MCP tools (`x86sim mcp`, stdio): `snapshot`, `tap`, `type`, `fill`, `set_value`, `drag`, `expect`, `batch`, `wait_for`, `sim_delete`, `app_state`, `sim_record_video` (`action=start|stop|status`), `screenshot`,
-`app_install`, `app_launch` (`args`, `env`), `pinch`, `sim_location`, `sim_privacy`, `sim_push`, `sim_addmedia`, `xctest_run`, `web_eval`, `phone_take`, `share_start`, `sim_ui`, `app_logs`, `dev_run`, `ax_audit`, `profile_start`, `net_log`, `sim_gpu`, `sim_translator`, `wait` and the rest (125 tools;
-docs/AGENT-TOOLS.md lists them by group). Tools that act on a device take `phone`.
+`app_install`, `app_launch` (`args`, `env`), `pinch`, `sim_location`, `sim_privacy`, `sim_push`, `sim_addmedia`, `xctest_run`, `web_eval`, `phone_take`, `share_start`, `sim_ui`, `app_logs`, `dev_run`, `ax_audit`, `profile_start`, `net_log`, `sim_gpu`, `sim_translator`, `wait` and the rest (over 120 tools;
+docs/AGENT-TOOLS.md lists them by group; `tools/list` gives the exact list). Tools that act on a device take `phone`.
 
 ```sh
 claude mcp add x86sim -- /path/to/x86sim-*.AppImage mcp       # AppImage

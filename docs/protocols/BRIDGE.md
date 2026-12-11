@@ -4,11 +4,11 @@ A device runs Apple's own `CoreSimulatorBridge` (from the user's Xcode.xip, core
 `Resources/Platforms/<platform>/usr/libexec/CoreSimulatorBridge`) as its launchd job `com.apple.CoreSimulator.bridge`,
 with Apple's plist (`Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist`: KeepAlive, MachServices
 `com.apple.CoreSimulator.host_support`, `.accessibility`, `.SimPasteboardInterface`, `.darwin_notification_bridge`,
-`.CoreSimulatorBridge.lifecycle_support`, notifyd launch events). `x86sim ctl mksimdevice` (core mksimdevice.rs) writes it with two
-changes only: the program path climbed out of the runtime root (as x86Sim's own jobs), and `DYLD_FRAMEWORK_PATH` to the
+`.CoreSimulatorBridge.lifecycle_support`, notifyd launch events). `x86sim ctl mksimdevice` (core mksimdevice.rs) writes it with three
+changes: the program path climbed out of the runtime root (as x86Sim's own jobs), `DYLD_FRAMEWORK_PATH` to the
 platform's `Library/PrivateFrameworks`, because the Bridge links CoreSimulatorUtilities by its Mac path
-(`/Library/Developer/PrivateFrameworks/CoreSimulator.framework/.../CoreSimulatorUtilities`). `X86SIM_BRIDGE=0` leaves it
-out.
+(`/Library/Developer/PrivateFrameworks/CoreSimulator.framework/.../CoreSimulatorUtilities`), and its stdout and stderr
+to the device's log. `X86SIM_BRIDGE=0` leaves it out.
 
 On a Mac, CoreSimulatorService is the Bridge's client: `-[SimDevice launchApplicationWithID:options:pid:error:]` and
 the other simctl operations call CoreSimulator.framework's `host_support_mig_*` stubs. Here `host/openurl/bridge.m`
@@ -54,7 +54,7 @@ for the `q` routines its u64 after it) or complex with its OOL archives (an answ
 | 1033 / 1034 | get / set_increase_contrast_enabled | (o {CurrentMode: 1 off, 2 on}) | o |
 | 1035 / 1036 | get / set_content_size_category | (o {CurrentSizeCategory: 1..12}) | o |
 | 1037 | keyboard_set_enabled | i, i | o |
-| 1038 / 1039 | get / set_ca_debug_option | i (i) | q |
+| 1038 / 1039 | get / set_ca_debug_option | i (i) | q (get; set answers nothing) |
 | 1040 | get_available_location_scenarios | | o [{name, localizedName}] |
 | 1041 | clear_location | | o |
 | 1042 / 1043 | set_location_scenario / _path | s | o |
