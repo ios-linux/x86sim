@@ -559,10 +559,191 @@ fn target_name(t: &J) -> String {
     ["target", "name"].iter().find_map(|k| t[*k].as_str().filter(|s| !s.is_empty())).or(t["settings"]["TARGET_NAME"].as_str()).unwrap_or("").to_string()
 }
 
+fn read_plist_dict(path: &Path) -> Option<plist::Dictionary> {
+    plist::Value::from_file(path).ok()?.into_dictionary()
+}
+
+fn read_json_obj(path: &Path) -> Option<serde_json::Map<String, J>> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice::<J>(&bytes).ok()?.as_object().cloned()
+}
+
+fn plist_str(dict: &Option<plist::Dictionary>, key: &str) -> Option<String> {
+    dict.as_ref()?.get(key)?.as_string().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn json_str(obj: &Option<serde_json::Map<String, J>>, key: &str) -> Option<String> {
+    obj.as_ref()?.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn parse_sdk_version(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.trim().split('.').map(|p| p.parse::<u32>().ok());
+    let major = parts.next()??;
+    let minor = match parts.next() {
+        Some(Some(m)) => m,
+        Some(None) => return None,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(Some(p)) => p,
+        Some(None) => return None,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+fn as_legal_c_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 1);
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if i == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn sdk_base_name(canonical: &str) -> Option<&str> {
+    let idx = canonical.find(|c: char| c.is_ascii_digit())?;
+    (idx > 0).then(|| &canonical[..idx])
+}
+
+fn trailing_version(canonical: &str) -> Option<&str> {
+    let idx = canonical.find(|c: char| c.is_ascii_digit())?;
+    let tail = &canonical[idx..];
+    parse_sdk_version(tail).map(|_| tail)
+}
+
+fn resolve_short_sdk_path(name: &str) -> Option<PathBuf> {
+    const PLATFORMS: [(&str, &str); 9] = [
+        ("iphonesimulator", "iPhoneSimulator"),
+        ("iphoneos", "iPhoneOS"),
+        ("appletvsimulator", "AppleTVSimulator"),
+        ("appletvos", "AppleTVOS"),
+        ("watchsimulator", "WatchSimulator"),
+        ("watchos", "WatchOS"),
+        ("xrsimulator", "XRSimulator"),
+        ("xros", "XROS"),
+        ("macosx", "MacOSX"),
+    ];
+    let lower = name.to_ascii_lowercase();
+    let (_, plat) = PLATFORMS.iter().find(|(p, _)| lower == *p || lower.starts_with(p))?;
+    let sdks_dir = sdk_bundle().ok()?.join(format!("Developer/Platforms/{plat}.platform/Developer/SDKs"));
+    let alias = sdks_dir.join(format!("{plat}.sdk"));
+    if alias.is_dir() {
+        return Some(std::fs::canonicalize(&alias).unwrap_or(alias));
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&sdks_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(plat) && n.ends_with(".sdk"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop()
+}
+
+/// Fill SDK identity settings (`SDK_DIR`, `SDK_NAME`, `SDK_NAMES`, `SDK_VERSION*`, `SDK_PRODUCT_BUILD_VERSION`,
+/// `SDK_DIR_<ident>`) from `SDKROOT` and its `SDKSettings.plist` / `SDKSettings.json` / `SystemVersion.plist`,
+/// matching Swift Build's `Settings.swift` when sweetpad's settings dump omits them.
+pub(crate) fn fill_sdk_settings(st: &mut IndexMap<String, J>) {
+    let Some(sdkroot) = st.get("SDKROOT").and_then(J::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return;
+    };
+    let (sdk_dir, sdk_path) = if Path::new(&sdkroot).is_dir() || sdkroot.starts_with('/') {
+        (sdkroot.clone(), PathBuf::from(&sdkroot))
+    } else if let Some(resolved) = resolve_short_sdk_path(&sdkroot) {
+        (resolved.display().to_string(), resolved)
+    } else {
+        return;
+    };
+
+    let sdk_plist = read_plist_dict(&sdk_path.join("SDKSettings.plist"));
+    let sdk_json = read_json_obj(&sdk_path.join("SDKSettings.json"));
+    let sys_ver = read_plist_dict(&sdk_path.join("System/Library/CoreServices/SystemVersion.plist"));
+
+    let mut version_str = plist_str(&sdk_plist, "Version")
+        .or_else(|| json_str(&sdk_json, "Version"))
+        .or_else(|| plist_str(&sys_ver, "Version"))
+        .or_else(|| plist_str(&sys_ver, "ProductVersion"));
+
+    let canonical_name = plist_str(&sdk_plist, "CanonicalName")
+        .or_else(|| json_str(&sdk_json, "CanonicalName"))
+        .or_else(|| {
+            let resolved = std::fs::canonicalize(&sdk_path).unwrap_or_else(|_| sdk_path.clone());
+            let fname = resolved.file_name()?.to_string_lossy();
+            let stem = fname.strip_suffix(".sdk").or_else(|| fname.strip_suffix(".SDK"))?;
+            let lower = stem.to_ascii_lowercase();
+            if lower.is_empty() {
+                return None;
+            }
+            if !lower.chars().any(|c| c.is_ascii_digit()) {
+                if let Some(ref v) = version_str {
+                    return Some(format!("{lower}{v}"));
+                }
+            }
+            Some(lower)
+        });
+
+    if version_str.is_none() {
+        version_str = canonical_name.as_deref().and_then(trailing_version).map(str::to_string);
+    }
+
+    let product_build_version = plist_str(&sys_ver, "ProductBuildVersion")
+        .or_else(|| plist_str(&sdk_plist, "ProductBuildVersion"))
+        .or_else(|| json_str(&sdk_json, "ProductBuildVersion"));
+
+    let mut set_default = |k: &str, v: String| {
+        if !v.is_empty() && st.get(k).is_none_or(|cur| cur.is_null() || cur.as_str().is_some_and(str::is_empty)) {
+            st.insert(k.to_string(), J::String(v));
+        }
+    };
+
+    set_default("SDK_DIR", sdk_dir.clone());
+    if let Some(ref canonical) = canonical_name {
+        set_default("SDK_NAME", canonical.clone());
+        set_default("SDK_NAMES", canonical.clone());
+        set_default(&format!("SDK_DIR_{}", as_legal_c_ident(canonical)), sdk_dir.clone());
+        if let Some(base) = sdk_base_name(canonical) {
+            set_default(&format!("SDK_DIR_{}", as_legal_c_ident(base)), sdk_dir.clone());
+        }
+    }
+    if let Some(pbv) = product_build_version {
+        set_default("SDK_PRODUCT_BUILD_VERSION", pbv);
+    }
+    if let Some((major, minor, patch)) = version_str.as_deref().and_then(parse_sdk_version) {
+        set_default("SDK_VERSION", format!("{major}.{minor}"));
+        set_default("SDK_VERSION_ACTUAL", format!("{major}{minor:02}{patch:02}"));
+        let is_legacy_macos = canonical_name.as_deref().is_some_and(|c| c.starts_with("macosx")) && major <= 10;
+        if is_legacy_macos {
+            set_default("SDK_VERSION_MAJOR", format!("{major}{minor:02}00"));
+            set_default("SDK_VERSION_MINOR", format!("{minor}{patch:02}"));
+        } else {
+            set_default("SDK_VERSION_MAJOR", format!("{major}0000"));
+            set_default("SDK_VERSION_MINOR", format!("{major}{minor:02}00"));
+        }
+    }
+}
+
 /// Resolved build settings: {target name: settings} for the scheme, or for one target
 pub fn settings(x: &Ctx, target: Option<&str>) -> IndexMap<String, IndexMap<String, J>> {
     let Ok(Ok(ts)) = settings_show(x, target) else { return IndexMap::new() };
-    ts.iter().map(|t| (target_name(t), serde_json::from_value(t["settings"].clone()).unwrap_or_default())).collect()
+    ts.iter()
+        .map(|t| {
+            let mut st: IndexMap<String, J> = serde_json::from_value(t["settings"].clone()).unwrap_or_default();
+            fill_sdk_settings(&mut st);
+            (target_name(t), st)
+        })
+        .collect()
 }
 
 /// -showBuildSettings [-json]
@@ -595,6 +776,7 @@ pub fn show_build_settings(x: &Ctx) -> Result<i32> {
         {
             st.insert("LLVM_TARGET_TRIPLE_SUFFIX".into(), "-simulator".into());
         }
+        fill_sdk_settings(&mut st);
         out.push((target_name(t), st));
     }
     if a.flag("-json") {
@@ -1158,5 +1340,91 @@ mod tests {
         let app = parsed.object("APP001").expect("APP001 exists");
         assert_eq!(app.get("dependencies").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
         assert_eq!(app.get("buildPhases").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+    }
+
+    #[test]
+    fn fill_sdk_settings_populates_identity_from_binary_plist_and_system_version() {
+        let tmp = std::env::temp_dir().join(format!("x86sim-sdk-settings-plist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = tmp.join("iPhoneSimulator27.2.sdk");
+        std::fs::create_dir_all(sdk.join("System/Library/CoreServices")).unwrap();
+
+        let mut sdk_dict = plist::Dictionary::new();
+        sdk_dict.insert("CanonicalName".into(), plist::Value::String("iphonesimulator27.2".into()));
+        sdk_dict.insert("Version".into(), plist::Value::String("27.2".into()));
+        plist::Value::Dictionary(sdk_dict).to_file_binary(sdk.join("SDKSettings.plist")).unwrap();
+
+        let mut sys_dict = plist::Dictionary::new();
+        sys_dict.insert("ProductBuildVersion".into(), plist::Value::String("24B8117".into()));
+        sys_dict.insert("ProductVersion".into(), plist::Value::String("27.2".into()));
+        plist::Value::Dictionary(sys_dict)
+            .to_file_xml(sdk.join("System/Library/CoreServices/SystemVersion.plist"))
+            .unwrap();
+
+        let mut st: IndexMap<String, J> = IndexMap::new();
+        st.insert("SDKROOT".into(), J::String(sdk.display().to_string()));
+        st.insert("PLATFORM_NAME".into(), J::String("iphonesimulator".into()));
+        st.insert("SDK_NAME".into(), J::String(String::new())); // empty string must be filled
+
+        fill_sdk_settings(&mut st);
+
+        let get = |k: &str| st.get(k).and_then(J::as_str);
+        assert_eq!(get("SDK_DIR"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_DIR_iphonesimulator"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_DIR_iphonesimulator27_2"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_NAME"), Some("iphonesimulator27.2"));
+        assert_eq!(get("SDK_NAMES"), Some("iphonesimulator27.2"));
+        assert_eq!(get("SDK_VERSION"), Some("27.2"));
+        assert_eq!(get("SDK_VERSION_ACTUAL"), Some("270200"));
+        assert_eq!(get("SDK_VERSION_MAJOR"), Some("270000"));
+        assert_eq!(get("SDK_VERSION_MINOR"), Some("270200"));
+        assert_eq!(get("SDK_PRODUCT_BUILD_VERSION"), Some("24B8117"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fill_sdk_settings_falls_back_to_json_and_preserves_existing_overrides() {
+        let tmp = std::env::temp_dir().join(format!("x86sim-sdk-settings-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = tmp.join("MacOSX10.15.sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx10.15","Version":"10.15.4"}"#).unwrap();
+
+        let mut st: IndexMap<String, J> = IndexMap::new();
+        st.insert("SDKROOT".into(), J::String(sdk.display().to_string()));
+        st.insert("SDK_NAME".into(), J::String("custom-override".into()));
+
+        fill_sdk_settings(&mut st);
+
+        let get = |k: &str| st.get(k).and_then(J::as_str);
+        assert_eq!(get("SDK_NAME"), Some("custom-override"));
+        assert_eq!(get("SDK_NAMES"), Some("macosx10.15"));
+        assert_eq!(get("SDK_DIR"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_DIR_macosx"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_DIR_macosx10_15"), Some(sdk.to_str().unwrap()));
+        assert_eq!(get("SDK_VERSION"), Some("10.15"));
+        assert_eq!(get("SDK_VERSION_ACTUAL"), Some("101504"));
+        assert_eq!(get("SDK_VERSION_MAJOR"), Some("101500"));
+        assert_eq!(get("SDK_VERSION_MINOR"), Some("1504"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fill_sdk_settings_derives_from_sdk_directory_basename_without_manifest() {
+        let mut st: IndexMap<String, J> = IndexMap::new();
+        st.insert("SDKROOT".into(), J::String("/opt/sdks/iPhoneSimulator27.2.sdk".into()));
+
+        fill_sdk_settings(&mut st);
+
+        let get = |k: &str| st.get(k).and_then(J::as_str);
+        assert_eq!(get("SDK_DIR"), Some("/opt/sdks/iPhoneSimulator27.2.sdk"));
+        assert_eq!(get("SDK_NAME"), Some("iphonesimulator27.2"));
+        assert_eq!(get("SDK_NAMES"), Some("iphonesimulator27.2"));
+        assert_eq!(get("SDK_VERSION"), Some("27.2"));
+        assert_eq!(get("SDK_VERSION_ACTUAL"), Some("270200"));
+        assert_eq!(get("SDK_VERSION_MAJOR"), Some("270000"));
+        assert_eq!(get("SDK_VERSION_MINOR"), Some("270200"));
     }
 }
