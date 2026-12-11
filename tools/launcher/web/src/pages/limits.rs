@@ -8,12 +8,15 @@ use dioxus::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-const LABELS: [(&str, &str); 9] = [
+const HOST_LABELS: [(&str, &str); 5] = [
     ("X86SIM_MAX_DEVICES", "Devices at once"),
     ("X86SIM_COUNT_WATCHES", "Count watches"),
     ("X86SIM_MIN_FREE_MEM", "Free memory to boot"),
     ("X86SIM_MAX_LOAD", "Load to boot"),
     ("X86SIM_TOTAL_MEM_MAX", "Memory, all devices"),
+];
+
+const DEVICE_LABELS: [(&str, &str); 4] = [
     ("X86SIM_MEM_MAX", "Memory per device"),
     ("X86SIM_CPU_QUOTA", "CPU per device"),
     ("X86SIM_CPU_WEIGHT", "CPU weight"),
@@ -137,16 +140,30 @@ pub fn LimitsSection() -> Element {
     let (text, tip) = summary(&v["status"]);
     let config = v["config"].clone();
     let settings = v["settings"].clone();
-    let value = move |k: &str| draft.read().get(k).cloned().unwrap_or_else(|| config[k].as_str().unwrap_or("").to_string());
-    let dirty = !draft.read().is_empty();
-    let save = move |_| {
-        let body: serde_json::Map<String, Value> = draft.read().iter().map(|(k, v)| (k.clone(), json!(v.trim()))).collect();
+    let cfg_for_val = config.clone();
+    let value = move |k: &str| draft.read().get(k).cloned().unwrap_or_else(|| cfg_for_val[k].as_str().unwrap_or("").to_string());
+    let dirty = draft.read().iter().any(|(k, val)| val.trim() != config[k].as_str().unwrap_or("").trim());
+    let cfg_for_save = config.clone();
+    let save = move |e: FormEvent| {
+        e.prevent_default();
+        if saving() {
+            return;
+        }
+        let body: serde_json::Map<String, Value> = draft
+            .read()
+            .iter()
+            .filter(|(k, val)| val.trim() != cfg_for_save[k].as_str().unwrap_or("").trim())
+            .map(|(k, val)| (k.clone(), json!(val.trim())))
+            .collect();
+        if body.is_empty() {
+            return;
+        }
         spawn(async move {
             saving.set(true);
             match api::post("/api/limits", Value::Object(body)).await {
                 Ok(_) => {
                     draft.set(BTreeMap::new());
-                    toast("Limits saved");
+                    toast_kind("Limits saved", "success");
                 }
                 Err(e) => toast_err(e),
             }
@@ -154,36 +171,54 @@ pub fn LimitsSection() -> Element {
             data.reload();
         });
     };
+    let field = |k: &'static str, label: &'static str| {
+        let d = &settings[k];
+        let ftip = format!("{} · {k}", d["tip"].as_str().unwrap_or(""));
+        // "0" devices at once is no limit
+        let ph = d["default"].as_str().filter(|s| !s.is_empty() && !(k == "X86SIM_MAX_DEVICES" && *s == "0")).unwrap_or("none").to_string();
+        let cur = value(k);
+        let fid = format!("lim-{}", k.to_lowercase());
+        // counts and plain numbers: a number keyboard on a phone
+        let numeric = matches!(k, "X86SIM_MAX_DEVICES" | "X86SIM_CPU_WEIGHT");
+        rsx! {
+            FormField { key: "{k}", label, tip: ftip, for_id: fid.clone(),
+                if k == "X86SIM_COUNT_WATCHES" {
+                    Pick { id: fid.clone(), class: "w-full",
+                        items: vec![PickItem::new("", "Default (yes)"), PickItem::new("1", "Yes"), PickItem::new("0", "No")],
+                        value: cur.clone(), onchange: move |v: String| { draft.write().insert(k.to_string(), v); } }
+                } else {
+                    input { id: "{fid}", class: "input tabular-nums", spellcheck: "false", autocomplete: "off", placeholder: "{ph}", value: "{cur}",
+                        inputmode: if numeric { "numeric" } else { "text" },
+                        oninput: move |e| { draft.write().insert(k.to_string(), e.value()); } }
+                }
+            }
+        }
+    };
     rsx! {
         Section { title: "Limits",
             actions: rsx! {
-                Tip { text: tip, span { class: "text-xs text-zinc-600 dark:text-zinc-400 tabular-nums", "{text}" } }
-                Tip { text: "~/.config/x86sim/limits.env · x86sim.env and the environment override it",
-                    button { class: if dirty { "btn sm" } else { "btn outline sm" }, r#type: "button", "aria-label": "Save limits", disabled: !dirty || saving(), onclick: save, "Save" }
-                }
+                Tip { text: tip, span { class: "badge secondary tabular-nums", Icon { name: "gauge", class: "size-3.5" } "{text}" } }
             },
-            for (k, label) in LABELS {
-                {
-                    let d = &settings[k];
-                    let tip = format!("{} · {k}", d["tip"].as_str().unwrap_or(""));
-                    // "0" devices at once is no limit
-                    let ph = d["default"].as_str().filter(|s| !s.is_empty() && !(k == "X86SIM_MAX_DEVICES" && *s == "0")).unwrap_or("none").to_string();
-                    let cur = value(k);
-                    let fid = format!("lim-{}", k.to_lowercase());
-                    // counts and plain numbers: a number keyboard on a phone
-                    let numeric = matches!(k, "X86SIM_MAX_DEVICES" | "X86SIM_CPU_WEIGHT");
-                    rsx! {
-                        FormRow { key: "{k}", label, tip, for_id: fid.clone(),
-                            if k == "X86SIM_COUNT_WATCHES" {
-                                Pick { id: fid.clone(), class: "w-40",
-                                    items: vec![PickItem::new("", "Default (yes)"), PickItem::new("1", "Yes"), PickItem::new("0", "No")],
-                                    value: cur.clone(), onchange: move |v: String| { draft.write().insert(k.to_string(), v); } }
-                            } else {
-                                input { id: "{fid}", class: "input w-40 tabular-nums", spellcheck: "false", autocomplete: "off", placeholder: "{ph}", value: "{cur}",
-                                    inputmode: if numeric { "numeric" } else { "text" },
-                                    oninput: move |e| { draft.write().insert(k.to_string(), e.value()); } }
-                            }
-                        }
+            form { class: "divide-y", "aria-label": "Resource limits", novalidate: true, onsubmit: save,
+                div { class: "p-4",
+                    div { class: "mb-3 text-xs font-medium muted", "Host" }
+                    div { class: "grid grid-cols-1 gap-4 sm:grid-cols-2",
+                        for (k, label) in HOST_LABELS { {field(k, label)} }
+                    }
+                }
+                div { class: "p-4",
+                    div { class: "mb-3 text-xs font-medium muted", "Per device" }
+                    div { class: "grid grid-cols-1 gap-4 sm:grid-cols-2",
+                        for (k, label) in DEVICE_LABELS { {field(k, label)} }
+                    }
+                }
+                CardFooter {
+                    leading: (if dirty { rsx! { Badge { tone: "warning", "Unsaved" } } } else { rsx! {} }),
+                    if dirty {
+                        button { class: "btn ghost sm", r#type: "button", disabled: saving(), onclick: move |_| draft.set(BTreeMap::new()), "Reset" }
+                    }
+                    Tip { text: "~/.config/x86sim/limits.env · x86sim.env and the environment override it",
+                        button { class: if dirty { "btn sm" } else { "btn outline sm" }, r#type: "submit", "aria-label": "Save limits", disabled: !dirty || saving(), if saving() { "Saving…" } else { "Save" } }
                     }
                 }
             }
@@ -199,43 +234,66 @@ pub fn DeviceLimits() -> Element {
     let path = move || open().then(|| api::phone_path(&v.id.read(), "limits"));
     let data = use_poll::<Value>(path, 60_000);
     let mut draft = use_signal(BTreeMap::<String, String>::new);
+    let mut saving = use_signal(|| false);
     let d = data.get().unwrap_or(Value::Null);
     let set: Vec<String> = DEVICE.iter().filter_map(|(k, l, _)| d[*k].as_str().filter(|s| !s.is_empty()).map(|s| format!("{l} {s}"))).collect();
     let owner = d["owner"] == true;
-    let dirty = !draft.read().is_empty();
-    let save = move |_| {
+    let dirty = draft.read().iter().any(|(k, val)| val.trim() != d[k].as_str().unwrap_or("").trim());
+    let d_for_save = d.clone();
+    let save = move |e: FormEvent| {
+        e.prevent_default();
+        if saving() {
+            return;
+        }
         let id = v.id.read().clone();
-        let body: serde_json::Map<String, Value> = draft.read().iter().map(|(k, v)| (k.clone(), json!(v.trim()))).collect();
+        let body: serde_json::Map<String, Value> = draft
+            .read()
+            .iter()
+            .filter(|(k, val)| val.trim() != d_for_save[k].as_str().unwrap_or("").trim())
+            .map(|(k, val)| (k.clone(), json!(val.trim())))
+            .collect();
+        if body.is_empty() {
+            return;
+        }
         spawn(async move {
+            saving.set(true);
             match api::post(&api::phone_path(&id, "limits"), Value::Object(body)).await {
                 Ok(_) => {
                     draft.set(BTreeMap::new());
-                    toast("Saved · applies at next start");
+                    toast_kind("Saved · applies at next start", "success");
                 }
                 Err(e) => toast_err(e),
             }
+            saving.set(false);
             data.reload();
         });
     };
     rsx! {
         Fold { id: "limits", title: "Limits", summary: set.join(" · "), onopen: move |o| open.set(o),
             if d.is_null() { Busy { text: "Reading…" } } else {
-                for (k, label, tip) in DEVICE {
-                    {
-                        let cur = draft.read().get(k).cloned().unwrap_or_else(|| d[k].as_str().unwrap_or("").to_string());
-                        let ph = d["defaults"][k].as_str().filter(|s| !s.is_empty()).unwrap_or("none").to_string();
-                        rsx! {
-                            div { key: "{k}", class: "flex items-center gap-3 text-sm",
-                                Tip { text: tip, class: "w-28 shrink-0", label { r#for: "dlim-{k}", "{label}" } }
-                                input { id: "dlim-{k}", class: "input sm min-w-0 flex-1 tabular-nums", spellcheck: "false", autocomplete: "off", placeholder: "{ph}", value: "{cur}", disabled: !owner,
-                                    oninput: move |e| { draft.write().insert(k.to_string(), e.value()); } }
+                form { class: "flex flex-col gap-2.5", "aria-label": "Device limits", novalidate: true, onsubmit: save,
+                    for (k, label, tip) in DEVICE {
+                        {
+                            let cur = draft.read().get(k).cloned().unwrap_or_else(|| d[k].as_str().unwrap_or("").to_string());
+                            let ph = d["defaults"][k].as_str().filter(|s| !s.is_empty()).unwrap_or("none").to_string();
+                            rsx! {
+                                div { key: "{k}", class: "flex items-center gap-3 text-sm",
+                                    Tip { text: tip, class: "w-24 shrink-0 text-xs font-medium text-zinc-700 dark:text-zinc-300", label { r#for: "dlim-{k}", class: "cursor-pointer", "{label}" } }
+                                    input { id: "dlim-{k}", class: "input sm min-w-0 flex-1 tabular-nums", spellcheck: "false", autocomplete: "off", placeholder: "{ph}", value: "{cur}", disabled: !owner,
+                                        oninput: move |e| { draft.write().insert(k.to_string(), e.value()); } }
+                                }
                             }
                         }
                     }
-                }
-                if owner {
-                    div { class: "flex justify-end",
-                        Tip { text: "Applies at next start", button { class: if dirty { "btn sm" } else { "btn outline sm" }, r#type: "button", "aria-label": "Save device limits", disabled: !dirty, onclick: save, "Save" } }
+                    if owner {
+                        div { class: "flex items-center justify-end gap-2 pt-1",
+                            if dirty {
+                                button { class: "btn ghost sm", r#type: "button", disabled: saving(), onclick: move |_| draft.set(BTreeMap::new()), "Reset" }
+                            }
+                            Tip { text: "Applies at next start",
+                                button { class: if dirty { "btn sm" } else { "btn outline sm" }, r#type: "submit", "aria-label": "Save device limits", disabled: !dirty || saving(), if saving() { "Saving…" } else { "Save" } }
+                            }
+                        }
                     }
                 }
             }

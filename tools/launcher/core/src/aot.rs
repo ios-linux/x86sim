@@ -1642,6 +1642,14 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, on_progress: &mut dyn F
     // AOT cache 1: every runtime's builders run in the one test prefix, and each build ends with `darling shutdown` of
     // it: two builds at once (two runtimes, or before the cache dir lock, two phones' app installs) killed each other's
     // builders ("only 0 of 1 chunks finished"). One build at a time per prefix.
+    // #270: with no Darling (darling-prefix pointing at a missing /opt/x86sim/darling) every builder failed with only
+    // "timeout: failed to execute process" in its log: say what is missing before starting any
+    if jobs.iter().any(|j| !j.chunks.is_empty()) {
+        let darling = crate::config::get("X86SIM_DARLING").map(PathBuf::from).unwrap_or_else(|| repo.join("darling-prefix/bin/darling"));
+        if !darling.exists() {
+            bail!("Darling is not there ({}): run `x86sim check` (no user namespaces here and no system install?)", darling.display());
+        }
+    }
     let prefix_lock = if jobs.iter().any(|j| !j.chunks.is_empty()) { Some(Lock::acquire(&prefix_lock_path(cfg), "the builders' test prefix")?) } else { None };
     if prefix_lock.is_some() {
         // 2026-11-29: a darlingserver left without its .init.pid (its launcher killed while it started the container)
