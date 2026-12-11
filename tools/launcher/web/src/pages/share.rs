@@ -39,19 +39,27 @@ pub fn ShareDialog(phone: Option<String>) -> Element {
     let mut role = use_signal(|| "view".to_string());
     let mut ttl = use_signal(|| "3600".to_string());
     let mut made = use_signal(|| None::<Value>);
+    let mut making = use_signal(|| false);
     let mut err = use_signal(String::new);
     let links = use_poll::<Vec<Value>>(|| Some("/api/links".into()), 60_000);
     let phones = h.phones.read().clone();
     let name = { let phones = phones.clone(); move |id: Option<&str>| match id { Some(i) => phones.iter().find(|p| p.id == i).map(|p| p.name.clone()).unwrap_or(i.to_string()), None => "Every device".to_string() } };
-    let make = move || { spawn(async move {
-        // a full agent link is for every device
-        let phone = if dev().is_empty() || role() == "agent" { Value::Null } else { Value::String(dev()) };
-        match api::post("/api/links", json!({"phone": phone, "role": role(), "ttl_s": ttl().parse::<u64>().unwrap_or(3600)})).await {
-            Ok(v) => { made.set(Some(v)); err.set(String::new()); }
-            Err(e) => { err.set(e.message.clone()); toast_err(e) }
+    let make = move || {
+        if making() {
+            return;
         }
-        links.reload();
-    }); };
+        spawn(async move {
+            making.set(true);
+            // a full agent link is for every device
+            let phone = if dev().is_empty() || role() == "agent" { Value::Null } else { Value::String(dev()) };
+            match api::post("/api/links", json!({"phone": phone, "role": role(), "ttl_s": ttl().parse::<u64>().unwrap_or(3600)})).await {
+                Ok(v) => { made.set(Some(v)); err.set(String::new()); }
+                Err(e) => { err.set(e.message.clone()); toast_err(e) }
+            }
+            making.set(false);
+            links.reload();
+        });
+    };
     let mut items = vec![PickItem::new("", "Every device")];
     items.extend(phones.iter().map(|p| PickItem::new(p.id.clone(), match &p.pair { Some(pr) => format!("{} + {}", p.name, pr.peer_name), None => p.name.clone() })));
     let m = made();
@@ -60,30 +68,36 @@ pub fn ShareDialog(phone: Option<String>) -> Element {
     let best = m.as_ref().and_then(|m| m["urls"].as_array().and_then(|u| u.iter().find(|x| x["kind"] != "local").or(u.first()).cloned()));
     rsx! {
         Modal { title: "Share", wide: true, onclose: move |_| share.set(None), onsubmit: move |_| make(),
-            div { class: "flex flex-col gap-5 pb-4",
+            div { class: "flex flex-col gap-5",
                 section { class: "flex flex-col gap-3", "aria-labelledby": "share-new",
-                    h3 { id: "share-new", class: "text-sm font-semibold", "New link" }
+                    h3 { id: "share-new", class: "text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100", "New link" }
                     // what the link may do first: it decides whether a device applies
-                    Pick { items: vec![
-                            PickItem::new("view", "Watch only"),
-                            PickItem::new("control", "Watch and drive"),
-                            PickItem::new("agent-devices", "AI agent: devices"),
-                            PickItem::new("agent", "AI agent: everything"),
-                        ], value: role(), label: "Access", class: "w-full min-w-0", autofocus: true, onchange: move |v| role.set(v) }
-                    div { class: "grid gap-2 sm:grid-cols-2",
-                        Pick { items, value: if role() == "agent" { String::new() } else { dev() }, label: "Device", disabled: role() == "agent", class: "w-full min-w-0", onchange: move |v| dev.set(v) }
-                        Pick { items: [("900", "15 min"), ("3600", "1 hour"), ("28800", "8 hours"), ("86400", "1 day"), ("604800", "1 week")].iter().map(|(v, l)| PickItem::new(*v, format!("Expires in {l}"))).collect(), value: ttl(), label: "Expires", class: "w-full min-w-0", onchange: move |v| ttl.set(v) }
+                    FormField { label: "Access", for_id: "share-role",
+                        Pick { id: "share-role", items: vec![
+                                PickItem::new("view", "Watch only"),
+                                PickItem::new("control", "Watch and drive"),
+                                PickItem::new("agent-devices", "AI agent: devices"),
+                                PickItem::new("agent", "AI agent: everything"),
+                            ], value: role(), label: "Access", class: "w-full min-w-0", autofocus: true, onchange: move |v| role.set(v) }
                     }
-                    div { class: "flex justify-end",
-                        button { class: "btn", r#type: "submit", Icon { name: "link" } "Make link" }
+                    div { class: "grid gap-3 sm:grid-cols-2",
+                        FormField { label: "Device", for_id: "share-dev",
+                            Pick { id: "share-dev", items, value: if role() == "agent" { String::new() } else { dev() }, label: "Device", disabled: role() == "agent", class: "w-full min-w-0", onchange: move |v| dev.set(v) }
+                        }
+                        FormField { label: "Expires", for_id: "share-ttl",
+                            Pick { id: "share-ttl", items: [("900", "15 min"), ("3600", "1 hour"), ("28800", "8 hours"), ("86400", "1 day"), ("604800", "1 week")].iter().map(|(v, l)| PickItem::new(*v, *l)).collect(), value: ttl(), label: "Expires", class: "w-full min-w-0", onchange: move |v| ttl.set(v) }
+                        }
+                    }
+                    div { class: "flex justify-end pt-0.5",
+                        button { class: "btn", r#type: "submit", disabled: making(), "aria-busy": "{making()}", Icon { name: "link" } if making() { "Making…" } else { "Make link" } }
                     }
                     if !err().is_empty() { ErrorLine { text: err() } }
                     if let Some(m) = m.clone().filter(|m| is_agent(m["role"].as_str().unwrap_or(""))) {
                         AgentMade { made: m.clone(), name: name(m["phone"].as_str()) }
                     } else if let (Some(m), Some(b)) = (m.clone(), best) {
-                        div { class: "flex gap-3 rounded-lg border p-3", role: "status",
+                        div { class: "flex flex-col gap-3 rounded-xl border bg-zinc-50/70 p-3.5 sm:flex-row dark:bg-zinc-950/50", role: "status",
                             Tip { text: format!("Scan to open {}", b["url"].as_str().unwrap_or("")),
-                                img { class: "size-28 shrink-0 rounded bg-white p-1", alt: "QR code of the link", width: "112", height: "112", src: "{qr}" }
+                                img { class: "size-28 shrink-0 rounded-lg border bg-white p-1.5 shadow-xs", alt: "QR code of the link", width: "112", height: "112", src: "{qr}" }
                             }
                             div { class: "flex min-w-0 flex-1 flex-col gap-2 text-xs",
                                 span { b { "{role_label(m[\"role\"].as_str().unwrap_or(\"\"))}" } " · {name(m[\"phone\"].as_str())} · until {fmt::when(m[\"expires\"].as_f64().unwrap_or(0.0))}" }
@@ -95,7 +109,7 @@ pub fn ShareDialog(phone: Option<String>) -> Element {
                                             let u2 = url.clone();
                                             rsx! {
                                                 li { key: "{url}", class: "flex items-center gap-2",
-                                                    span { class: "rounded border px-1.5 py-0.5 text-xs text-zinc-600 dark:text-zinc-400", "{kind}" }
+                                                    span { class: "badge outline", "{kind}" }
                                                     Tip { text: url.clone(), class: "min-w-0 flex-1 truncate", code { "{url}" } }
                                                     button { class: "btn outline xs", r#type: "button", "aria-label": "Copy the {kind} link", onclick: move |_| copy(u2.clone()), Icon { name: "copy" } "Copy" }
                                                 }
@@ -117,27 +131,27 @@ pub fn ShareDialog(phone: Option<String>) -> Element {
                 }
                 AgentSessions {}
                 section { class: "flex flex-col gap-2", "aria-labelledby": "share-made",
-                    h3 { id: "share-made", class: "flex items-baseline gap-2 text-sm font-semibold", "Links made"
+                    h3 { id: "share-made", class: "flex items-baseline gap-2 text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100", "Links made"
                         if let Some(n) = links.get().map(|l| l.len()).filter(|n| *n > 0) { span { class: "text-xs font-normal tabular-nums text-zinc-600 dark:text-zinc-400", "{n}" } }
                     }
                     match links.get() {
-                        None => rsx! { div { class: "rounded-lg border p-3", Busy { text: "Reading…" } } },
-                        Some(l) if l.is_empty() => rsx! { div { class: "rounded-lg border p-3 text-sm text-zinc-600 dark:text-zinc-400", "No links yet" } },
+                        None => rsx! { div { class: "rounded-xl border p-3.5", Busy { text: "Reading…" } } },
+                        Some(l) if l.is_empty() => rsx! { div { class: "rounded-xl border p-3.5 text-sm text-zinc-600 dark:text-zinc-400", "No links yet" } },
                         Some(l) => rsx! {
-                            ul { class: "divide-y rounded-lg border",
+                            ul { class: "divide-y rounded-xl border",
                                 for x in l {
                                     {
                                         let id = x["id"].as_str().unwrap_or("").to_string();
                                         let until = match x["expires"].as_f64() { Some(e) => format!("until {}", fmt::when(e)), None => "until the server stops".into() };
                                         let what = format!("{} · {} · {until}", role_label(x["role"].as_str().unwrap_or("")), name(x["phone"].as_str()));
                                         rsx! {
-                                            li { key: "{id}", class: "flex items-center gap-3 px-3 py-2.5 text-sm",
-                                                Icon { name: role_icon(x["role"].as_str().unwrap_or("")), class: "size-4 text-zinc-600 dark:text-zinc-400" }
+                                            li { key: "{id}", class: "flex items-center gap-3 px-3.5 py-2.5 text-sm first:rounded-t-xl last:rounded-b-xl hover:bg-zinc-50 dark:hover:bg-zinc-800/40",
+                                                Icon { name: role_icon(x["role"].as_str().unwrap_or("")), class: "size-4 shrink-0 text-zinc-600 dark:text-zinc-400" }
                                                 div { class: "min-w-0 flex-1",
-                                                    div { "{role_label(x[\"role\"].as_str().unwrap_or(\"\"))}"
-                                                        if !link_name(x["label"].as_str().unwrap_or("")).is_empty() { span { class: "text-zinc-600 dark:text-zinc-400", " · {link_name(x[\"label\"].as_str().unwrap_or(\"\"))}" } }
+                                                    div { class: "font-medium", "{role_label(x[\"role\"].as_str().unwrap_or(\"\"))}"
+                                                        if !link_name(x["label"].as_str().unwrap_or("")).is_empty() { span { class: "font-normal text-zinc-600 dark:text-zinc-400", " · {link_name(x[\"label\"].as_str().unwrap_or(\"\"))}" } }
                                                     }
-                                                    div { class: "truncate text-xs text-zinc-600 dark:text-zinc-400", "{name(x[\"phone\"].as_str())} · {until}" }
+                                                    div { class: "truncate text-xs tabular-nums text-zinc-600 dark:text-zinc-400", "{name(x[\"phone\"].as_str())} · {until}" }
                                                 }
                                                 button { class: "btn danger-outline xs", r#type: "button", "aria-label": "Revoke the link {what}",
                                                     onclick: move |_| { let id = id.clone(); spawn(async move { if let Err(e) = api::post("/api/links/revoke", json!({"id": id})).await { toast_err(e) } else { toast("Link revoked") } links.reload(); }); },
@@ -190,12 +204,15 @@ pub fn RemoteAccess() -> Element {
                     let k = kind.to_string();
                     let any_busy = busy().is_some();
                     let fact = match (&url, starting) { (Some(u), _) => u.clone(), (None, true) => "Starting…".into(), _ => scope.to_string() };
+                    let mono_fact = url.is_some();
                     rsx! {
-                        li { key: "{kind}", class: "flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5",
+                        li { key: "{kind}", class: "flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3",
                             Dot { state: dot }
-                            Tip { text: format!("{detail} · links still need their token"), class: "min-w-0 flex-1 truncate text-sm",
-                                label { r#for: "tun-{kind}", "{label}" }
-                                span { class: "ms-2 text-xs text-zinc-600 dark:text-zinc-400", "{fact}" }
+                            Tip { text: format!("{detail} · links still need their token"), class: "min-w-0 flex-1",
+                                div { class: "truncate text-sm font-medium text-zinc-900 dark:text-zinc-100",
+                                    label { r#for: "tun-{kind}", class: "cursor-pointer", "{label}" }
+                                }
+                                div { class: if mono_fact { "truncate font-mono text-xs text-zinc-600 dark:text-zinc-400" } else { "truncate text-xs text-zinc-600 dark:text-zinc-400" }, "{fact}" }
                             }
                             if let Some(u) = url { button { class: "btn outline xs", r#type: "button", "aria-label": "Copy the {label} address", onclick: move |_| copy(u.clone()), Icon { name: "copy" } "Copy" } }
                             Switch { id: "tun-{kind}", checked: on, disabled: (!ok && !on) || starting || any_busy, onchange: move |v| tunnel(k.clone(), v) }
@@ -243,27 +260,27 @@ fn AgentMade(made: Value, name: String) -> Element {
     let place_icon: &'static str = if place == "Terminal" { "terminal" } else { "code" };
     let where_tip = if place == "Terminal" { "Run it in a terminal".to_string() } else { format!("Add it to {place}") };
     rsx! {
-        div { class: "flex flex-col gap-3 rounded-lg border p-3 text-xs", role: "status",
+        div { class: "flex flex-col gap-3 rounded-xl border bg-zinc-50/70 p-3.5 text-xs dark:bg-zinc-950/50", role: "status",
             div { class: "flex items-center gap-2",
-                Icon { name: "bot", class: "size-4 text-zinc-600 dark:text-zinc-400" }
+                Icon { name: "bot", class: "size-4 shrink-0 text-zinc-600 dark:text-zinc-400" }
                 span { class: "min-w-0 flex-1 truncate", b { "{role_label(made[\"role\"].as_str().unwrap_or(\"\"))}" } " · {phone.as_deref().map(|_| name.clone()).unwrap_or_else(|| \"Every device\".into())} · until {fmt::when(made[\"expires\"].as_f64().unwrap_or(0.0))}" }
             }
-            dl { class: "grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1.5",
-                dt { class: "text-zinc-600 dark:text-zinc-400", "MCP" }
+            dl { class: "grid grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-1.5",
+                dt { class: "font-medium text-zinc-600 dark:text-zinc-400", "MCP" }
                 dd { class: "min-w-0", Tip { text: url.clone(), class: "block truncate", code { "{url}" } } }
-                dd { button { class: "btn ghost xs", r#type: "button", "aria-label": "Copy the MCP address", onclick: move |_| copy(u2.clone()), Icon { name: "copy" } "Copy" } }
-                dt { class: "text-zinc-600 dark:text-zinc-400", "Token" }
+                dd { button { class: "btn outline xs", r#type: "button", "aria-label": "Copy the MCP address", onclick: move |_| copy(u2.clone()), Icon { name: "copy" } "Copy" } }
+                dt { class: "font-medium text-zinc-600 dark:text-zinc-400", "Token" }
                 dd { class: "min-w-0 truncate", code { "{short}" } }
-                dd { button { class: "btn ghost xs", r#type: "button", "aria-label": "Copy the token", onclick: move |_| copy(t2.clone()), Icon { name: "copy" } "Copy" } }
+                dd { button { class: "btn outline xs", r#type: "button", "aria-label": "Copy the token", onclick: move |_| copy(t2.clone()), Icon { name: "copy" } "Copy" } }
             }
-            div { class: "flex flex-col gap-2 border-t pt-3",
+            div { class: "flex flex-col gap-2.5 border-t pt-3",
                 div { class: "flex flex-wrap items-center gap-2",
-                    label { r#for: "share-client", class: "text-zinc-600 dark:text-zinc-400", "Add to" }
+                    label { r#for: "share-client", class: "font-medium text-zinc-600 dark:text-zinc-400", "Add to" }
                     Pick { id: "share-client", items: setups.iter().map(|s| PickItem::new(s.0, s.1)).collect(), value: client(), class: "sm min-w-0 flex-1 sm:flex-none", onchange: move |v| client.set(v) }
                     Tip { text: where_tip, class: "min-w-0 flex-1 truncate text-zinc-600 dark:text-zinc-400", Icon { name: place_icon, class: "me-1 inline size-3.5 align-[-2px]" } "{place}" }
                     button { class: "btn outline xs", r#type: "button", "aria-label": "Copy the {cname} setup", onclick: move |_| copy(c2.clone()), Icon { name: "copy" } "Copy" }
                 }
-                pre { class: "rounded-md bg-zinc-100 p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-zinc-950 dark:bg-zinc-800 dark:text-zinc-50", "{shown}" }
+                pre { class: "overflow-x-auto rounded-lg border bg-white p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-zinc-950 dark:bg-zinc-900 dark:text-zinc-50", "{shown}" }
             }
         }
     }
@@ -305,7 +322,7 @@ fn AgentSessions() -> Element {
                     ul { class: "flex flex-col gap-1 px-1 py-2 text-xs",
                         for (i, c) in calls.iter().enumerate() {
                             li { key: "{i}", class: "flex min-w-0 items-center gap-2",
-                                Badge { tone: if c["ok"].as_bool() == Some(true) { "green" } else { "red" }, if c["ok"].as_bool() == Some(true) { "ok" } else { "failed" } }
+                                Badge { tone: if c["ok"].as_bool() == Some(true) { "success" } else { "error" }, if c["ok"].as_bool() == Some(true) { "ok" } else { "failed" } }
                                 code { "{c[\"tool\"].as_str().unwrap_or(\"\")}" }
                                 span { class: "min-w-0 flex-1 truncate text-zinc-600 dark:text-zinc-400",
                                     "{c[\"phone\"].as_str().unwrap_or(\"\")} · {c[\"who\"].as_str().unwrap_or(\"\")} · {fmt::when(c[\"t\"].as_f64().unwrap_or(0.0))}"

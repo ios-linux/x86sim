@@ -111,10 +111,13 @@ pub fn Pretranslate() -> Element {
     rsx! {
         Page {
             PageHeader { title: "Pre-translate" }
-            div { class: "mb-4 flex flex-wrap items-center gap-2",
-                Tip { text: "Version to pre-translate", Pick { items: vitems, value: root.clone(), disabled: building, label: "Version", class: "min-w-56", onchange: move |r| post("select", json!({"root": r})) } }
-                label { r#for: "aot-from", class: "ms-2 text-sm text-zinc-600 dark:text-zinc-400", "Apps from" }
-                Tip { text: "Which device's apps and feature choices to follow", Pick { id: "aot-from", items: ditems, value: device.clone(), class: "min-w-44", onchange: move |d| post("select", json!({"root": r2.clone(), "device": d})) } }
+            div { class: "mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2",
+                FormField { label: "Version", tip: "Version to pre-translate", for_id: "aot-ver",
+                    Pick { id: "aot-ver", items: vitems, value: root.clone(), disabled: building, label: "Version", class: "w-full", onchange: move |r| post("select", json!({"root": r})) }
+                }
+                FormField { label: "Apps from", tip: "Which device's apps and feature choices to follow", for_id: "aot-from",
+                    Pick { id: "aot-from", items: ditems, value: device.clone(), class: "w-full", onchange: move |d| post("select", json!({"root": r2.clone(), "device": d})) }
+                }
             }
             section { class: "card mb-3 p-4", "aria-labelledby": "aot-head", "aria-busy": "{building}",
                 div { class: "flex flex-wrap items-center gap-3",
@@ -176,14 +179,14 @@ pub fn Pretranslate() -> Element {
                     Seg { items: seg_items(&[("hot", "Common"), ("loaded", "More"), ("all", "Everything")]), value: v["scope"].as_str().unwrap_or("hot").to_string(), disabled: building, label: "How much", onchange: move |sc: String| post("options", json!({"scope": sc})) }
                 }
                 FormRow { label: "Speed", tip: "CPU cores",
-                    span { class: "w-16 text-right text-sm tabular-nums", "aria-hidden": "true", "{ncores} cores" }
-                    Range { class: "w-48", min: 1.0, max: max_cores, value: ncores, disabled: building, label: "Speed", valuetext: "{ncores} cores", oninput: move |c| cores.set(Some(c)), onchange: move |c: f64| { cores.set(None); post("options", json!({"cores": c as u64})); } }
+                    span { class: "w-16 text-right text-xs font-medium tabular-nums text-zinc-700 dark:text-zinc-300", "aria-hidden": "true", "{ncores} cores" }
+                    Range { class: "w-44 sm:w-48", min: 1.0, max: max_cores, value: ncores, disabled: building, label: "Speed", valuetext: "{ncores} cores", oninput: move |c| cores.set(Some(c)), onchange: move |c: f64| { cores.set(None); post("options", json!({"cores": c as u64})); } }
                 }
-                FormRow { label: "Automatic", tip: "Update on its own after a device stops and every 30 min, while the hub is open · Off: only when you press Start or Update",
-                    Switch { checked: auto, label: "Automatic pre-translating", onchange: move |on: bool| { spawn(async move { if let Err(e) = api::post("/api/hub/settings", json!({"aot_auto": on})).await { toast_err(e) } data.reload(); }); } }
+                FormRow { label: "Automatic", for_id: "aot-auto", tip: "Update on its own after a device stops and every 30 min, while the hub is open · Off: only when you press Start or Update",
+                    Switch { id: "aot-auto", checked: auto, label: "Automatic pre-translating", onchange: move |on: bool| { spawn(async move { if let Err(e) = api::post("/api/hub/settings", json!({"aot_auto": on})).await { toast_err(e) } data.reload(); }); } }
                 }
-                FormRow { label: "Skip turned-off features",
-                    Switch { checked: v["follow_features"] == true, disabled: building, label: "Skip turned-off features", onchange: move |f: bool| post("options", json!({"follow_features": f})) }
+                FormRow { label: "Skip turned-off features", for_id: "aot-feat",
+                    Switch { id: "aot-feat", checked: v["follow_features"] == true, disabled: building, label: "Skip turned-off features", onchange: move |f: bool| post("options", json!({"follow_features": f})) }
                 }
             }
             if total > 0 && s.as_ref().is_some_and(|s| s["chunks"].is_array()) {
