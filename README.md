@@ -292,10 +292,10 @@ x86Sim builds on these projects, and thanks their authors:
 - [astcenc](https://github.com/ARM-software/astc-encoder) and [lzfse](https://github.com/lzfse/lzfse): texture and
   compression formats Apple's code uses
 
-Each fork carries its changes on a branch named `x86sim`. The work goes both ways: Darling has taken x86Sim's fixes
-(darlingserver, its XNU, Foundation, Swift and more) and builds on two of x86Sim's forks, dynarmic (its
-[dynarmic](https://github.com/darlinghq/dynarmic), for ARM64 programs) and AssetKit (in darling-swift); metal2vulkan
-has taken x86Sim's fixes too.
+Each fork carries its changes on a branch named `x86sim`, and much of that work has gone back upstream:
+
+- Darling has merged x86Sim's fixes across its repositories, and now uses x86Sim's forks of dynarmic and AssetKit.
+- metal2vulkan has merged x86Sim's fixes.
 
 Apple, iPhone, iPad, Apple TV, Apple Watch, Apple Vision Pro, iOS, Xcode and Metal are trademarks of Apple Inc.
 x86Sim is not affiliated with or endorsed by Apple.
