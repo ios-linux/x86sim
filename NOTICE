@@ -31,6 +31,10 @@ loader
 omarchy-apple-dev    MIT                                       https://github.com/joshuaswarren/omarchy-apple-dev
 (x86sim dev: core dev/,                                        (tools/dev/LICENSE; tools/dev/UPSTREAM.toml: the commit
 tools/dev)                                                     it matches)
+AssetKit             MIT                                       https://github.com/x86sim/AssetKit (branch x86sim)
+(x86sim dev's actool:                                          (tools/dev/actool/Package.swift: the commit; Darling's
+built on the user's                                            own AssetKit build, DARLING_ASSETKIT, is off)
+machine, not bundled)
 Rust crates          MIT / Apache-2.0 and others: see each     tools/launcher/Cargo.lock, linux/mtlvk/Cargo.lock
                      crate (crates.io)
 

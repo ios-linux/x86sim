@@ -31,8 +31,12 @@ darling)
 	[ -f "$DB/build.ninja" ] || cmake -S "$X/external/darling" -B "$DB" -G Ninja \
 		-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
 		-DCMAKE_INSTALL_PREFIX="$PREFIX" -DTARGET_i386=OFF -DCOMPONENTS=stock -DENABLE_METAL=OFF \
-		-DCMAKE_C_FLAGS=-fno-objc-constant-literals -DCMAKE_CXX_FLAGS=-fno-objc-constant-literals \
+		-DCMAKE_C_FLAGS=-fno-objc-constant-literals -DCMAKE_CXX_FLAGS=-fno-objc-constant-literals -DDARLING_ASSETKIT=OFF \
 		${CCACHE:+-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache} > "$OUT/dconfigure.log" 2>&1 \
+		|| { tail -40 "$OUT/dconfigure.log"; exit 1; }
+	# darling-swift's AssetKit library is not shipped: nothing in x86Sim uses it (x86sim dev's actool builds its own
+	# AssetKit on the user's machine); a build dir configured before the option existed is switched off too
+	grep -q '^DARLING_ASSETKIT:BOOL=OFF' "$DB/CMakeCache.txt" || cmake -DDARLING_ASSETKIT=OFF "$DB" >> "$OUT/dconfigure.log" 2>&1 \
 		|| { tail -40 "$OUT/dconfigure.log"; exit 1; }
 	step "darling: build"
 	ninja -C "$DB" -j"$JOBS" > "$OUT/dbuild.log" 2>&1 || { grep -E 'FAILED|error:' "$OUT/dbuild.log" | head -30; tail -20 "$OUT/dbuild.log"; exit 1; }

@@ -32,12 +32,16 @@ the x86sim fork (SSH for the ones in the first part of the table, HTTPS for the 
 | `external/darling/src/external/metal` | https://github.com/x86sim/darling-metal.git | darlinghq/darling-metal (`main`) | - |
 | `external/darling/src/external/cocotron` | https://github.com/x86sim/darling-cocotron.git | darlinghq/darling-cocotron (`master`) | - |
 | `external/darling/src/external/dynarmic` | https://github.com/x86sim/dynarmic.git (`darling`) | darlinghq/dynarmic | - |
+| `external/darling/src/external/swift/overlays/AssetKit/vendor/AssetKit` | https://github.com/x86sim/AssetKit.git | joshuaswarren/AssetKit (`main`) | - |
 
 The second part of the table is darling's submodules that use one of our forks by HTTPS. darling-foundation,
 darling-corefoundation and darling-swift carry code changes of ours; darling-libxpc, xcbuild, darling-nghttp2 and
-darling-metal only change their own `.gitmodules` (their submodules point at the upstreams); darling-cocotron's `x86sim`
-branch holds only merges of upstream (the same tree as upstream `master`), but darling pins one of those merge
-commits, which only the fork has. darling's `src/external/dynarmic` is not built (see *Upstream sync 2026-12-11*).
+darling-metal only change their own `.gitmodules` (their submodules point at the upstreams); darling-cocotron's
+`x86sim` branch holds only merges of upstream (the same tree as upstream `master`), but darling pins one of those
+merge commits, which only the fork has. darling's `src/external/dynarmic` is not built (see *Upstream sync
+2026-12-11*). AssetKit carries our actool 27.2 parity work (tvOS brand assets, Icon Composer, color spaces, ...);
+darling-swift can build it as a private catalog writer (`DARLING_ASSETKIT`, off in x86Sim's builds: nothing uses it),
+and `tools/dev/actool` (`x86sim dev`'s actool) takes it by SwiftPM at the commit in its `Package.swift`.
 
 metal2vulkan is dual-licensed GPL-2.0-or-later OR LGPL-3.0-or-later; LICENSE files are kept.
 
