@@ -27,15 +27,21 @@ pub fn stopped(st: &Path) {
     let _ = std::fs::remove_file(st.join(CACHE));
 }
 
-fn unit(st: &Path) -> Option<String> {
+/// The boot's scope unit ("x86sim-N.scope") as recorded in the state dir, if a boot recorded one
+pub(crate) fn unit(st: &Path) -> Option<String> {
     std::fs::read_to_string(st.join(SCOPE)).ok().map(|s| s.trim().to_string()).filter(|s| s.ends_with(".scope") && !s.contains('/'))
+}
+
+/// A scope's cgroup directory (under the user manager's x86sim.slice)
+pub(crate) fn cgroup_dir(unit: &str) -> std::path::PathBuf {
+    // SAFETY: plain libc call.
+    let uid = unsafe { libc::getuid() };
+    format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/x86sim.slice/{unit}").into()
 }
 
 /// The scope's OOM kills so far (`memory.events` oom_kill), while it exists
 fn kills(unit: &str) -> Option<u64> {
-    let uid = unsafe { libc::getuid() };
-    let f = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/x86sim.slice/{unit}/memory.events");
-    std::fs::read_to_string(f).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+    std::fs::read_to_string(cgroup_dir(unit).join("memory.events")).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
 
 /// What the OOM killer did to this device's boot, if anything: `running` says whether the device still runs

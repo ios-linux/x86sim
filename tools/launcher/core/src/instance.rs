@@ -364,6 +364,10 @@ pub struct Summary {
     pub locked: Option<bool>,
     /// running, but SpringBoard has not answered for a while: the phone needs a restart
     pub hung: bool,
+    /// running and paused (x86sim pause / sim_pause): its processes are frozen, it keeps its memory and answers
+    /// nothing until resumed
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// why the last check failed (empty when it answered)
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hung_reason: String,
@@ -409,12 +413,15 @@ fn summaries_with(sample_ms: u64, probe: bool) -> Vec<Summary> {
     // SpringBoard liveness of the phones at their home screen, in parallel (a stuck one costs one probe timeout)
     // and their input (health.rs), probed beside it
     type Probe = (crate::liveness::Liveness, crate::health::InputState);
+    // a paused phone answers nothing: not probed (it would read as hung, and the pool restarts hung phones)
+    let paused: Vec<bool> = st.iter().map(|s| s.phase != Phase::Off && crate::pause::paused(&s.state_dir)).collect();
     let live: Vec<Option<Probe>> = std::thread::scope(|sc| {
         let hs: Vec<_> = insts
             .iter()
             .zip(&st)
-            .map(|(i, s)| {
-                let boot = s.boot_time.filter(|_| probe && s.phase == Phase::Running && s.home);
+            .zip(&paused)
+            .map(|((i, s), &frozen)| {
+                let boot = s.boot_time.filter(|_| probe && s.phase == Phase::Running && s.home && !frozen);
                 sc.spawn(move || boot.map(|b| (crate::liveness::check(i, b), crate::health::input(i))))
             })
             .collect();
@@ -424,7 +431,8 @@ fn summaries_with(sample_ms: u64, probe: bool) -> Vec<Summary> {
         .iter()
         .zip(st)
         .zip(live)
-        .map(|((i, s), p)| {
+        .zip(paused)
+        .map(|(((i, s), p), paused)| {
             let (l, input) = match p {
                 Some((l, inp)) => (Some(l), Some(inp)),
                 None => (None, None),
@@ -432,7 +440,7 @@ fn summaries_with(sample_ms: u64, probe: bool) -> Vec<Summary> {
             // past home, a phone without backboardd (Apple's launchd_sim starts it again at once) or whose input is
             // definitely down (no socket, nothing listening, SimulatorHID gone) can't be used: unresponsive
             let settled = s.uptime_s.is_some_and(|u| u > 60.0);
-            let bbd = (probe && s.phase == Phase::Running && s.home).then(|| crate::health::has_backboardd(&s.procs));
+            let bbd = (probe && s.phase == Phase::Running && s.home && !paused).then(|| crate::health::has_backboardd(&s.procs));
             let stuck = if !settled {
                 None
             } else if bbd == Some(false) {
@@ -472,6 +480,7 @@ fn summaries_with(sample_ms: u64, probe: bool) -> Vec<Summary> {
                 responsive: l.as_ref().and_then(|l| l.responsive),
                 locked: l.as_ref().and_then(|l| l.locked),
                 hung,
+                paused,
                 hung_reason,
                 unavailable: i.unavailable.clone(),
                 input: input.map(|st| st.describe()),
@@ -1061,6 +1070,8 @@ fn stop_one_gpu_helper(pidfile: &Path) {
 fn stop_container(inst: &Instance, st: Option<&Status>) -> Result<()> {
     let state_dir = st.map(|s| s.state_dir.clone()).unwrap_or_else(|| inst.state_dir.clone());
     let prefix = st.map(|s| s.prefix.clone()).unwrap_or_else(|| inst.prefix.clone());
+    // a paused phone's darlingserver must answer darling shutdown
+    crate::pause::thaw(&state_dir);
     crate::boot::stop(&inst.dir, &state_dir, &prefix, true)
 }
 

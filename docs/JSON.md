@@ -851,6 +851,7 @@ One device for tools: what the hub shows on a card.
 | `oom` | string | optional | the kernel's OOM killer hit its boot (crate::oom): off, "lost at <time>: ..."; running, "OOM kill at ..." |
 | `os` | string | always | its OS version |
 | `path` | string | always |  |
+| `paused` | boolean | optional | running and paused (x86sim pause / sim_pause): its processes are frozen, it keeps its memory and answers nothing until resumed |
 | `processes` | integer | always |  |
 | `responsive` | boolean or null | always | its SpringBoard answers (crate::liveness): None while not known (booting, or the shell never answered) |
 | `state` | string | always | "off" \| "starting" \| "running" \| "stopping", or "unresponsive": running, but SpringBoard has not answered for a while (`hung`; sim_restart) |

@@ -297,6 +297,8 @@ Limits (docs/LIMITS.md; every boot checks them: the hub, MCP, pool, x86sim test,
   start NAME [--wait S] | stop NAME | restart NAME
                        boot / stop / restart a device; at a host limit the boot is refused (exit 1, the reason), or
                        waits up to S seconds for room
+  pause NAME | resume NAME
+                       freeze a running device (no CPU, its memory kept) / let it run on where it was, with no boot
 
 Pool (devices kept booted for agents / CI; `x86sim pool help`)
   pool up N [--model M] [--preset lean]   clone and boot N devices (memory permitting)

@@ -95,6 +95,8 @@ pub struct Phone {
     pub platform: String,
     pub installed: bool,
     pub state: String,
+    /// running, frozen by a pause (core pause.rs): no CPU, its memory kept, until resumed
+    pub paused: bool,
     pub home: bool,
     pub memory_mb: Option<f64>,
     pub cpu_pct: Option<f64>,
@@ -150,6 +152,11 @@ impl Phone {
             _ => "iphone",
         }
     }
+    /// Its state as shown: "paused" for a running device that is paused
+    pub fn shown_state(&self) -> String {
+        if self.paused && self.state == "running" { "paused".into() } else { self.state.clone() }
+    }
+
     pub fn live(&self) -> bool {
         self.state == "running" || self.state == "starting"
     }

@@ -723,6 +723,7 @@ impl Server {
                     installed: i.runtime_present,
                     state: s.map(|s| s.state.clone()).unwrap_or_else(|| "off".into()),
                     home: s.is_some_and(|s| s.home),
+                    paused: s.is_some_and(|s| s.paused),
                     memory_mb: s.map(|s| s.memory_mb),
                     cpu_pct: s.map(|s| s.cpu_pct),
                     uptime_ms: s.and_then(|s| s.uptime_ms),
@@ -1116,6 +1117,8 @@ fn handle(srv: &Arc<Server>, mut s: TcpStream, peer: SocketAddr) {
                     });
                     Ok(json!({"stopping": true}))
                 }
+                "pause" => crate::pause::pause(&inst).map(|_| json!({"paused": true})),
+                "resume" => crate::pause::resume(&inst).map(|_| json!({"paused": false})),
                 _ => Err(anyhow::anyhow!("unknown action")),
             };
             srv.forget_phones();

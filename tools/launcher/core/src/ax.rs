@@ -2482,11 +2482,12 @@ pub fn scroll_to(inst: &Instance, target: &str, direction: &str, max_steps: u32,
 }
 
 /// Some(why) when the device is not running at all (no launchd_sim, no boot script): with the end of its boot
-/// output when a boot was tried, so a boot that died is told at once instead of as "no app answers" after a timeout
+/// output when a boot was tried, so a boot that died is told at once instead of as "no app answers" after a timeout.
+/// A paused device (crate::pause) answers nothing either: said the same way.
 pub fn device_off(inst: &Instance) -> Option<String> {
     let st = crate::instance::Monitor::default().poll(std::slice::from_ref(inst)).into_iter().next()?;
     if st.phase != crate::instance::Phase::Off {
-        return None;
+        return crate::pause::paused(&st.state_dir).then(|| format!("{}{PAUSED_MARK}", inst.name));
     }
     let tail = |p: &Path| -> Vec<String> { std::fs::read_to_string(p).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("==")).map(String::from).collect() };
     // only what reads as a failure: a device that was stopped ends its output with ordinary boot lines
@@ -2507,9 +2508,13 @@ pub fn device_off(inst: &Instance) -> Option<String> {
 /// What `device_off`'s answer says: an error from a snapshot that holds it is final (the device will not answer)
 pub const OFF_MARK: &str = " is off (start it: sim_start)";
 
-/// An error from a snapshot / action that says the device is off: waiting on it is pointless
+/// What `device_off`'s answer says of a paused device
+pub const PAUSED_MARK: &str = " is paused (resume it: sim_resume)";
+
+/// An error from a snapshot / action that says the device is off (or paused): waiting on it is pointless
 pub fn is_off_error(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains(OFF_MARK)
+    let e = format!("{e:#}");
+    e.contains(OFF_MARK) || e.contains(PAUSED_MARK)
 }
 
 /// Waits until a target is on screen (or, `gone`, no longer is), matched as tap matches it (exact, prefix, substring).

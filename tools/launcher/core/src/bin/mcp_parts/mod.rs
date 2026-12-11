@@ -120,6 +120,9 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"phone": phone, "action": {"type": "string", "enum": ["lock", "unlock", "app_switcher", "standby_show", "standby_hide", "double_tap", "wrist_flick", "trackpad_on", "trackpad_off"]}}, "required": ["action"]}},
         {"name": "sim_memory_warning", "description": "Simulate Memory Warning: every process gets the memory-pressure event (apps: didReceiveMemoryWarning).", "inputSchema": {"type": "object", "properties": {"phone": phone}}},
         {"name": "sim_stop", "description": "Stop a device (only that device).", "inputSchema": {"type": "object", "properties": {"phone": phone}}},
+        {"name": "sim_pause", "description": "Pause a running device (at its home screen or later): every process of it is frozen, so it takes no CPU and keeps its memory; sim_resume continues where it was, at once, with no boot. A paused device answers no other tool (they say it is paused); phones_list shows paused: true. sim_stop / sim_restart work on a paused device.",
+         "inputSchema": {"type": "object", "properties": {"phone": phone}}},
+        {"name": "sim_resume", "description": "Resume a device paused by sim_pause.", "inputSchema": {"type": "object", "properties": {"phone": phone}}},
         {"name": "sim_restart", "description": "Restart a device (stop, then start with its current features and the pre-translated code). Returns at once; poll phones_list.",
          "inputSchema": {"type": "object", "properties": {"phone": phone}}},
         {"name": "app_install", "description": "Install an iOS Simulator app (.app bundle built for arm64 iphonesimulator) on a running device, as simctl install: installd installs it and the home screen shows its icon. Returns the bundle id.",
@@ -555,7 +558,8 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         "sim_restart" => json!({"phone": inst.name, "restarting": true, "pid": sim::restart(&device)?}),
         "sim_start" => {
             let who = mcp_hold::who(a)?;
-            let off = ax::device_off(&inst).is_some();
+            // (a paused device is running: not a new start for the hold)
+            let off = ax::device_off(&inst).is_some_and(|w| !w.contains(ax::PAUSED_MARK));
             let pid = sim::start_as(&device, a["wait_s"].as_u64().unwrap_or(0).min(3600), &who)?;
             if off {
                 mcp_hold::started(&device, who)?;
@@ -701,6 +705,8 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             inst.memory_warning()?;
             json!({"phone": inst.name, "memory_warning": true})
         }
+        "sim_pause" => json!({"phone": inst.name, "paused": true, "changed": x86sim_core::pause::pause(&inst)?}),
+        "sim_resume" => json!({"phone": inst.name, "paused": false, "changed": x86sim_core::pause::resume(&inst)?}),
         "sim_stop" => {
             sim::stop(&device)?;
             mcp_hold::gave(&device);
@@ -870,7 +876,7 @@ fn annotate(tools: &mut Value) {
     ];
     const IDEMPOTENT: &[&str] = &[
         "feature_set", "features_preset", "sim_location", "sim_privacy", "sim_ui", "sim_status_bar", "sim_locale", "sim_timezone", "sim_orientation",
-        "sim_gpu", "sim_translator", "set_value", "sim_fidelity", "sim_logverbose", "sim_limits", "sim_pair_set", "sim_stop", "app_terminate", "phone_park",
+        "sim_gpu", "sim_translator", "set_value", "sim_fidelity", "sim_logverbose", "sim_limits", "sim_pair_set", "sim_stop", "sim_pause", "sim_resume", "app_terminate", "phone_park",
         "sim_delete", "sim_erase", "app_uninstall", "sim_env",
     ];
     const OPEN_WORLD: &[&str] = &["open_url", "app_install", "web_eval", "share_start", "share_link", "dev_setup", "sim_push"];

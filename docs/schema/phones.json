@@ -290,6 +290,10 @@
         "path": {
           "type": "string"
         },
+        "paused": {
+          "description": "running and paused (x86sim pause / sim_pause): its processes are frozen, it keeps its memory and answers\nnothing until resumed",
+          "type": "boolean"
+        },
         "processes": {
           "format": "uint",
           "minimum": 0,

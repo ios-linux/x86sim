@@ -170,7 +170,7 @@ fn leading(c: &str, a: &[String]) -> bool {
         "net" => not(&["capture", "log", "ls", "show", "request", "clear", "mock", "mocks"]),
         "profile" | "debug" => n >= 2 && not(&[]),
         "test" | "xctest" => n >= 2 && not(&["fetch-platform"]) && !f.ends_with(".xctestrun"),
-        "start" | "stop" | "restart" => not(&[]),
+        "start" | "stop" | "restart" | "pause" | "resume" => not(&[]),
         "env" => not(&["show", "help"]),
         c if SIMCTL.contains(&c) => n >= 2 || c == "listapps",
         c if SETTINGS.contains(&c) => n >= 2 || ["erase", "keychain", "ui", "fidelity", "timezone", "locale", "pbpaste", "pbsync"].contains(&c),
@@ -259,7 +259,7 @@ fn run(c: &str, a: Vec<String>, picked: bool, ring_given: bool) -> Result<Done> 
             Some("set" | "device" | "check" | "gate" | "release" | "status" | "park" | "unpark" | "keep" | "front" | "cancel") => ctl(ctl::limits::main, a),
             _ => ctl(ctl::limits::main, with("status", a)),
         },
-        "start" | "stop" | "restart" => sim(c, &a, picked),
+        "start" | "stop" | "restart" | "pause" | "resume" => sim(c, &a, picked),
         "pool" => Ok(Done::Exit(pool::main(a))),
         c if SETTINGS.contains(&c) => {
             // erase / clone destroy or copy a whole device: only one named here, never the configured default
@@ -320,7 +320,7 @@ fn name_process(tool: &str) {
     unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
 }
 
-/// start [--wait S] / stop / restart the device (core sim.rs; a boot obeys the host limits)
+/// start [--wait S] / stop / restart / pause / resume the device (core sim.rs, pause.rs; a boot obeys the host limits)
 fn sim(c: &str, a: &[String], picked: bool) -> Result<Done> {
     let dev = devlife::configured_device();
     let mut wait = 0;
@@ -338,6 +338,14 @@ fn sim(c: &str, a: &[String], picked: bool) -> Result<Done> {
         "stop" => {
             x86sim_core::sim::stop(&dev)?;
             println!("stopped");
+        }
+        "pause" => {
+            let inst = instance::load(&dev);
+            println!("{}", if x86sim_core::pause::pause(&inst)? { "paused" } else { "already paused" });
+        }
+        "resume" => {
+            let inst = instance::load(&dev);
+            println!("{}", if x86sim_core::pause::resume(&inst)? { "resumed" } else { "not paused" });
         }
         _ => println!("restarting (pid {})", x86sim_core::sim::restart(&dev)?),
     }
