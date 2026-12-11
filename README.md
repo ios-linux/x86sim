@@ -292,7 +292,8 @@ x86Sim builds on these projects, and thanks their authors:
 - [astcenc](https://github.com/ARM-software/astc-encoder) and [lzfse](https://github.com/lzfse/lzfse): texture and
   compression formats Apple's code uses
 
-Each fork carries its changes on a branch named `x86sim`.
+Each fork carries its changes on a branch named `x86sim`, open for upstream to take. Darling's maintainers have taken
+x86Sim's fixes into Darling (darlingserver, its XNU, Foundation, Swift and more), and metal2vulkan's into metal2vulkan.
 
 Apple, iPhone, iPad, Apple TV, Apple Watch, Apple Vision Pro, iOS, Xcode and Metal are trademarks of Apple Inc.
 x86Sim is not affiliated with or endorsed by Apple.
