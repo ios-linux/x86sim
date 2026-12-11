@@ -232,7 +232,6 @@ checked.
 | [x86Sim and Apple's Simulator](docs/PARITY.md) | A feature-by-feature comparison, and how it was verified |
 | [Architecture](docs/ARCHITECTURE.md) | How it works, part by part; [Metal](docs/METAL.md); [wire formats](docs/protocols) |
 | [Developing x86Sim](docs/DEVELOPMENT.md) | Building from source, the repository layout, [releases](docs/RELEASE.md) |
-| [Press](docs/press) | The launch announcement, images and video |
 
 ## Building from source
 
@@ -274,6 +273,8 @@ x86Sim builds on:
 - [dynarmic](https://github.com/azahar-emu/dynarmic), used through the [x86sim fork](https://github.com/x86sim/dynarmic)
 - [metal2vulkan](https://github.com/steelbrain/metal2vulkan), used through the [x86sim fork](https://github.com/x86sim/metal2vulkan)
 - [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev), the app toolchain `x86sim dev` derives from
+- [AssetKit](https://github.com/joshuaswarren/AssetKit), the asset catalog compiler behind `x86sim dev`'s actool, used
+  through the [x86sim fork](https://github.com/x86sim/AssetKit)
 - [ipsw](https://github.com/blacktop/ipsw), [7-Zip](https://www.7-zip.org), astcenc and lzfse
 
 Each fork carries its changes on a branch named `x86sim`.
