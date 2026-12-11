@@ -33,6 +33,12 @@ Vision Pro, and run them all at once.
   platforms ([how it compares](docs/PARITY.md)).
 - **Free and open source**, GPL-3.0-or-later.
 
+**Built on the work of others.** x86Sim stands on [Darling](https://github.com/darlinghq/darling), which runs macOS's
+own userland (XNU, launchd, the Mach server) on Linux; [dynarmic](https://github.com/azahar-emu/dynarmic), the ARM64
+recompiler behind its translation of Apple's arm64 code to x86-64; and
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan), which draws Metal through Vulkan. Without them there would be
+no x86Sim. The rest are in [credits](#license-and-credits).
+
 <div align="center">
 <a href="docs/screens/demo.mp4"><picture>
 <source srcset="docs/screens/demo.avif" type="image/avif">
@@ -267,15 +273,24 @@ x86Sim is free software, licensed under the [GNU General Public License v3.0 or 
 keep their own licenses; see [NOTICE](NOTICE). Using the x86Sim name, wrapping it, and crediting it in your own
 project: [TRADEMARKS.md](TRADEMARKS.md).
 
-x86Sim builds on:
+x86Sim builds on these projects, and thanks their authors:
 
-- [Darling](https://github.com/darlinghq/darling), used through the [x86sim fork](https://github.com/x86sim/darling)
-- [dynarmic](https://github.com/azahar-emu/dynarmic), used through the [x86sim fork](https://github.com/x86sim/dynarmic)
-- [metal2vulkan](https://github.com/steelbrain/metal2vulkan), used through the [x86sim fork](https://github.com/x86sim/metal2vulkan)
-- [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev), the app toolchain `x86sim dev` derives from
-- [AssetKit](https://github.com/joshuaswarren/AssetKit), the asset catalog compiler behind `x86sim dev`'s actool, used
+- [Darling](https://github.com/darlinghq/darling): macOS's userland on Linux (XNU, launchd, darlingserver), what every
+  device runs in; used through the [x86sim fork](https://github.com/x86sim/darling)
+- [dynarmic](https://github.com/azahar-emu/dynarmic): the ARM64 recompiler behind x86Sim's translator; used through the
+  [x86sim fork](https://github.com/x86sim/dynarmic)
+- [metal2vulkan](https://github.com/steelbrain/metal2vulkan): Metal on Vulkan, every device's graphics; used through
+  the [x86sim fork](https://github.com/x86sim/metal2vulkan)
+- [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev): the app toolchain `x86sim dev` derives from
+- [AssetKit](https://github.com/joshuaswarren/AssetKit): the asset catalog compiler behind `x86sim dev`'s actool; used
   through the [x86sim fork](https://github.com/x86sim/AssetKit)
-- [ipsw](https://github.com/blacktop/ipsw), [7-Zip](https://www.7-zip.org), astcenc and lzfse
+- [Mesa](https://mesa3d.org)'s lavapipe: Vulkan on the CPU, for machines without a usable GPU
+- [WebKit](https://webkit.org)'s Web Inspector: the inspector for Safari and web views on a device
+- [rcodesign](https://github.com/indygreg/apple-platform-rs): signing apps without a Mac
+- [ipsw](https://github.com/blacktop/ipsw) and [7-Zip](https://www.7-zip.org): taking apart Apple's downloads (runtimes,
+  dyld caches, Xcode)
+- [astcenc](https://github.com/ARM-software/astc-encoder) and [lzfse](https://github.com/lzfse/lzfse): texture and
+  compression formats Apple's code uses
 
 Each fork carries its changes on a branch named `x86sim`.
 
