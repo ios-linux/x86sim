@@ -64,6 +64,8 @@ pub async fn power(p: Phone, what: &'static str) {
                 "park" => "Parked",
                 "unpark" => "Took back",
                 "keep" => "Keeping",
+                "pause" => "Paused",
+                "resume" => "Resumed",
                 "unkeep" => "No longer keeping",
                 _ => "Restarting",
             },
@@ -216,7 +218,7 @@ fn DeviceRow(p: Phone) -> Element {
     // memory and CPU while it runs (its GPU in the tooltip)
     let stats = [(mem > 0.0).then(|| fmt::mem(mem)), running.then(|| format!("{}% CPU", p.cpu_pct.unwrap_or(0.0).round()))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let gpu_tip = p.gpu.as_ref().map(|g| format!("GPU {}", g.name)).unwrap_or_default();
-    let state = crate::fmt::state_label(&p.state);
+    let state = crate::fmt::state_label(&p.shown_state());
     rsx! {
         li { class: "flex min-h-11 items-center gap-3 px-4 py-1.5 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/40 {ring}", "data-device": "{p.id}",
             ondragover: move |e| if owner { e.prevent_default(); over.set(true) },
@@ -225,7 +227,7 @@ fn DeviceRow(p: Phone) -> Element {
             // the name first: it keeps 10rem and grows with the model column, which gives way before it does; its state
             // is the dot before it (green and glowing while it runs), and words for assistive technology
             div { class: "flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 sm:flex-nowrap",
-                Dot { state: p.state.clone() }
+                Dot { state: p.shown_state() }
                 Tip { text: format!("{} · {} · {}", p.name, p.model, p.os), class: "max-w-full shrink-0 truncate",
                     Link { to: Route::phone(&p.id), class: "font-medium hover:underline", "{p.name}" }
                 }
@@ -312,6 +314,12 @@ fn Actions(p: Phone) -> Element {
                 MenuButton { label: "More for {name}",
                     MenuItem { onclick: move |_| go(Route::phone(&id)), "Open" }
                     if p.state == "running" { MenuItem { onclick: move |_| { spawn(power(p4.clone(), "restart")); }, "Restart" } }
+                    if p.state == "running" {
+                        MenuItem { tip: if p.paused { "Let it run on where it was" } else { "Freeze it: no CPU, its memory kept" },
+                            onclick: { let p = p.clone(); move |_| { spawn(power(p.clone(), if p.paused { "resume" } else { "pause" })); } },
+                            if p.paused { "Resume" } else { "Pause" }
+                        }
+                    }
                     MenuItem { onclick: move |_| { let _ = api::window().open_with_url_and_target_and_features(&format!("#/phone/{}", api::enc(&id2)), &format!("x86sim-{id2}"), "popup,width=520,height=980"); }, "Open in own window" }
                     if let Some(st) = hold {
                         MenuSep {}

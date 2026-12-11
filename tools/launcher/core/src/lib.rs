@@ -90,6 +90,8 @@ pub mod net;
 /// Text in pixels: OCR of frames (snapshot ocr=true, views with no elements)
 pub mod ocr;
 pub mod oom;
+/// Pausing a running device: its scope's cgroup frozen (no CPU, memory kept), thawed to resume
+pub mod pause;
 /// host/openurl's queue: URLs to open, requests and their answers (simctl / devctl), os_log files
 pub mod openurl;
 pub mod ring;

@@ -163,7 +163,7 @@ pub fn PhoneHeader(id: String) -> Element {
     let p = facts();
     let name = p.as_ref().map(|p| p.name.clone()).unwrap_or(id.clone());
     let sub = p.as_ref().map(|p| format!("{} · {}", p.model, p.os)).unwrap_or_default();
-    let st = p.as_ref().map(|p| p.state.clone()).unwrap_or_default();
+    let st = p.as_ref().map(|p| p.shown_state()).unwrap_or_default();
     let needs = p.as_ref().is_some_and(|p| p.needs_restart);
     let pending = p.as_ref().is_some_and(|p| p.pair_pending) && h.me.read().phone.is_none();
     rsx! {
@@ -249,6 +249,12 @@ fn PowerButtons(p: Phone, pending: bool) -> Element {
         });
     };
     let apply = pending || p.needs_restart;
+    // Pause / Resume while it runs (core pause.rs)
+    let (pause_label, pause_icon, pause_tip, pause_act) = if p.paused { ("Resume", "play", "Let it run on where it was", "resume") } else { ("Pause", "pause", "Freeze it: no CPU, its memory kept", "pause") };
+    let p3 = p.clone();
+    let pause = move |_| {
+        spawn(crate::pages::devices::power(p3.clone(), pause_act));
+    };
     rsx! {
         div { class: "flex shrink-0 items-center gap-2",
             if running {
@@ -256,6 +262,14 @@ fn PowerButtons(p: Phone, pending: bool) -> Element {
                     button { class: if apply { "btn sm max-sm:w-7 max-sm:px-0" } else { "btn outline sm max-sm:w-7 max-sm:px-0" }, r#type: "button", onclick: restart,
                         Icon { name: "refresh-cw" }
                         span { class: "max-sm:sr-only", if apply { "Restart to apply" } else { "Restart" } }
+                    }
+                }
+            }
+            if running {
+                Tip { text: pause_tip, side: "bottom",
+                    button { class: "btn outline sm max-sm:w-7 max-sm:px-0", r#type: "button", onclick: pause,
+                        Icon { name: pause_icon }
+                        span { class: "max-sm:sr-only", "{pause_label}" }
                     }
                 }
             }

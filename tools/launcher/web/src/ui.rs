@@ -354,6 +354,7 @@ pub fn Dot(#[props(into)] state: String, #[props(default)] class: String) -> Ele
         // running: green with a soft glow (style.css .dot-glow)
         "running" => "dot-glow bg-green-500",
         "starting" | "stopping" => "bg-amber-500 motion-safe:animate-pulse",
+        "paused" => "bg-blue-500",
         "failed" => "bg-red-600 dark:bg-red-500",
         _ => "bg-zinc-400 dark:bg-zinc-500",
     };
