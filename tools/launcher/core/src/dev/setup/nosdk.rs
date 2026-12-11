@@ -316,7 +316,7 @@ fn apfs_fuse(say: Say) -> Result<PathBuf> {
 /// The swiftc on PATH, its toolchain's root and its release tag (as the swift repository names it)
 fn compiler() -> Result<(PathBuf, PathBuf, String)> {
     let swiftc = which("swiftc").context("swiftc is not on PATH: x86sim dev setup swift")?;
-    let tc = super::sdk::toolchain_root()?.join("usr");
+    let tc = super::sdk::root_of(&swiftc)?.join("usr");
     let o = Command::new(&swiftc).arg("--version").output()?;
     let v = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
     let mut tag =

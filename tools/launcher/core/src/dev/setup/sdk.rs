@@ -158,13 +158,18 @@ pub fn toolchain_root() -> Result<PathBuf> {
     root_of(&super::super::which("swift").context("no swift on PATH")?)
 }
 
-fn root_of(s: &Path) -> Result<PathBuf> {
+/// The root of the toolchain the driver S (swift or swiftc) runs. The answer does not depend on the current folder:
+/// swiftly picks a toolchain from a .swift-version in it or above, so the compiler is asked from /, which gives its
+/// default (the toolchain setup patched and registered the SDK with), for setup and for `x86sim pod` in a project alike
+pub(super) fn root_of(s: &Path) -> Result<PathBuf> {
     let up3 = |p: &Path| p.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf);
     let root = up3(&std::fs::canonicalize(s)?).context("swift's toolchain")?;
     if root.join("usr/bin/swift-frontend").is_file() {
         return Ok(root);
     }
-    let o = Command::new(s).arg("-print-target-info").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    // the link's own path, not its target: swiftly acts as the tool its argv[0] names
+    let o = super::super::command(std::path::absolute(s)?).arg("-print-target-info").current_dir("/").stdin(Stdio::null()).output().with_context(|| format!("{} -print-target-info", s.display()))?;
+    anyhow::ensure!(o.status.success(), "{} -print-target-info failed: {}", s.display(), String::from_utf8_lossy(&o.stderr).trim());
     let info: serde_json::Value = serde_json::from_slice(&o.stdout).with_context(|| format!("{} -print-target-info", s.display()))?;
     let res = info["paths"]["runtimeResourcePath"].as_str().with_context(|| format!("{} -print-target-info names no runtimeResourcePath", s.display()))?;
     let root = up3(&std::fs::canonicalize(res)?).context("swift's toolchain")?;
@@ -654,11 +659,14 @@ pub fn survive_status(from: &str, say: Say) {
 mod tests {
     use super::*;
 
-    /// a swift on PATH outside its toolchain (swiftly's proxy) is resolved through the compiler's own answer
+    /// a swift on PATH outside its toolchain (swiftly's proxy) is resolved through the compiler's own answer, asked
+    /// as `swift` (argv[0]) from / (no .swift-version of the current folder); a proxy that fails says why
     #[test]
     fn toolchain_root_through_a_proxy() {
         use std::os::unix::fs::PermissionsExt;
+        // (TMPDIR must allow running the proxy script: set it elsewhere for a noexec /tmp)
         let t = std::env::temp_dir().join(format!("tcroot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
         let (tc, proxy) = (t.join("toolchains/6.4.3"), t.join("swiftly/bin"));
         for d in [tc.join("usr/bin"), tc.join("usr/lib/swift"), proxy.clone()] {
             std::fs::create_dir_all(d).unwrap();
@@ -667,11 +675,20 @@ mod tests {
         std::fs::write(tc.join("usr/bin/swift"), b"").unwrap();
         assert_eq!(root_of(&tc.join("usr/bin/swift")).unwrap(), std::fs::canonicalize(&tc).unwrap(), "a swift inside its toolchain");
         let res = std::fs::canonicalize(tc.join("usr/lib/swift")).unwrap();
-        let script = format!("#!/bin/sh\necho '{{\"paths\": {{\"runtimeResourcePath\": \"{}\"}}}}'\n", res.display());
-        std::fs::write(t.join("swiftly/swiftly"), script).unwrap();
-        std::fs::set_permissions(t.join("swiftly/swiftly"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink(t.join("swiftly/swiftly"), proxy.join("swift")).unwrap();
+        let swiftly = t.join("swiftly/swiftly");
+        let script = format!(
+            "#!/bin/sh\n[ \"${{0##*/}}\" = swift ] || {{ echo \"run as $0\" >&2; exit 1; }}\n\
+             [ \"$(pwd)\" = / ] || {{ echo \"run in $(pwd)\" >&2; exit 1; }}\n\
+             echo '{{\"paths\": {{\"runtimeResourcePath\": \"{}\"}}}}'\n",
+            res.display()
+        );
+        std::fs::write(&swiftly, script).unwrap();
+        std::fs::set_permissions(&swiftly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&swiftly, proxy.join("swift")).unwrap();
         assert_eq!(root_of(&proxy.join("swift")).unwrap(), std::fs::canonicalize(&tc).unwrap(), "swiftly's proxy");
+        std::fs::write(&swiftly, "#!/bin/sh\necho 'no toolchain is in use' >&2\nexit 1\n").unwrap();
+        let e = format!("{:#}", root_of(&proxy.join("swift")).unwrap_err());
+        assert!(e.contains("no toolchain is in use"), "{e}");
         std::fs::remove_dir_all(&t).unwrap();
     }
 
