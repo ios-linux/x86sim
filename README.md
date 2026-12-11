@@ -200,12 +200,14 @@ x86Sim downloads a simulator from Apple and runs it as it is. Three things make 
 Small stand-ins replace what a Mac would provide around the simulator: the display, input, audio, networking and
 file services. [ARCHITECTURE.md](docs/ARCHITECTURE.md) has the full picture.
 
+x86Sim cannot run encrypted App Store apps. App Store downloads are encrypted with FairPlay for the device they were
+bought on; x86Sim does not remove that encryption and refuses to install them. Use a development, ad-hoc or enterprise
+build, or build from source.
+
 ## What doesn't work yet
 
 x86Sim is young. The simulators boot, stock and third-party apps run, and the tools above work. Known gaps:
 
-- **App Store downloads don't run.** They are encrypted for the device they were bought on. Use a development,
-  ad-hoc or enterprise build, or build from source.
 - **Some of Instruments is missing**: there is a CPU profiler, but no Allocations or Leaks, no memory graph and
   no view debugger.
 - **Hardware the simulator doesn't have**: no camera, accelerometer, Apple Pencil, external displays or CarPlay.
@@ -251,13 +253,8 @@ Everything builds on Linux. [DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the dep
 x86Sim contains no Apple software, and Apple's simulator runtimes, SDKs and Xcode are never redistributed. Simulator
 runtimes download on your own machine from Apple's public catalogue, and SDK pieces come from your own copy of Xcode.
 Apple's Xcode and Apple SDKs Agreement allows its SDKs and simulators only on Apple-branded computers, so running them
-on any other PC is outside Apple's terms.
-
-On copyright, the Eleventh Circuit held in *Apple Inc. v. Corellium, LLC* (2023) that running iOS virtually on
-non-Apple hardware for security research and testing was fair use. That ruling covers copyright only: it sent Apple's
-DMCA claim back to the lower court (the two companies settled later that year), and it does not change Apple's
-developer agreements. If you publish to the App Store or run a commercial service with x86Sim, read the Apple
-Developer Program License Agreement first. x86Sim cannot run encrypted App Store apps.
+on any other PC is outside Apple's terms. If you publish to the App Store or run a commercial service with x86Sim,
+read the Apple Developer Program License Agreement too.
 
 *This is not legal advice.*
 
