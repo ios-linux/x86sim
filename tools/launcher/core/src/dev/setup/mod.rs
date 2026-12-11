@@ -36,7 +36,7 @@ fn mode_file() -> PathBuf {
 /// another version breaks SwiftUI builds against the SDK)
 pub fn tc_command(prog: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = command(prog);
-    if let Some(dir) = which("swift").and_then(|s| std::fs::canonicalize(s).ok()).and_then(|s| s.parent().map(Path::to_path_buf)) {
+    if let Ok(dir) = sdk::toolchain_root().map(|r| r.join("usr/bin")) {
         let path = env().into_iter().find(|(k, _)| k == "PATH").map(|(_, v)| v).unwrap_or_default();
         c.env("PATH", format!("{}:{path}", dir.display()));
     }
