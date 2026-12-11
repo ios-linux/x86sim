@@ -50,6 +50,19 @@
             "null"
           ]
         },
+        "hit": {
+          "description": "where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a\nForm, whose label a touch does not flip)",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "href": {
           "type": [
             "string",

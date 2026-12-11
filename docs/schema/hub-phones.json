@@ -293,6 +293,11 @@
           },
           "type": "array"
         },
+        "paused": {
+          "default": false,
+          "description": "running, frozen by a pause (core pause.rs): no CPU, its memory kept, until resumed",
+          "type": "boolean"
+        },
         "platform": {
           "default": "",
           "type": "string"
@@ -339,6 +344,7 @@
         "platform",
         "installed",
         "state",
+        "paused",
         "home",
         "memory_mb",
         "cpu_pct",

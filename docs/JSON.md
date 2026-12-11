@@ -118,6 +118,7 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -180,6 +181,7 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -265,6 +267,7 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -303,6 +306,7 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -2966,6 +2970,7 @@ A device's holder
 | `pair_pending` | boolean | always |  |
 | `pairable` | boolean | always |  |
 | `pairs` | [Pair] | always |  |
+| `paused` | boolean | always | running, frozen by a pause (core pause.rs): no CPU, its memory kept, until resumed |
 | `platform` | string | always |  |
 | `pt` | [number] | always |  |
 | `screen` | [number] | always |  |
