@@ -9,6 +9,9 @@ Every `--json` output of `x86sim` (and its `ctl` and `aot` tools), every MCP too
 - Durations are integer milliseconds and say so in their name (`ms`, `uptime_ms`, `duration_ms`, `took_ms`); points
   in time are Unix seconds; sizes are `bytes` or `_mb`. A device is `phone` (its name) everywhere; its OS version is
   `os`.
+- Exception: the test outputs ([test-results](#test-results), [test-destinations](#test-destinations)) keep XCTest's
+  units and names: `duration` in seconds (a number), the run's `started` as a date string (`started_unix` beside
+  it), and `device` (the device's folder) beside `phone`. `pool-ksm` keeps the kernel's `sleep_millisecs`.
 - An MCP tool whose result is one of the outputs below answers exactly that object (the same as the command's
   `--json`). Any other tool's result is `{"schema": 1, ...}` with the fields its description in `tools/list` names.
 - Not x86Sim's own format, so not listed here: Apple's (the .xcresult bundle, `xcresulttool` and `xccov` output,

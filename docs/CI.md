@@ -55,7 +55,7 @@ The action (`action.yml` at the repository root):
 
 Inputs: `devices` (1), `model` (iPhone 17 Pro), `runtime` (24B8117, iOS 27.2), `version` (latest), `fidelity`
 (`fast`: fewer pixels and effects, quicker on a CPU-only runner; `high`), `env-file`, `cache` (true), `data-dir`
-(`/mnt/x86sim` when there is a `/mnt`).
+(`/mnt/x86sim` when there is a `/mnt` and passwordless sudo, as on GitHub's runners).
 
 A composite action has no step that runs after the job, so the cleanup is an action of its own, run with `if:
 always()`: `ci/cleanup` captures each running device (`x86sim capture`: screen, last seconds of video, accessibility
@@ -123,11 +123,13 @@ The runtime, the pre-translated code and the base device are made once.
 ## What has been run
 
 - `actionlint` on the action's use in a workflow (inputs and outputs checked), `shellcheck` on `ci/x86sim-ci.sh` and
-  the action's inline scripts; `.github/workflows/ci-action.yml` repeats this when those files change.
+  the action's inline scripts, by hand. When those files change, `.github/workflows/ci-action.yml` runs `shellcheck` on
+  `ci/x86sim-ci.sh`, `actionlint` on itself (it does not use the action) and a dry run of `cache-keys`, `boot 2` and
+  `down`.
 - `install` from a published release, and a dry run (`X86SIM_CI_DRY=1`) of `prepare`, `boot` and `down`, plus a real
   `collect`, on an x86-64 Linux desktop.
 - The parts it relies on (`x86sim saved`, `pool up --from`, `x86sim env`, `x86sim test --from-saved`) on real
   devices on that desktop.
 - **Not run yet: the action on GitHub's hosted runners** (no job boots a device there: it would take most of an hour
   and the runtime does not fit the default cache). Release 0.9.0 and older lack `saved`, `pool up --from` and `env`:
-  the action needs a release made after them.
+  use 0.10.0 or newer (`latest` is).

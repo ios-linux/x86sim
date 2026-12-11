@@ -16,7 +16,8 @@ such as Settings' row icons, stay gray placeholders. CoreAnimation's own Metal r
 SimFramebuffer's swapchain IOSurfaces, and it draws the iOS 26 glass dock platter that the software renderer leaves
 out. MercuryPosterExtension draws the default wallpaper, which matches a Mac's since the `uint4` alignment fix. Apps get
 a device too: Settings, Calendar, Safari and Maps' Metal map view work. Presents wait for real GPU completion.
-If mtlvk dies, the boot falls back to software rendering. See "CoreAnimation on Metal" and "Robustness" below.
+If mtlvk does not start, the boot uses software rendering; if it dies, the boot starts it again. See "CoreAnimation on
+Metal" and "Robustness" below.
 
 Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfaced) are **on by default**.
 
@@ -37,9 +38,9 @@ Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfac
   from xpc_shmem, object commands, command-buffer segments, getBytes into the app's shmem, completion messages 100/101,
   event listeners) is Apple's code; only the `id<MTLDevice>` below it is ours.
 - **vkmtl.m**: `VKMTLDevice`, `VKMTLBuffer`, `VKMTLTexture`, `VKMTLCommandQueue`, `VKMTLCommandBuffer`,
-  `VKMTLBlitCommandEncoder`, `VKMTLRenderCommandEncoder` (load/store actions only), `VKMTLSharedEvent` (also MTLEvent),
-  `VKMTLFence`, and for compute `VKMTLLibrary`, `VKMTLFunction`, `VKMTLComputePipelineState`, `VKMTLSamplerState`,
-  `VKMTLComputeCommandEncoder`. Commands are recorded per command buffer and sent on commit; completions come back asynchronously and
+  `VKMTLBlitCommandEncoder`, `VKMTLRenderCommandEncoder`, `VKMTLRenderPipelineState`, `VKMTLDepthStencilState`,
+  `VKMTLSharedEvent` (also MTLEvent), `VKMTLFence`, `VKMTLHeap`, `VKMTLArgumentEncoder`, and for compute `VKMTLLibrary`,
+  `VKMTLFunction`, `VKMTLComputePipelineState`, `VKMTLSamplerState`, `VKMTLComputeCommandEncoder`. Commands are recorded per command buffer and sent on commit; completions come back asynchronously and
   run the handlers. Unimplemented selectors are logged (`vkmtl: unimplemented -[...]`) and answer 0/nil
   (`forwardInvocation:` with signatures from the Metal protocols).
 - **mtlvk** (`linux/mtlvk/`, Rust): one thread per metalhostd connection; object table (buffers, textures, queues,
@@ -64,9 +65,10 @@ Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfac
   - darlingserver: anonymous `MAP_SHARED` memory (Linux "/dev/zero (deleted)") is moved into a memfd when it is
     shared, like private memory, instead of being handed out as a snapshot. MTLSimDriver allocates every MTLBuffer
     (and getBytes destination) with `mmap(MAP_SHARED|MAP_ANON)`; with snapshots the GPU's results never reached the app.
-- **simshim**: `xpc_connection_enable_sim2host_4sim` is skipped for `com.apple.metal.simulator*` and
-  `com.apple.IOSurface.Remote` connections (it packs messages in the host's macOS XPC format for the Mac-side
-  service; our services are inside the simulator and its libxpc dropped them).
+- **simshim**: `xpc_connection_enable_sim2host_4sim` is skipped for `com.apple.metal.simulator*`,
+  `com.apple.IOSurface.Remote`, `com.apple.FileProvider.sim2host`, `com.apple.CoreSimulator.NearbyInteraction`,
+  `com.apple.modelmanager.simulator` and connections with no name yet (it packs messages in the host's macOS XPC format
+  for the Mac-side service; our services are inside the simulator and its libxpc dropped them).
 - **IOSurfaces** (stage 5): `iosurfaced` (host/iosurfaced) serves `com.apple.IOSurface.Remote`: surfaces are
   `mmap(MAP_SHARED|MAP_ANON)` memory that every process maps from the `MemoryObject` xpc_shmem (darlingserver moves
   it into a memfd). For a texture over a surface (message 13: MTLSimImplementation calls
@@ -123,7 +125,7 @@ report (`~/radv_dumps_*`); it slows every submission.
 Each device has a GPU setting, applied at its next start: `auto` (mtlvk's own pick among the Vulkan devices above
 metal2vulkan-runtime's floor: a discrete GPU, else an integrated one, else the first, a CPU device last), `cpu` (a
 software Vulkan device, lavapipe: no GPU at all, slow) or one GPU. Set it with `x86sim gpu [PHONE] set
-auto|cpu|NAME|ID`, MCP `sim_gpu`, or the launcher's Advanced > GPU; `x86sim gpu [PHONE] list` shows the host's GPUs
+auto|cpu|NAME|ID`, MCP `sim_gpu`, or the device page's GPU section in the hub; `x86sim gpu [PHONE] list` shows the host's GPUs
 and the one a running device renders on.
 
 - **Naming a GPU** (`linux/mtlvk/src/gpus.rs`): `mtlvk --list-gpus` prints every Vulkan device as JSON (index, name,
@@ -140,7 +142,7 @@ and the one a running device renders on.
   connection); a device switched to another GPU gets another mtlvk and never reuses or stops the one other devices
   still render through. mtlvk writes the device it chose next to its socket (`mtlvk<key>.gpu`), which is how a
   start finds a helper on the same GPU and how a running device's GPU is shown (`phones_list`'s `gpu_name`, the
-  launcher's cards and overview).
+  hub's device list and overview).
 - **Lifetime**: an mtlvk's users are counted by the resolved socket path in the environment of other devices'
   darlingservers and booting `x86sim-boot` processes; it is stopped only when none is left. Stopping a device starts
   no mtlvk.
@@ -189,7 +191,7 @@ rewritten at most once a second:
  "mirror_reason": "<the first reason a buffer was mirrored>" | null}
 ```
 
-The launcher's device overview and the web page read it to say whether a device's GPU buffers are shared or copied.
+The hub's device overview reads it to say whether a device's GPU buffers are shared or copied.
 In mtlvk's log a refusal reason is written in full the first time only; later ones are counted.
 
 ## Build and run
@@ -332,8 +334,7 @@ The device name, families and limits the app sees are the client's own (MTLSimDr
   with a new entry parameter, one per binding (two globals on one binding share it). From there they bind like
   ordinary arguments at the node's index. Tests: an ABI decode test and
   `tests::engine_arena::a_program_scope_buffer_binding_reads_its_bound_buffer`. MercuryPoster survey: 43/44. The
-  last one, `fluidity::fragmentShader`, needs framebuffer-fetch formats, which a pipeline supplies. Only translation
-  has been checked: no wallpaper has been rendered yet.
+  last one, `fluidity::fragmentShader`, needs framebuffer-fetch formats, which a pipeline supplies.
 
 ## Render path (stage 5)
 
@@ -395,7 +396,8 @@ unimplemented.
   *refusing* mode: it holds the service names but cancels every client connection, so MTLSimDriver reports no
   device and processes render in software. It probes for mtlvk every 10 s and exits when it is back, so that
   launchd's next instance serves again.
-- mtlvk dies during the boot: metalhostd exits, from the main queue (an `_exit` from the reader thread crashed
+- mtlvk dies during the boot: the boot's watch (`boot/mtlvk.rs` `watch`, `A64_MTLVK_WATCH=0` off) starts a new one
+  on the same socket. metalhostd exits, from the main queue (an `_exit` from the reader thread crashed
   darlingserver). Every Metal client is aborted by MTLSimDriver ("Connection to SimMetalHost ... was lost": Apple's
   behaviour on XPC interruption) and restarted by launchd in software. Tested: the home screen came back about 20 s
   later, without the wallpaper and the glass dock, and touch still worked. Processes stay in software until they
@@ -439,12 +441,14 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
 
 ## Next and known gaps
 
-- Heaps, `newSharedEventHandle` (message 17; not used by the paths tested so far), visibility results, indirect draws, tessellation, tile
-  and mesh pipelines (featureProfile 10001 has no tile shaders), `setVertexBuffer:...attributeStride:` (stride
-  ignored), several viewports/scissors (only the first), render pipeline reflection (nil) are not implemented.
+- Not implemented: tessellation, tile and mesh pipelines (featureProfile 10001 has no tile shaders),
+  `setVertexBuffer:...attributeStride:` (stride ignored), render pipeline reflection (nil).
+- Partly: heaps hand out ordinary buffers and textures (their sizes are bookkeeping; `useHeap` is only logged);
+  visibility results always answer "visible" (samples passed), which culls nothing. Indirect draws, viewport and
+  scissor arrays (up to 16) and `newSharedEventHandle` are implemented.
 - Private-storage buffers are host memory (shared) for now; Private textures are real device-local images.
 - One mtlvk thread per connection executes requests in order; replies to sync calls wait behind earlier async work.
-- Compute gaps: heaps (`useHeap` logged), argument encoders / `newArgumentEncoder*` (shaders reading GPU addresses
-  work; Apple's argument-encoder objects are not implemented), indirect dispatch, `setStageInRegion`, pipeline
+- Compute gaps: `useHeap` (logged), `setStageInRegionWithIndirectBuffer` (the encoder keeps its region), pipeline
   reflection (answered nil), binary archives, function pointers / visible function tables, private buffers live in
-  host memory. (A texture's `gpuResourceID` is the runtime's resource ID.)
+  host memory. Argument encoders write the shader's struct layout (GPU addresses, resource IDs); indirect dispatch
+  and `setStageInRegion` work. (A texture's `gpuResourceID` is the runtime's resource ID.)

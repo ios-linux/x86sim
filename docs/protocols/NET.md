@@ -3,7 +3,7 @@
 An app's network traffic, seen from inside its process: no proxy, no certificate, HTTPS in the clear. Guest side
 `host/simnet/simnet.m` (`libsimnet.dylib`) and `host/simshim/compat/simshim_net.c` (part of libsimshim); host side
 `tools/launcher/core/src/net.rs`, used by the MCP tools `net_capture`, `net_log`, `net_request`, `net_mock`
-(`bin/mcp_parts/net.rs`), `x86sim net` (`bin/ax_parts/net.rs`), the browser page and the launcher.
+(`bin/mcp_parts/net.rs`), `x86sim net` (`bin/ax_parts/net.rs`), and the hub.
 
 Everything goes through files in the device's data folder, `<device>/data/x86sim-net/` (the guest's
 `X86SIM_NET_DIR`, set by `mksimdevice`):
@@ -104,7 +104,7 @@ most every 300 ms), so rules apply to running apps with capture on.
 | `id` | `m<n>`, given by the host |
 | `url` | a part of the URL; with `*` / `?` a glob over the whole URL; `re:<pattern>` an `NSRegularExpression` |
 | `method` | absent or `*`: any |
-| `status`, `headers`, `body` / `body_b64` | an answer (a JSON value in `body` is sent as JSON; `Content-Type` and `Content-Length` are added when absent) |
+| `status`, `headers`, `body` / `body_b64` | an answer (a JSON value in `body` is sent as JSON; `Content-Type` is added when absent; `Content-Length` is always the body's length) |
 | `fail` | `offline` (-1009), `timeout` (-1001), `dns` (-1003), `refused` (-1004), `reset` (-1005): the `NSURLErrorDomain` error a device gives |
 | `latency_ms` | the answer (or failure) waits this long; alone, it delays the real request |
 

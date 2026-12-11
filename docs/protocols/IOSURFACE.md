@@ -5,7 +5,8 @@ the probe (the x86_64 one, since removed) (two processes, 14 checks). Answers to
 client's messages once simshim skips `xpc_connection_enable_sim2host_4sim` for this name, and `xpc_shmem_map` of the
 server's `MAP_SHARED|MAP_ANON` memory gives every process the same pages (darlingserver memfd).
 
-Sources:
+Sources (read from the iOS 26.5 x86_64 runtime, the path removed in 32c0e84f; offsets may differ in iOS 27's arm64
+slices; the disassembly files named below are not in the repository):
 - Client: sim runtime `IOSurface.framework/IOSurface` (x86_64 slice), disassembled (`/tmp/ios.s` was used; regenerate with llvm-objdump).
 - Server: macOS 26 host `IOSurface.framework` (in the dyld shared cache) contains `IOSurfaceRemoteServer` / `IOSurfaceRemoteRemoteClient` and `__IOSurfaceRemoteMethod*` handlers. Disassembly saved at
   `hostfw/macIOSurface/IOSurface.arm64e.dis` (made with `dyld_info -disassemble` on the Mac).
@@ -24,7 +25,7 @@ Confidence: **[C]** = read directly from disassembly on both sides. **[I]** = in
 - `IOSURFACE_REMOTE_EMULATED`
 
 In emulation mode, `IOSurfaceClientCreate_Emulated` does everything locally. It parses the properties, computes the layout itself (see section 4), allocates memory with `mach_vm_allocate` (or uses `kIOSurfaceClientAddress`), and keeps values in a local CFDictionary. Lock and unlock always succeed. Limits are filled locally (cacheline-1 alignment masks, 0x7fffffff maxima).
-**Limitations:** `IOSurfaceClientLookup_Emulated`, `LookupFromMachPort_Emulated` and `CreateMachPort_Emulated` all return 0/NULL. So there is no sharing across processes (`IOSurfaceCreateXPCObject` / `IOSurfaceLookupFromXPCObject` / mach ports all fail). This is enough for one process where QuartzCore software-renders into its own surfaces. Try `IOSURFACE_REMOTE_EMULATED=1` first. Write the server below only when backboardd/app sharing is needed.
+**Limitations:** `IOSurfaceClientLookup_Emulated`, `LookupFromMachPort_Emulated` and `CreateMachPort_Emulated` all return 0/NULL. So there is no sharing across processes (`IOSurfaceCreateXPCObject` / `IOSurfaceLookupFromXPCObject` / mach ports all fail). This is enough for one process where QuartzCore software-renders into its own surfaces. x86Sim sets `IOSURFACE_REMOTE_EMULATED` only with `X86SIM_IOSURFACE=0`; by default iosurfaced (section 6) serves every process.
 
 ---
 
@@ -38,7 +39,7 @@ xpc_connection_activate(conn);
 reply = xpc_connection_send_message_with_reply_sync(conn, { "Method": uint64 0 });  // Initialize
 ```
 - The name is `kIOSurfaceRemoteServiceName = "com.apple.IOSurface.Remote"`. The lookup goes through the normal bootstrap: flags are 0 and the service is not privileged. On a real sim, launchd_sim forwards names it doesn't know to the host. **For Darling: register this name in the bootstrap namespace that the sim processes see.**
-- `xpc_connection_enable_sim2host_4sim` only sets `conn->platform (offset 0xc0) = 2` (macOS). It does not pick a different bootstrap. The platform value goes to `_xpc_serializer_pack`, and `send_message_with_reply_sync` checks it **[C]**. What it changes on the wire is **[?]**. It probably tags or translates the message for a host-side peer. If the server is also a sim-runtime process linked with the same sim libxpc, it should decode these messages. Verify early by sending one message.
+- `xpc_connection_enable_sim2host_4sim` only sets `conn->platform (offset 0xc0) = 2` (macOS). It does not pick a different bootstrap. The platform value goes to `_xpc_serializer_pack`, and `send_message_with_reply_sync` checks it **[C]**. On the wire it packs messages in the host's macOS XPC format, which the simulator's own libxpc drops, so libsimshim skips the call for this name and iosurfaced (a sim-runtime process) decodes the messages.
 - Connection setup is one sync message, `Method=0`. If the reply is an XPC error, the connection is not stored and every later create fails. The client reads only `Limits` (data, it copies `min(len,0x28)` bytes into `_ioSurfaceLimits`). It also stores `xpc_connection_get_pid(conn)`.
 - Event handler **[C]**:
   - `XPC_ERROR_CONNECTION_INVALID` → prints "IOSurface not available" to stderr.
@@ -56,7 +57,7 @@ reply = xpc_connection_send_message_with_reply_sync(conn, { "Method": uint64 0 }
   - Methods 0..2 → handler is called directly.
   - Method 3 → remove this client's reference to SurfaceID. Error is 0 if the surface was found, else `0xE00002F0` (kIOReturnNotFound).
   - Other methods → look up the per-client surface by SurfaceID (`0xE00002F0` if not found). Call the handler, then **always add `"SurfaceState"`** (the 0x48-byte blob, section 3) to the reply. If the request had `"ExtraData"`, it is merged and an `"ExtraData"` value is echoed back (rarely used).
-  - Finally `reply["ErrorCode"] = (int64)kr` is always set, 0 on success. Then `xpc_connection_send_message(remote, reply)`.
+  - Finally `reply["ErrorCode"] = kr` is always set, 0 on success (its XPC type here is **[?]**: the client reads a uint64, see above, and iosurfaced writes one). Then `xpc_connection_send_message(remote, reply)`.
 - Client handling: if `ErrorCode != 0`, return that error and ignore the rest of the reply. Otherwise copy `SurfaceState` (`min(len,0x48)`) into its cached state and run the method's reply block. If there is no connection, the error is `0xE00002CD`.
 - Property dictionaries travel as `xpc_data` containing **IOKit binary serialization**: `IOCFSerialize(dict, kIOCFSerializeToBinary=1)`, the OSSerializeBinary format starting `0x000000D3`. They are decoded with `IOCFUnserializeBinary`. The server can call `IOCFSerialize`/`IOCFUnserializeBinary` from the sim's IOKit.framework, since the client uses them too.
 
@@ -197,9 +198,9 @@ assert alloc != 0 and alloc >= offset + (H-1)*bpr + ((W+ew-1)/ew)*bpe
 ```
 QuartzCore/CoreAnimation mostly passes explicit BytesPerRow/AllocSize/PixelFormat ('BGRA', bpe 4). For planar formats, compute plane offsets sequentially with align64. Plane formats are **[I]**, but the software renderer rarely uses them.
 
-## 6. Recommended minimal server
+## 6. The server (host/iosurfaced/iosurfaced.m)
 
-Run it as a sim-runtime process under Darling (so it uses the same libxpc/IOKit as the clients). Register the name `com.apple.IOSurface.Remote` via a launchd plist with MachServices, or with `xpc_connection_create_mach_service(name, q, XPC_CONNECTION_MACH_SERVICE_LISTENER)`.
+The plan it was built from, with what iosurfaced does where that differs. It runs as a sim-runtime process under Darling (so it uses the same libxpc/IOKit as the clients). Register the name `com.apple.IOSurface.Remote` via a launchd plist with MachServices, or with `xpc_connection_create_mach_service(name, q, XPC_CONNECTION_MACH_SERVICE_LISTENER)`.
 
 State:
 ```
@@ -213,18 +214,18 @@ Handler, on every message:
 - `reply = xpc_dictionary_create_reply(msg)`. Switch on `Method`. Always set `ErrorCode` (0 = OK). For methods ≥ 4, append `SurfaceState`. Then `xpc_connection_send_message(peer, reply)`.
 - **0**: reply `Limits` (see the suggested values above) and `ProtocolVersion=1`.
 - **2**:
-  - Create: `IOCFUnserializeBinary` the `PropertiesDictionary`. Compute the layout (section 5). Get page-aligned memory with `mach_vm_allocate(round_page(alloc))`, or map `ClientProvidedShmem`. `shmem = xpc_shmem_create(mem, round_page(alloc))`. Assign an ID (start at 1, never 0). Fill `st` (offset=0, seed=0, flags from props) and refs++. Reply `MemoryObject` + `SurfaceState`.
+  - Create: `IOCFUnserializeBinary` the `PropertiesDictionary`. Compute the layout (section 5). Get page-aligned memory with `mmap(MAP_SHARED|MAP_ANON)` (darlingserver moves it into a memfd when it is shared), or map `ClientProvidedShmem`. `shmem = xpc_shmem_create(mem, round_page(alloc))`. Assign an ID (start at 1, never 0). Fill `st` (offset=0, seed=0, flags from props) and refs++. Reply `MemoryObject` + `SurfaceState`.
   - Lookup: `byID[LookupID]`, or for `MachPort` copy the right (`xpc_dictionary_copy_mach_send`) and look it up in `byPort`. Our own receive right comes back under the same name. Deallocate the extra send ref. Then add a ref for this connection and reply with the same `MemoryObject` shmem and SurfaceState. Unknown surface → `0xE00002F0` with no MemoryObject.
-- **3**: refs--. Free when the total reaches 0 (also drop the port and the byPort entry). Reply ErrorCode (the client ignores it).
-- **4/5**: Lock is a no-op. On Unlock without ReadOnly (Options & 1 == 0), seed++. Reply SurfaceState. (Seed semantics are close enough for CA.)
+- **3**: refs--. Free once no connection references it and a port minted by 14 has no senders left (`MACH_NOTIFY_NO_SENDERS`; a surface handed over by port outlives its creator's release), then drop the port and the byPort entry. Reply ErrorCode (the client ignores it).
+- **4/5**: Lock without `kIOSurfaceLockAvoidSync` waits (up to 1 s) until no committed Metal command buffer that uses the surface is still running, as Apple's driver syncs; else it answers at once. On Unlock without ReadOnly (Options & 1 == 0), seed++. Reply SurfaceState. (Seed semantics are close enough for CA.)
 - **6**: reply `PlaneState` for PlaneIndex. For a non-planar surface at index 0, synthesize it from the surface fields.
 - **9/10/11/12/18**: keep `values` (CFDictionary). 9 merges the deserialized dict. 10 serializes with `IOCFSerialize(...,1)` into `PropertiesDictionary`. 18 returns `Buffer` = bytes of the CFData value and `BufferSize` (or 0xE00002BD if too small).
 - **14**: create a receive right (`mach_port_allocate`), insert a send right, store it in `byPort`, reply `xpc_dictionary_set_mach_send("MachPort", port)`.
-- **15/16/22/23**: adjust useCount. **17/24/25**: reply `IsInUse` = useCount>0. **13**: reply `OldState`=0 (kIOSurfacePurgeableNonVolatile). **8**: `NeedsBindAccelerator`=false. **21**: reply nothing (client uses defaults) **[?]**. **26**: `YCbCrMatrixIndex`=0. **1**: empty arrays. Anything else: return 0 or 0xE00002C7.
+- **15/16/22/23**: adjust useCount. **17/24/25**: reply `IsInUse` = useCount>0. **13**: reply `OldState`=0 (kIOSurfacePurgeableNonVolatile). **8**: `NeedsBindAccelerator`=false. **20/21**: 20 stores the bulk attributes, 21 answers the stored ones. **26**: `YCbCrMatrixIndex`=0. **1**: empty arrays. Anything else: return 0 or 0xE00002C7.
 - Never exit: clients `exit()` when they lose the connection.
 
 Open questions / risks:
-1. The wire effect of `sim2host` (platform=2) on the serializer **[?]**. Test that a sim-side listener decodes a message from a sim2host client.
+1. Answered: `sim2host` (platform=2) packs the host's macOS format; libsimshim skips it for this name (top of this file).
 2. SurfaceState +0x00 contents **[?]** (likely unused by the client; set it to 0). The meaning of Limits +0x18.
-3. Whether `xpc_shmem_map` works in Darling's libxpc/mach for memory crossing processes. With emulation mode this is not needed.
+3. Answered: `xpc_shmem_map` of the server's `MAP_SHARED|MAP_ANON` memory gives every process the same pages (top of this file).
 4. `__parsePlaneInfo` details are not reproduced here. Disassemble it at `_IOSurfaceClientCreate_Emulated` → `__parsePlaneInfo` in the client if planar formats are needed.

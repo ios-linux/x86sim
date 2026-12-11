@@ -39,7 +39,8 @@ small programs in this repo: some run **inside Darling** as simulator binaries (
                 mdnsresponder / simaudio / jetsam              -> the runtime's daemons and agents (backboardd, SpringBoard,
    systemd scope -> x86sim ctl boot inner -> darling shell        cfprefsd, lsd, runningboardd, ..., apps)
                                                                -> our jobs: metalhostd, iosurfaced, netconfig,
-                                                                  fpsim2host, openurl, fseventsd, nisimhost, mmhost
+                                                                  fpsim2host, openurl, fseventsd, nisimhost, mmhost,
+                                                                  indigohid, pairsimhost
                                                         every arm64 process: mldr -> arm64host -> libarm64jit.so (ELF)
                                                                              DYLD_INSERT libsimshim (host/simshim/arm64),
                                                                              libsimaudio; libsimax / libsimnet on demand
@@ -238,8 +239,9 @@ differs from iOS:
   Apple's simulator does. A 3840x2160 Apple TV has screen scale 2 (the device type's artwork scale factor: tvOS lays
   out 1920x1080 points, and MobileGestalt's `main-screen-scale` of 1 drew the UI into a quarter of the screen); the
   "(at 1080p)" models keep scale 1.
-- Not yet: pairing a watch with a phone (both devices' `ids_simd` must reach each other's Mach ports, which live in
-  different Darling containers).
+- **Pairing**: a watch pairs with an iPhone through `host/pairsimhost` (`x86sim ctl pairs`, core `pairs.rs`), which
+  carries ids_simd's messages between the two Darling containers over a Unix socket in the user's runtime directory
+  (`x86sim-pair/`); see [WORKAROUNDS.md](WORKAROUNDS.md). Pair changes apply at the next boot.
 
 ## simshim (host/simshim)
 
@@ -297,11 +299,12 @@ memory cap `X86SIM_MEM_MAX` of the boot's systemd scope.
 backboardd loads `SimFramebuffer.framework` from `SIMULATOR_FRAMEBUFFER_FRAMEWORK`. Ours (`host/simfb`) reports a
 built-in display named `LCD` (QuartzCore treats a main display with any other name as absent), gives CoreAnimation
 IOSurface swapchains and copies each completed present into a shared-memory ring
-([protocols/SIMFB.md](protocols/SIMFB.md)), written in the user's runtime directory (`/run/user/<uid>`, `SIMFB_RING`
-in `sim.env`; one ring per device, `x86sim-a64[-<name>]-simfb.ring`) and linked from `/dev/shm`. A device with several
-integrated screens (the iPhone Duo: the outer `LCD` and the inner `LCD-1`) gets one display per screen of its
-capabilities, each with its own ring, present queue and pacing. Every publish wakes Linux readers through a futex on
-the ring's seq word (ring version 2), so they sleep while the screen doesn't change. Linux readers: the hub
+([protocols/SIMFB.md](protocols/SIMFB.md)), written in the user's runtime directory (`$XDG_RUNTIME_DIR`, else
+`/run/user/<uid>`: core `rundir.rs`; `SIMFB_RING` in `sim.env`; one ring per device, `x86sim-a64[-<name>]-simfb.ring`)
+and linked from `/dev/shm`. A device with several integrated screens (the iPhone Duo: the outer `LCD` and the inner
+`LCD-1`) gets one display per screen of its capabilities, each with its own ring, present queue and pacing. Every
+publish wakes Linux readers through a futex on the ring's seq word (ring version 2; version 3 adds the readers'
+`want_ns`), so they sleep while the screen doesn't change. Linux readers: the hub
 (`x86sim serve`, `core/src/ring.rs`) and `x86sim ctl` on the same reader: `fb2png` (screenshots), `fpsmeter`,
 `framecheck` (boot waits), `fbring` (the measuring tools in tests/ read frames through it).
 
@@ -352,7 +355,7 @@ CoreAnimation's render server, the wallpaper and apps all use it (`X86SIM_METAL=
 `x86sim ctl boot` run by hand; `0` = software rendering).
 
 Each device has a GPU setting (auto, cpu, or one GPU by its Vulkan device UUID; `x86sim gpu`, MCP `sim_gpu`, the
-the hub's GPU fold), applied at its next start. There is one mtlvk per GPU in use, shared by the devices on
+hub's GPU fold), applied at its next start. There is one mtlvk per GPU in use, shared by the devices on
 that GPU. Details: [METAL.md](METAL.md).
 
 ## Cross-process surfaces: iosurfaced
@@ -411,7 +414,7 @@ The app's arm64 code runs translated, so no debugserver can see it. libarm64jit 
 (`gdbstub.cpp`) on `/run/user/<uid>/x86sim-dbg-<UDID>-<pid>.sock`, which the host's lldb attaches to, and a sampler
 (`prof.cpp`, `perf_event_open` per thread) started through the same request channel. Safari's pages and inspectable
 web views are reached through the runtime's own `webinspectord`, started on demand, whose debugger socket
-(`/run/user/<uid>/x86sim-rwi-<UDID>.sock`, where simshim binds its listener in place of the launchd socket) speaks
+(`x86sim-rwi-<UDID>.sock` next to the frame ring, where simshim binds its listener in place of the launchd socket) speaks
 Apple's Remote Web Inspector protocol (`core/src/rwi.rs`). All three are described in [DEBUGGING.md](DEBUGGING.md).
 
 ## Device types and models
@@ -431,7 +434,7 @@ The iPhone Duo is drawn in 3D from Apple's own model, Xcode DeviceHub's `V68.usd
 copies it from the user's Xcode.xip into `~/.local/share/x86sim/devicemodels` (`$X86SIM_DEVICEMODELS`).
 `core/src/devicemodel.rs` reads it with a pure Rust USD reader into one skinned mesh; the model's animation (1.5
 degrees a frame from flat to closed) gives the pose for a hinge angle. The hub's page draws it with WebGL2
-(`web/src/phone/legacy/duo3d.js`) with the two live screens as textures; `devicemodel.rs` keeps the reference hit
+(`web/js/duo3d.js`) with the two live screens as textures; `devicemodel.rs` keeps the reference hit
 test (`HitMesh::trace`) its tests check. Without the model the page shows the Duo's screens flat.
 
 ## The hub and its tools
@@ -500,14 +503,14 @@ JIT/AOT caches) are in `$X86SIM_SCRATCH`.
 
 | Flow | From | Channel | To |
 |---|---|---|---|
-| frames | backboardd (simfb) | ring in `/run/user/<uid>`, linked as `$SIMFB_RING_LINUX` | the hub, fb2png, framecheck |
+| frames | backboardd (simfb) | ring in the user's runtime directory, linked as `$SIMFB_RING_LINUX` | the hub, fb2png, framecheck |
 | input | the hub, simtouch | `<device>/data/simhid.sock` (text lines) | host/indigohid -> backboardd (Apple's SimulatorHID) |
 | Metal | every Metal client | XPC `com.apple.metal.simulator[.<proc>]` | metalhostd |
 | Metal | metalhostd (vkmtl) | Unix socket `mtlvk<key>.sock` (state dir, or a shared one) + memfds | mtlvk (Vulkan) |
 | screen as text | libsimax in each UIKit process | a Unix socket per process ([SIMAX.md](protocols/SIMAX.md)) | launcher core (ax.rs): MCP, CLI |
 | network capture | libsimnet, libsimshim in the app | files in `<device>/data/x86sim-net/` | launcher core (net.rs) |
 | debugger, profiler | lldb, `x86sim profile` | `/run/user/<uid>/x86sim-dbg-<UDID>-<pid>.sock` | libarm64jit (gdbstub.cpp, prof.cpp) |
-| web inspection | launcher core (rwi.rs) | `/run/user/<uid>/x86sim-rwi-<UDID>.sock` | the runtime's webinspectord |
+| web inspection | launcher core (rwi.rs) | `x86sim-rwi-<UDID>.sock` next to the frame ring | the runtime's webinspectord |
 | IOSurface | IOSurface.framework | XPC `com.apple.IOSurface.Remote` + xpc_shmem | iosurfaced |
 | DNS | libsystem_dnssd | `/var/run/mDNSResponder` -> the boot's `mDNSResponder` socket | x86sim ctl mdnsresponder |
 | network state | mksimdevice (boot) | plist -> netconfig -> host-configd | configd_sim (SimulatorSupport) |

@@ -26,9 +26,10 @@ Devices
                        (jc-<build>, its files in shared caches, download log; shared data stays). Sizes and the devices
                        on it are shown first; a running device blocks it (--stop stops those devices first)
   logs [label]         list the device's job logs, or tail one (<device>/data/var/log/<label>.log)
-  logs BUNDLEID [--follow] [--relaunch] [--lines N]
+  logs BUNDLEID [--follow] [--relaunch] [--lines N] [--translator N] [--grep T]
                        an app's os_log and the crash report of its last run, symbolicated;
-                       --relaunch restarts it with its os_log recorded and follows it
+                       --relaunch restarts it with its os_log recorded and follows it; --translator: the last N lines
+                       (default 20, 0: none) of the translator's log of its newest run, --grep only those with T
   erase | clone NEWNAME
                        the device back to new (simctl erase) / a copy as a new device (simctl clone); the device must be off
   ui [appearance|content_size|increase_contrast|reduce_transparency|reduce_motion] [VALUE]

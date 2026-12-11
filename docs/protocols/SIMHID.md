@@ -68,8 +68,8 @@ SimulatorHID registers once, at backboardd's start: the glue parks its port in a
 ```
 Socket: $SIMHID_SOCKET (default <SIMULATOR_SHARED_RESOURCES_DIRECTORY>/simhid.sock), stream, any number of
 clients, one text command per line. A path too long for sun_path (104 bytes, Darling's /Volumes/SystemRoot included)
-is a symlink to /run/user/<uid>/x86sim-simhid-<SIMULATOR_UDID>.sock (next to the frame ring); clients resolve it
-before connecting (Linux's own limit is 108):
+is a symlink to <ring dir>/x86sim-simhid-<SIMULATOR_UDID>.sock (the frame ring's folder, else /run/user/<uid>);
+clients resolve it before connecting (Linux's own limit is 108):
   ping                           readiness probe, answered at once with one line: "pong hid=1" once Apple's
                                  SimulatorHID (in backboardd) has registered its port and the touch settle time has
                                  passed, "pong hid=0" before. The boot watch, phones_list and the pool use it (core
@@ -91,12 +91,13 @@ any client's message.
   fold | unfold                  (open), moved there over <ms> (default 600) in 100 Hz reports; fold / unfold = hinge
                                  0 / 180. CoreMotion reads it from the hinge service (vendor page 0xff0c, usage 0x21)
                                  and SpringBoard's device pose picks the outer or inner display
+  hingestream <ms>               how often a part-open hinge's angle is reported again (default 100; 0 = off)
   key down|up <usage> [page]     keyboard usage (page 7), e.g. 4 = 'a', 0x28 = return; another page's key on the
                                  keyboard service: key down 0x1ae 0x0c = the on-screen keyboard key (Consumer AL Keyboard
                                  Layout), Apple's Toggle Software Keyboard (UIKit flips its minimized keyboard while a
                                  hardware keyboard is connected; Consumer 0xb8 Eject did the same in Apple's simulator)
-  hwkb connect|disconnect        Connect Hardware Keyboard, as CoreSimulator's -[SimDevice setHardwareKeyboardEnabled:
-                                 keyboardType:error:]: CoreSimulatorBridge calls GraphicsServices'
+  hwkb connect|disconnect|on|off Connect Hardware Keyboard (on / off: the same), as CoreSimulator's -[SimDevice
+                                 setHardwareKeyboardEnabled:keyboardType:error:]: CoreSimulatorBridge calls GraphicsServices'
                                  GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType, i.e. the state of the darwin
                                  notification GSEventHardwareKeyboardAttached (bit 0 attached, country << 8, type << 16)
                                  + a post (Apple's iOS 27.2 simulator: 1 at boot, 0 after a disconnect). Disconnected,
@@ -162,6 +163,12 @@ any client's message.
                                  SimulatorCoreDevicePlugin; SpringBoard presents it when locked and in landscape. Its
                                  blurred widget backdrop comes from PosterBoard (posterboardservices, a non-launching
                                  endpoint: only while PosterBoard runs), i.e. with the "wallpaper" feature
+  tap <x> <y> | hover <x> <y> | pinch down|up|move <x> <y>
+                                 Vision Pro: look at a display point (normalized, as a touch) and pinch there: tap =
+                                 a look with a short pinch, hover = a look only
+  gaze <ox> <oy> <oz> <dx> <dy> <dz> [hands pinchL pinchR phaseL phaseR]
+                                 Vision Pro: a gaze ray and the hands' pinch state as given
+  raw <hex>                      a message's bytes from offset 0x18, sent as they are (debugging: tests/indigo)
   gesture doubletap|wristflick|<n>
                                  Apple Watch hand gestures: IndigoHIDMessageForWatchGesture (Apple's watchOS
                                  SimulatorHID hands it to WatchGestures' -[WAGSimulatorServerInterface handleGestureType:];

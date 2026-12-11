@@ -139,7 +139,7 @@ it and check the result.
 - **The screen as text.** One call returns every element on screen with a stable reference. The agent taps, types
   and scrolls by reference and gets the next screen back, so it doesn't need a screenshot for every step. Text
   drawn as pixels, in games for example, is read by OCR.
-- **More than 100 tools over MCP.** Build, install, launch, read logs and crashes, run tests, debug, profile,
+- **More than 120 tools over MCP.** Build, install, launch, read logs and crashes, run tests, debug, profile,
   inspect the network and the web view, audit accessibility, set location, send a push.
 - **Devices on demand.** A pool keeps devices booted. An agent takes one, uses it and hands it back clean, so
   several agents and CI jobs can work in parallel.
@@ -159,7 +159,8 @@ Agents that work from a shell can use the skill file in [skills/x86sim/SKILL.md]
 
 | | |
 |---|---|
-| **OS** | x86-64 Linux with glibc 2.39 or newer: Ubuntu 24.04+, Debian 13, Fedora 39+, Arch and derivatives, NixOS (with `appimage-run`, see [NixOS and containers](docs/USAGE.md#nixos-and-containers)); also in podman / docker containers |
+| **OS** | x86-64 Linux with glibc 2.39 or newer: Ubuntu 24.04+, Debian 13, Fedora 40+, Arch and derivatives, NixOS (with `appimage-run`, see [NixOS and containers](docs/USAGE.md#nixos-and-containers)); also in podman / docker containers |
+| **Windows** | Through WSL 2: devices render on the CPU, and the hub opens in a Windows browser (see [Windows](docs/USAGE.md#windows-wsl-2)) |
 | **Kernel** | Linux 6.11 or newer recommended (older kernels run, slower; Ubuntu 24.04: `linux-generic-hwe-24.04`) |
 | **CPU** | x86-64 with SSE4.1, POPCNT and CX16 (any PC from the last decade) |
 | **GPU** | A Vulkan GPU and driver: NVIDIA (proprietary driver), AMD or Intel (Mesa). Optional: without one, or if you prefer, devices draw on the CPU |
@@ -211,8 +212,9 @@ x86Sim is young. The simulators boot, stock and third-party apps run, and the to
 - **Some of Instruments is missing**: there is a CPU profiler, but no Allocations or Leaks, no memory graph and
   no view debugger.
 - **Hardware the simulator doesn't have**: no camera, accelerometer, Apple Pencil, external displays or CarPlay.
-  An Apple Watch can't be paired with an iPhone.
-- **Sound** plays in the browser view; on the desktop it is opt-in (`X86SIM_AUDIO=1`).
+- **Pairing an Apple Watch** with an iPhone (`x86sim pair`) applies when both devices restart, not at once.
+- **Sound** plays in the hub, in its app window or a browser tab, once you turn it on. Playing it through PipeWire on
+  Linux as well is opt-in (`X86SIM_AUDIO=1`).
 - **Apple Intelligence** (FoundationModels) needs a Mac to answer, as it does in Apple's own simulator.
 
 [PARITY.md](docs/PARITY.md) compares every area with Apple's Simulator, gaps included, and says how each was
@@ -235,6 +237,8 @@ checked.
 ## Building from source
 
 ```sh
+git lfs install                                  # Darling's ICU keeps its data in Git LFS
+git config --global url.https://github.com/.insteadOf git@github.com:   # only without an SSH key on GitHub
 git clone --recursive https://github.com/x86sim/x86sim.git
 cd x86sim
 cp x86sim.env.example x86sim.env

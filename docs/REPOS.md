@@ -5,7 +5,7 @@ code; Darling, dynarmic and metal2vulkan are git submodules under `external/`. O
 **public GitHub forks** in the organization (`darlinghq/*`, `azahar-emu/dynarmic`, `steelbrain/metal2vulkan`, ...);
 every other submodule is fetched straight from its upstream. Our work is on branch **`x86sim`**; the upstream default
 branch (`main`/`master`) is mirrored unchanged. In the local checkouts, `origin` =
-the x86sim fork (SSH), `upstream` = the original repo.
+the x86sim fork (SSH for the ones in the first part of the table, HTTPS for the second), `upstream` = the original repo.
 
 | Local path | Repo | Upstream | Upstream base commit |
 |---|---|---|---|
@@ -23,6 +23,21 @@ the x86sim fork (SSH), `upstream` = the original repo.
 | `external/darling/src/external/sqlite` | git@github.com:x86sim/darling-sqlite.git | darlinghq/darling-sqlite (`master`) | `3472e256` |
 | `external/metal2vulkan` | git@github.com:x86sim/metal2vulkan.git | steelbrain/metal2vulkan (`master`) | `f6a96b7d` |
 | `external/dynarmic` | git@github.com:x86sim/dynarmic.git | azahar-emu/dynarmic | - |
+| `external/darling/src/external/foundation` | https://github.com/x86sim/darling-foundation.git | darlinghq/darling-foundation (`master`) | - |
+| `external/darling/src/external/corefoundation` | https://github.com/x86sim/darling-corefoundation.git | darlinghq/darling-corefoundation (`master`) | - |
+| `external/darling/src/external/swift` | https://github.com/x86sim/darling-swift.git | darlinghq/darling-swift (`master`) | - |
+| `external/darling/src/external/libxpc` | https://github.com/x86sim/darling-libxpc.git | darlinghq/darling-libxpc (`master`) | - |
+| `external/darling/src/external/xcbuild` | https://github.com/x86sim/xcbuild.git | darlinghq/xcbuild (`master`) | - |
+| `external/darling/src/external/nghttp2` | https://github.com/x86sim/darling-nghttp2.git | darlinghq/darling-nghttp2 (`master`) | - |
+| `external/darling/src/external/metal` | https://github.com/x86sim/darling-metal.git | darlinghq/darling-metal (`main`) | - |
+| `external/darling/src/external/cocotron` | https://github.com/x86sim/darling-cocotron.git | darlinghq/darling-cocotron (`master`) | - |
+| `external/darling/src/external/dynarmic` | https://github.com/x86sim/dynarmic.git (`darling`) | darlinghq/dynarmic | - |
+
+The second part of the table is darling's submodules that use one of our forks by HTTPS. darling-foundation,
+darling-corefoundation and darling-swift carry code changes of ours; darling-libxpc, xcbuild, darling-nghttp2 and
+darling-metal only change their own `.gitmodules` (their submodules point at the upstreams); darling-cocotron's `x86sim`
+branch holds only merges of upstream (the same tree as upstream `master`), but darling pins one of those merge
+commits, which only the fork has. darling's `src/external/dynarmic` is not built (see *Upstream sync 2026-12-11*).
 
 metal2vulkan is dual-licensed GPL-2.0-or-later OR LGPL-3.0-or-later; LICENSE files are kept.
 
@@ -30,10 +45,10 @@ The dev toolchain (`x86sim dev`, core `dev/` and `tools/dev/`) derives from josh
 `tools/dev/LICENSE`) and is not a submodule: `tools/dev/UPSTREAM.toml` records the upstream commit it matches and where
 each upstream path lives here. Upstream is compared by hand; no job or `repos` command follows it.
 
-In the top-level darling `.gitmodules` (branch `x86sim`) the submodules we modify (above) point at their `x86sim`
-forks by SSH; every other one points at its upstream by HTTPS (`https://github.com/darlinghq/<name>.git`, or wherever
-the upstream lives), never by a relative URL: `../<name>.git` resolves against our fork's origin, i.e. the x86sim
-organization. The same holds for the submodules of our forks (dynarmic's, xcbuild's, darling-metal's, ...). To change
+In the top-level darling `.gitmodules` (branch `x86sim`) the submodules in the first part of the table point at
+their `x86sim` forks by SSH and those in the second part by HTTPS; every other one points at its upstream by HTTPS
+(`https://github.com/darlinghq/<name>.git`, or wherever the upstream lives), never by a relative URL: `../<name>.git`
+resolves against our fork's origin, i.e. the x86sim organization. The same holds for the submodules of our forks (dynarmic's, xcbuild's, darling-metal's, ...). To change
 a submodule that is not forked yet: fork it into the organization, give it an `x86sim` branch and point the URL at the
 fork by SSH. Push a modified submodule's `x86sim` branch before the parents that point at it (innermost first:
 e.g. darling-xnu, then darling, then this repo); `git push --recurse-submodules=check` refuses otherwise.
@@ -97,7 +112,7 @@ this repo the commits it pins.
 git clone git@github.com:x86sim/x86sim.git && cd x86sim
 make submodules     # external/darling (recursive, x86sim branches), external/dynarmic and external/metal2vulkan
 # our Darling submodules are checked out detached at the x86sim commits; to work on them:
-for d in xnu darlingserver libkqueue iokitd libplatform libpthread dyld libunwind objc4; do
+for d in xnu darlingserver libkqueue iokitd libplatform libpthread dyld libunwind objc4 sqlite; do
   git -C external/darling/src/external/$d checkout x86sim
 done
 git -C external/darling checkout x86sim; git -C external/metal2vulkan checkout x86sim
@@ -109,7 +124,7 @@ git -C external/darling checkout x86sim; git -C external/metal2vulkan checkout x
 2. In `external/darling`: `git add src/external/<name> && git commit && git push origin x86sim`.
 3. In this repo: `git add external/darling` (or `external/metal2vulkan`), commit, push `main`.
 
-After `.gitmodules` changes in an existing checkout run `git submodule sync`.
+After `.gitmodules` changes in an existing checkout run `git submodule sync --recursive`.
 
 ## Pulling upstream into x86sim
 

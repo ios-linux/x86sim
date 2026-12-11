@@ -29,11 +29,12 @@ injected into Apple's simulator to compare timings).
 
 ## Endpoints
 
-Each application listens on a Unix socket next to the phone's frame ring:
+Each application listens on a Unix socket next to the phone's frame ring (the folder of `SIMFB_RING`, the user's
+runtime directory: core `rundir.rs`; else `/run/user/<uid>`; `X86SIM_AX_DIR` overrides):
 
 ```
-/run/user/<uid>/x86sim-ax-<SIMULATOR_UDID>-<pid>.sock     (in Darling: /Volumes/SystemRoot/run/user/...)
-/run/user/<uid>/x86sim-ax-<SIMULATOR_UDID>-<pid>.fg       exists while the process is on screen
+<ring dir>/x86sim-ax-<SIMULATOR_UDID>-<pid>.sock     (in Darling: /Volumes/SystemRoot/<ring dir>)
+<ring dir>/x86sim-ax-<SIMULATOR_UDID>-<pid>.fg       exists while the process is on screen
 ```
 
 `.fg` is created when the app enters the foreground or becomes active, and removed when it enters the background
@@ -187,8 +188,8 @@ frame's walk also reports its `<iframe>` elements: URL, content box (border and 
 are shown. A child frame is matched to its `<iframe>` by URL, else in document order, and its elements are moved by
 the content box and clipped to it. Elements of a hidden iframe, or of one that cannot be placed, are left out.
 
-Web content gets about 80% of the request's `timeout`. Frames that have not answered by then are left out and
-counted in `web_pending`, so a busy WebContent process does not cost the whole snapshot.
+Web content gets 80% of the request's `timeout` less 0.2 s, between 0.3 and 3 s. Frames that have not answered by
+then are left out and counted in `web_pending`, so a busy WebContent process does not cost the whole snapshot.
 
 ## Engines
 
@@ -283,7 +284,7 @@ any app. Engines without exported reflection (Unreal, Godot, cocos2d) have no re
 
 `tree` also lists the views on screen that render without UIKit's views (`simax_pixels.m`): a view whose layer is a
 `CAMetalLayer` or `CAEAGLLayer`, or one as a sublayer covering it (MTKView, GLKView, game engines such as Unity's or Godot's, Flutter), an `SKView` or an `SCNView`,
-covering at least 1/16 of its window. They are noted while the walk passes them, also when they set
+covering at least 1/16 of the screen. They are noted while the walk passes them, also when they set
 `accessibilityElementsHidden` (a game hiding nothing but saying so). Each has `frame` (screen points, clipped to the
 window), `class`, `kind` (`metal`, `opengl`, `spritekit`, `scenekit`), `win` and `oid`; at most 16. The DOM walk gives a
 `<canvas>` the role `canvas`.
