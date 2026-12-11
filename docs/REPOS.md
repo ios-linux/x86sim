@@ -1,10 +1,10 @@
 # x86Sim repositories
 
 Everything lives in the GitHub organization **`x86sim`**. This repo (`x86sim/x86sim`, public) holds our own
-code; Darling, dynarmic and metal2vulkan are git submodules under `external/`. The submodule repos
-are **public GitHub forks** of their upstreams (`darlinghq/*`, `azahar-emu/dynarmic`, `steelbrain/metal2vulkan`). Our
-work is on branch
-**`x86sim`**; the upstream default branch (`main`/`master`) is mirrored unchanged. In the local checkouts, `origin` =
+code; Darling, dynarmic and metal2vulkan are git submodules under `external/`. Only the repos we change are
+**public GitHub forks** in the organization (`darlinghq/*`, `azahar-emu/dynarmic`, `steelbrain/metal2vulkan`, ...);
+every other submodule is fetched straight from its upstream. Our work is on branch **`x86sim`**; the upstream default
+branch (`main`/`master`) is mirrored unchanged. In the local checkouts, `origin` =
 the x86sim fork (SSH), `upstream` = the original repo.
 
 | Local path | Repo | Upstream | Upstream base commit |
@@ -30,10 +30,19 @@ The dev toolchain (`x86sim dev`, core `dev/` and `tools/dev/`) derives from josh
 `tools/dev/LICENSE`) and is not a submodule: `tools/dev/UPSTREAM.toml` records the upstream commit it matches and where
 each upstream path lives here. Upstream is compared by hand; no job or `repos` command follows it.
 
-In the top-level darling `.gitmodules` (branch `x86sim`) every submodule points at an `x86sim` fork: the ones we
-modify (above) by SSH, the rest by HTTPS (`https://github.com/x86sim/darling-<name>.git`, unmodified forks of
-darlinghq's). Push a modified submodule's `x86sim` branch before the parents that point at it (innermost first:
+In the top-level darling `.gitmodules` (branch `x86sim`) the submodules we modify (above) point at their `x86sim`
+forks by SSH; every other one points at its upstream by HTTPS (`https://github.com/darlinghq/<name>.git`, or wherever
+the upstream lives), never by a relative URL: `../<name>.git` resolves against our fork's origin, i.e. the x86sim
+organization. The same holds for the submodules of our forks (dynarmic's, xcbuild's, darling-metal's, ...). To change
+a submodule that is not forked yet: fork it into the organization, give it an `x86sim` branch and point the URL at the
+fork by SSH. Push a modified submodule's `x86sim` branch before the parents that point at it (innermost first:
 e.g. darling-xnu, then darling, then this repo); `git push --recurse-submodules=check` refuses otherwise.
+
+Forks kept without an `x86sim` branch, because something outside this repo uses them: `xtool` (our
+`omarchy-platforms` branch, pinned in `tools/dev/pins.toml`), `darwin-tools-linux-llvm` (our `v*-x86sim.*` toolset
+releases, which that xtool branch downloads) with its `llvm-project`, and dynarmic's submodules (`biscuit`, `Catch2`,
+`fmt`, `mcl`, `oaknut`, `robin-map`, `xbyak`, `zycore-c`, `zydis`): darlinghq/dynarmic is a fork of ours and its
+`.gitmodules` still names those x86sim copies, so upstream Darling's recursive clone needs them.
 
 ## Commits on `x86sim`
 
@@ -114,7 +123,8 @@ git push origin x86sim
 git push origin upstream/<main|master>:refs/heads/<main|master>   # keep the mirror branch current
 ```
 For the top-level darling, after merging upstream re-check `.gitmodules` (new upstream submodules
-come in with relative URLs and must be made absolute) and our submodule pointers.
+come in with relative URLs and must be made absolute, to the upstream: `https://github.com/darlinghq/<name>.git`)
+and our submodule pointers.
 
 Merge, don't rebase, once `x86sim` is pushed: this repo's history pins submodule commits by SHA, and a rebased
 `x86sim` leaves them unreachable (`repos.sh upstream-sync --apply` rebases; use its dry run for the report only).
@@ -173,11 +183,19 @@ Points to know:
   `lfs.url = https://git-lfs.darlinghq.org/lubos/darling-icu`, so GitHub's LFS endpoint never has the objects. A
   checkout needs the LFS filter (`git lfs install` before `git submodule update`, as build.yml does); without it the
   file is a 132-byte pointer and Darling's build fails unpacking it ("File format not recognized").
-- New upstream submodules point at new x86sim forks (Chess, iterm, moira, multiversal, OpenSwiftUI,
+- New upstream submodules point at their upstreams (Chess, iterm, moira, multiversal, OpenSwiftUI,
   OpenAttributeGraph, OpenRenderBox, OpenObservation, OpenCoreGraphics, swift-log, swift-runtime-headers). darling's
   `src/external/dynarmic` (not built: `WITH_DYNARMIC` is off) pins darlinghq/dynarmic's d81542f3, our dynarmic plus
   three commits that route LSE atomics through a compare-exchange callback; it is on x86sim/dynarmic's `darling`
   branch, not merged into `x86sim` (arm64jit's code generation and JIT cache would change with it).
+
+### Unmodified forks removed 2026-12-12
+
+The 164 forks that held no change of ours (mirror branches only) were deleted, and every submodule that used one,
+in darling and in darling-corefoundation, darling-libxpc, darling-metal, darling-nghttp2, xcbuild and dynarmic, points
+at its upstream. No upstream pin moved (those six moved only to their `.gitmodules` commits); each is reachable from its upstream's branches or tags (checked, and a fresh
+recursive `git submodule update --init` of darling ran clean). In an existing checkout run
+`git submodule sync --recursive` once. Checkouts of older x86Sim commits still name the deleted copies.
 
 Pushing needs SSH: the gh OAuth token lacks the `workflow` scope, so HTTPS pushes of upstream
 history containing `.github/workflows` are rejected.

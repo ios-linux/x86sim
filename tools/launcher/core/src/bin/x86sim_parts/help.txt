@@ -316,7 +316,7 @@ Tools
 Build
   build [target]       make [target] in the repo root (mtlvk, darling, ...; see `make help`)
 
-Repos (every submodule is a fork in the x86sim GitHub org)
+Repos (the submodules we change are forks in the x86sim GitHub org)
   repos [status]       dirty / unpushed submodules
   repos commit -m MSG [--dry-run]
                        commit tracked changes in every dirty submodule (deepest first), push each, then commit

@@ -1,5 +1,6 @@
 #!/bin/bash
-# repos.sh: work across x86Sim's submodules (every one is a fork in the x86sim GitHub org).
+# repos.sh: work across x86Sim's submodules (the ones we change are forks in the x86sim GitHub org; the rest come
+# straight from their upstreams and are skipped by upstream-sync).
 #   repos status                     dirty / unpushed submodules, with their branch
 #   repos commit -m MSG [--dry-run]  commit tracked changes in every dirty submodule (deepest first) with MSG, push
 #                                    each to its branch, then commit and push the bumped pointers in x86sim
@@ -89,6 +90,8 @@ cmd_sync() {
 	while read -r p; do
 		if [ ${#only[@]} -gt 0 ]; then printf '%s\n' "${only[@]}" | grep -qxF "$p" || continue; fi
 		url=$(git -C "$p" remote get-url origin) || continue
+		# not an x86sim fork: an upstream repo used unchanged (the pinned commit is darling's choice)
+		case $url in *github.com[:/]x86sim/*) ;; *) continue ;; esac
 		name=$(basename "$url" .git)
 		parent=$(gh api "repos/x86sim/$name" --jq '.parent.full_name // empty' 2>/dev/null)
 		[ -n "$parent" ] || { echo "$p: x86sim/$name has no GitHub parent; skipped"; continue; }
