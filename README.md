@@ -246,7 +246,8 @@ Everything builds on Linux. [DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the dep
 ## License and credits
 
 x86Sim is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE). Bundled components
-keep their own licenses; see [NOTICE](NOTICE).
+keep their own licenses; see [NOTICE](NOTICE). Using the x86Sim name, wrapping it, and crediting it in your own
+project: [TRADEMARKS.md](TRADEMARKS.md).
 
 x86Sim builds on:
 
