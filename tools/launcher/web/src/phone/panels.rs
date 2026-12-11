@@ -24,8 +24,8 @@ fn detail_ctx() -> Signal<Value> {
 fn Field(#[props(into)] label: String, #[props(default, into)] tip: String, #[props(default, into)] for_id: String, children: Element) -> Element {
     rsx! {
         div { class: "flex flex-col gap-1.5",
-            Tip { text: tip, class: "self-start text-xs font-medium muted",
-                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", "{label}" } }
+            Tip { text: tip, class: "self-start text-xs font-medium text-zinc-700 dark:text-zinc-300",
+                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", class: "cursor-pointer", "{label}" } }
             }
             {children}
         }
@@ -33,8 +33,15 @@ fn Field(#[props(into)] label: String, #[props(default, into)] tip: String, #[pr
 }
 
 #[component]
-fn SwRow(#[props(into)] label: String, #[props(default, into)] tip: String, children: Element) -> Element {
-    rsx! { div { class: "flex items-center gap-2", Tip { text: tip, class: "flex-1 text-sm", "{label}" } {children} } }
+fn SwRow(#[props(into)] label: String, #[props(default, into)] tip: String, #[props(default, into)] for_id: String, children: Element) -> Element {
+    rsx! {
+        div { class: "flex items-center justify-between gap-2 py-0.5",
+            Tip { text: tip, class: "min-w-0 flex-1 text-sm",
+                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", class: "cursor-pointer", "{label}" } }
+            }
+            {children}
+        }
+    }
 }
 
 #[component]
@@ -299,11 +306,12 @@ fn Features() -> Element {
                             let tip = [what, if lose.is_empty() { String::new() } else { format!("Off: {lose}") }, if tech.is_empty() { String::new() } else { format!("\n{tech}") }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
                             let fid = x["id"].as_str().unwrap_or("").to_string();
                             let cost = x["cost_mb"].as_f64().unwrap_or(0.0);
+                            let sw_id = format!("feat-{fid}");
                             rsx! {
                                 div { key: "{fid}", class: "flex items-center gap-2 py-0.5",
-                                    Tip { text: tip, class: "flex-1 truncate text-sm", "{x[\"title\"].as_str().unwrap_or(\"\")}" }
+                                    Tip { text: tip, class: "min-w-0 flex-1 truncate text-sm", label { r#for: "{sw_id}", class: "cursor-pointer", "{x[\"title\"].as_str().unwrap_or(\"\")}" } }
                                     if cost > 0.0 { span { class: "text-xs muted tabular-nums", "{cost} MB" } }
-                                    Switch { checked: x["enabled"] == true, label: x["title"].as_str().unwrap_or("").to_string(), onchange: move |on: bool| set(json!({"id": fid.clone(), "on": on})) }
+                                    Switch { id: sw_id, checked: x["enabled"] == true, onchange: move |on: bool| set(json!({"id": fid.clone(), "on": on})) }
                                 }
                             }
                         }
@@ -330,8 +338,8 @@ fn Gpu() -> Element {
     rsx! {
         Fold { id: "gpu", title: "GPU", summary: gv["label"].as_str().unwrap_or("").to_string(),
             if gv.is_null() { Busy { text: "Reading…" } } else {
-                Field { label: "GPU", tip: "MTLVK_DEVICE_ID: the GPU Metal runs on; devices on the same GPU share one helper · Applies at next start",
-                    Tip { text: "Auto: a discrete GPU first · CPU: no GPU, slow", class: "block", Pick { items, value: cur.clone(), disabled: gv["metal"] != true, label: "GPU", class: "w-full", onchange: set } }
+                Field { label: "GPU", for_id: "gpu-pick", tip: "MTLVK_DEVICE_ID: the GPU Metal runs on; devices on the same GPU share one helper · Applies at next start",
+                    Tip { text: "Auto: a discrete GPU first · CPU: no GPU, slow", class: "block", Pick { id: "gpu-pick", items, value: cur.clone(), disabled: gv["metal"] != true, label: "GPU", class: "w-full", onchange: set } }
                 }
                 if let Some(r) = gv["renders_on"].as_str() { KV { k: "Now", v: r.to_string() } }
                 if gv["needs_restart"] == true && gv["running"] == true { RestartBanner {} }
@@ -1010,11 +1018,11 @@ fn Simulate() -> Element {
                     div { class: "overflow-x-auto", Seg { items: seg_items(&SIZES), value: size.clone(), disabled: !idle, label: "Text size", onchange: move |c: String| { let l = SIZES.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or(""); set(json!({"content_size": c}), format!("Text size {l}")) } } }
                     if !SIZES.iter().any(|x| x.0 == size) && size.starts_with("accessibility") { span { class: "text-xs muted", "Now {size}" } }
                 }
-                SwRow { label: "Increase Contrast", tip: "Settings › Accessibility › Display & Text Size", Switch { checked: sv["increase_contrast"] == true, disabled: !idle, label: "Increase Contrast", onchange: move |on: bool| set(json!({"increase_contrast": on}), format!("Increase Contrast {}", if on { "on" } else { "off" })) } }
+                SwRow { label: "Increase Contrast", for_id: "sim-contrast", tip: "Settings › Accessibility › Display & Text Size", Switch { id: "sim-contrast", checked: sv["increase_contrast"] == true, disabled: !idle, onchange: move |on: bool| set(json!({"increase_contrast": on}), format!("Increase Contrast {}", if on { "on" } else { "off" })) } }
                 Field { label: "Fidelity", tip: "Fast: 2x scale, Reduce Transparency and Motion on. High: the model's own scale and every effect. Scale changes at next start",
                     Seg { items: seg_items(&[("fast", "Fast"), ("high", "High")]), value: sv["fidelity"].as_str().unwrap_or("").to_string(), disabled: !idle, label: "Fidelity", onchange: move |f: String| set(json!({"fidelity": f}), format!("Fidelity {f} (the scale at the next start)")) }
                 }
-                SwRow { label: "Connect Hardware Keyboard", tip: "Off: the on-screen keyboard shows on every text field", Switch { checked: sv["hw_keyboard"] == true, disabled: !idle, label: "Connect Hardware Keyboard", onchange: move |on: bool| set(json!({"hw_keyboard": on}), format!("Hardware keyboard {}", if on { "connected" } else { "disconnected" })) } }
+                SwRow { label: "Connect Hardware Keyboard", for_id: "sim-hwkb", tip: "Off: the on-screen keyboard shows on every text field", Switch { id: "sim-hwkb", checked: sv["hw_keyboard"] == true, disabled: !idle, onchange: move |on: bool| set(json!({"hw_keyboard": on}), format!("Hardware keyboard {}", if on { "connected" } else { "disconnected" })) } }
                 div { class: "flex flex-wrap gap-1.5",
                     Tip { text: "Needs a focused text field", button { class: "btn outline xs", r#type: "button", disabled: !running, onclick: move |_| if let Some(e) = v.engine.peek().clone() { e.send(json!({"t": "sys", "a": "soft_keyboard"})) }, "Toggle Software Keyboard" } }
                 }
@@ -1069,16 +1077,22 @@ fn Advanced(phone: Option<Phone>) -> Element {
                         onblur: move |_| { if let Some(m) = mem() { if m != s["mem_max"].as_str().unwrap_or("") { save(json!({"mem_max": m.trim()})); } } mem.set(None); },
                         onkeydown: move |e| if e.key() == Key::Enter { if let Some(m) = mem() { save(json!({"mem_max": m.trim()})); mem.set(None); } } }
                 }
-                SwRow { label: "Share the GPU helper", tip: "A64_MTLVK_SOCKET: one mtlvk for all running devices · Applies at next start", Switch { checked: dv["settings"]["share_mtlvk"] == true, label: "Share the GPU helper", onchange: move |b: bool| save(json!({"share_mtlvk": b})) } }
+                SwRow { label: "Share the GPU helper", for_id: "adv-share-mtlvk", tip: "A64_MTLVK_SOCKET: one mtlvk for all running devices · Applies at next start", Switch { id: "adv-share-mtlvk", checked: dv["settings"]["share_mtlvk"] == true, onchange: move |b: bool| save(json!({"share_mtlvk": b})) } }
                 Field { label: "Extra environment", for_id: env_id.clone(), tip: "A64_ENV for launchd_sim · Applies at next start",
                     input { id: "{env_id}", class: "input sm font-mono", placeholder: "KEY=value …", value: "{env().unwrap_or(dv[\"settings\"][\"extra_env\"].as_str().unwrap_or(\"\").to_string())}", oninput: move |e| env.set(Some(e.value())),
                         onblur: move |_| { if let Some(x) = env() { save(json!({"extra_env": x})); } env.set(None); },
                         onkeydown: move |e| if e.key() == Key::Enter { if let Some(x) = env() { save(json!({"extra_env": x})); env.set(None); } } }
                 }
                 Field { label: "Install an app", for_id: path_id.clone(), tip: ".app, .ipa or .xcarchive · drop one on the device's card, pick a file, or give a path on this machine",
-                    div { class: "flex flex-wrap items-center gap-1.5",
+                    form { class: "flex flex-wrap items-center gap-1.5", "aria-label": "Install an app",
+                        onsubmit: move |e| {
+                            e.prevent_default();
+                            let p = path().trim().to_string();
+                            if p.is_empty() { return; }
+                            if !running { toast_kind(format!("Start {n3} first"), "warning") } else { install_path(p) }
+                        },
                         // the input itself takes the focus (sr-only, not hidden); its label is the button people see
-                        label { class: "btn outline xs focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-zinc-950 dark:focus-within:outline-zinc-50", Icon { name: "upload" } "File…"
+                        label { class: "btn outline sm focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-zinc-950 dark:focus-within:outline-zinc-50", Icon { name: "upload" } "File…"
                             input { key: "{file_n}", r#type: "file", accept: ".ipa,.zip", class: "sr-only",
                                 onchange: move |e| {
                                     use dioxus::web::WebFileExt;
@@ -1087,8 +1101,8 @@ fn Advanced(phone: Option<Phone>) -> Element {
                                 }
                             }
                         }
-                        input { id: "{path_id}", class: "input sm min-w-0 flex-1 font-mono", placeholder: "/path/to/App.app", value: "{path}", oninput: move |e| path.set(e.value()),
-                            onkeydown: move |e| if e.key() == Key::Enter && !path().trim().is_empty() { if !running { toast_kind(format!("Start {n3} first"), "warning") } else { install_path(path().trim().to_string()) } } }
+                        input { id: "{path_id}", class: "input sm min-w-0 flex-1 font-mono", placeholder: "/path/to/App.app", value: "{path}", oninput: move |e| path.set(e.value()) }
+                        button { class: "btn outline sm", r#type: "submit", disabled: path().trim().is_empty(), "Install" }
                     }
                     if let Some(x) = up() { Bar { value: Some(x), label: "Installing" } }
                 }
@@ -1121,14 +1135,16 @@ fn SoundStream() -> Element {
                 if control { Tip { text: if can_mic { "Your microphone into the device" } else { "Needs HTTPS or localhost" }, button { class: "btn outline xs", r#type: "button", "aria-pressed": "{(v.mic)()}", disabled: !can_mic, onclick: move |_| if (v.mic)() { e3.act("micStop") } else { e3.act("micStart") }, Icon { name: "mic" } "Mic" } } }
             }
         }
-        Field { label: "Picture",
-            div { class: "flex flex-wrap gap-1.5",
-                Seg { items: seg_items(&[("0", "Low"), ("1", "Medium"), ("2", "High")]), value: e.num("quality").to_string(), label: "Quality", onchange: move |q: String| { e4.act1("setQuality", q.parse::<f64>().unwrap_or(1.0).into()); *tick.write() += 1; } }
-                Seg { items: vec![("h264".into(), "H.264".into(), if can_h264 { String::new() } else { "Needs HTTPS or localhost".into() }), ("jpeg".into(), "JPEG".into(), String::new())], value: e.text("codec"), label: "Codec", onchange: move |c: String| { e5.act1("setCodec", c.into()); *tick.write() += 1; } }
-                Seg { items: seg_items(&[("15", "15 fps"), ("30", "30 fps"), ("60", "60 fps")]), value: e.num("fps").to_string(), label: "Frame rate", onchange: move |f: String| { e6.act1("setFps", f.parse::<f64>().unwrap_or(30.0).into()); *tick.write() += 1; } }
-            }
-            pre { class: "text-[11px] whitespace-pre-wrap muted", "{v.stats}" }
+        Field { label: "Quality",
+            Seg { items: seg_items(&[("0", "Low"), ("1", "Medium"), ("2", "High")]), value: e.num("quality").to_string(), label: "Quality", onchange: move |q: String| { e4.act1("setQuality", q.parse::<f64>().unwrap_or(1.0).into()); *tick.write() += 1; } }
         }
+        Field { label: "Codec",
+            Seg { items: vec![("h264".into(), "H.264".into(), if can_h264 { String::new() } else { "Needs HTTPS or localhost".into() }), ("jpeg".into(), "JPEG".into(), String::new())], value: e.text("codec"), label: "Codec", onchange: move |c: String| { e5.act1("setCodec", c.into()); *tick.write() += 1; } }
+        }
+        Field { label: "Frame rate",
+            Seg { items: seg_items(&[("15", "15 fps"), ("30", "30 fps"), ("60", "60 fps")]), value: e.num("fps").to_string(), label: "Frame rate", onchange: move |f: String| { e6.act1("setFps", f.parse::<f64>().unwrap_or(30.0).into()); *tick.write() += 1; } }
+        }
+        if !v.stats.read().is_empty() { pre { class: "text-[11px] whitespace-pre-wrap muted", "{v.stats}" } }
     }
 }
 

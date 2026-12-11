@@ -65,6 +65,7 @@ pub fn Settings() -> Element {
             }
             Section { title: "Updates",
                 FormRow { label: "Check for updates", tip: if supported { "At start and every 6 hours" } else { "AppImage only" }, for_id: "set-upd",
+                    if !supported { Badge { tone: "secondary", "AppImage only" } }
                     Switch { id: "set-upd", checked: hs["check_updates"] == true, disabled: !supported, onchange: move |b: bool| save(json!({"check_updates": b})) }
                 }
                 if supported {
@@ -96,7 +97,7 @@ pub fn Settings() -> Element {
                     }
                 }
                 if !sizes.is_empty() {
-                    ul { class: "flex flex-col gap-1.5 px-4 pt-1 pb-4", "aria-label": "Disk use",
+                    ul { class: "flex flex-col gap-2 px-4 py-3", "aria-label": "Disk use",
                         for s in sizes {
                             {
                                 let b = s["bytes"].as_f64().unwrap_or(0.0);
@@ -104,10 +105,10 @@ pub fn Settings() -> Element {
                                 rsx! {
                                     li { key: "{s[\"path\"].as_str().unwrap_or(\"\")}",
                                         Tip { text: s["path"].as_str().unwrap_or("").to_string(), class: "block",
-                                            div { class: "grid grid-cols-[minmax(0,10rem)_7rem_1fr_4.5rem] items-center gap-3 text-xs",
+                                            div { class: "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 text-xs sm:grid-cols-[minmax(0,10rem)_6.5rem_1fr_4.5rem]",
                                                 span { class: "truncate font-medium", "{s[\"name\"].as_str().unwrap_or(\"\")}" }
-                                                span { class: "text-zinc-600 dark:text-zinc-400", "{s[\"what\"].as_str().unwrap_or(\"\")}" }
-                                                span { class: "h-1 rounded bg-zinc-100 dark:bg-zinc-800", "aria-hidden": "true", span { class: "block h-1 rounded bg-zinc-900 dark:bg-zinc-50", width: "{w}" } }
+                                                span { class: "hidden truncate text-zinc-600 sm:block dark:text-zinc-400", "{s[\"what\"].as_str().unwrap_or(\"\")}" }
+                                                span { class: "hidden h-1.5 rounded-full bg-zinc-100 sm:block dark:bg-zinc-800", "aria-hidden": "true", span { class: "block h-1.5 rounded-full bg-zinc-900 dark:bg-zinc-50", width: "{w}" } }
                                                 span { class: "text-right tabular-nums text-zinc-600 dark:text-zinc-400", "{fmt::gb(b)}" }
                                             }
                                         }
@@ -206,15 +207,20 @@ pub fn AccountSection() -> Element {
     let retry = prompt["retry"] == true;
     rsx! {
         Section { title: "Apple Account",
-            actions: rsx! { Tip { text: "Ask Apple whether the session still works",
-                CheckButton { label: "Check", class: "btn outline sm", aria_label: "Check the Apple Account", busy: clicked() || v["checking"] == true,
-                    onclick: move |_| {
-                        clicked.set(true);
-                        post("check", json!({}));
-                        spawn(async move { gloo_timers::future::TimeoutFuture::new(1500).await; clicked.set(false); });
+            actions: rsx! {
+                if !signed_in && !run.is_object() && st["error"].is_null() && !st.is_null() {
+                    Badge { tone: "secondary", "Not signed in" }
+                }
+                Tip { text: "Ask Apple whether the session still works",
+                    CheckButton { label: "Check", class: "btn outline sm", aria_label: "Check the Apple Account", busy: clicked() || v["checking"] == true,
+                        onclick: move |_| {
+                            clicked.set(true);
+                            post("check", json!({}));
+                            spawn(async move { gloo_timers::future::TimeoutFuture::new(1500).await; clicked.set(false); });
+                        }
                     }
                 }
-            } },
+            },
             SrOnly { text: announce, live: true }
             if let Some(e) = st["error"].as_str() { div { class: "px-4 py-3", ErrorLine { text: e.to_string() } } }
             if let Some(s) = s.clone().filter(|_| signed_in) {
@@ -249,22 +255,16 @@ pub fn AccountSection() -> Element {
                     below: (if let Some(e) = renew_error.clone() { rsx! { ErrorLine { text: format!("Renewal: {e}") } } } else { rsx! {} })
                 }
             } else if st.is_null() { div { class: "px-4 py-3", Busy { text: "Checking the Apple Account…" } } }
-            if !signed_in && !run.is_object() && st["error"].is_null() && !st.is_null() { div { class: "px-4 py-3 text-sm text-zinc-600 dark:text-zinc-400", "Not signed in" } }
-        }
-        // the sign-in: a card of its own under the account's state
-        // the sign-in's progress (code, choice, error) takes the form's place in the same card: it never moves
-        if show_form || run.is_object() {
-            Section { title: if expired { "Sign in again" } else { "Sign in" },
             if run.is_object() {
                 Row { icon: "log-in", title: "Signing in", detail: run["last"].as_str().unwrap_or("Contacting Apple…").to_string(),
                     trailing: (if !run["done"].is_null() { rsx! { button { class: "btn outline xs", r#type: "button", "aria-label": "Close the sign-in", onclick: move |_| post("dismiss", json!({})), "Close" } } } else { rsx! {} }),
                     below: (if prompt.is_object() {
                         rsx! {
-                            div { class: "flex flex-col gap-2",
-                                if retry { span { id: "acct-code-err", class: "text-xs text-red-700 dark:text-red-400", "Wrong code" } }
-                                label { id: "acct-code-what", r#for: "acct-code", class: "text-xs text-zinc-600 dark:text-zinc-400", "{what}" }
+                            div { class: "flex flex-col gap-2.5 rounded-lg border bg-zinc-50/80 p-3 dark:bg-zinc-950/50",
+                                if retry { span { id: "acct-code-err", class: "text-xs font-medium text-red-700 dark:text-red-400", "Wrong code" } }
+                                label { id: "acct-code-what", r#for: "acct-code", class: "text-xs font-medium text-zinc-700 dark:text-zinc-300", "{what}" }
                                 div { class: "flex flex-wrap items-center gap-2",
-                                    input { id: "acct-code", class: "input w-40 text-center font-mono tracking-[0.4em]", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "{len}", placeholder: "{\"0\".repeat(len as usize)}", autofocus: true,
+                                    input { id: "acct-code", class: "input w-44 text-center font-mono text-base tracking-[0.4em]", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "{len}", placeholder: "{\"0\".repeat(len as usize)}", autofocus: true,
                                         "aria-invalid": "{retry}", "aria-describedby": if retry { Some("acct-code-err") } else { None },
                                         value: "{code}",
                                         oninput: move |e| { let c: String = e.value().chars().filter(|c| c.is_ascii_digit()).collect(); let full = c.len() as u64 == len; code.set(c); if full { v2() } },
@@ -280,8 +280,8 @@ pub fn AccountSection() -> Element {
                         }
                     } else if choice.is_object() {
                         rsx! {
-                            div { class: "flex flex-col gap-2",
-                                span { class: "text-xs text-zinc-600 dark:text-zinc-400", "{choice[\"title\"].as_str().unwrap_or(\"\")}" }
+                            div { class: "flex flex-col gap-2 rounded-lg border bg-zinc-50/80 p-3 dark:bg-zinc-950/50",
+                                span { class: "text-xs font-medium text-zinc-700 dark:text-zinc-300", "{choice[\"title\"].as_str().unwrap_or(\"\")}" }
                                 div { class: "flex flex-wrap gap-2", role: "group", "aria-label": "{choice[\"title\"].as_str().unwrap_or(\"\")}",
                                     for (i, o) in choice["options"].as_array().cloned().unwrap_or_default().into_iter().enumerate() { button { key: "{i}", class: "btn outline sm", r#type: "button", onclick: move |_| post("choice", json!({"i": i})), "{o.as_str().unwrap_or(\"\")}" } }
                                 }
@@ -292,24 +292,27 @@ pub fn AccountSection() -> Element {
                     else { rsx! {} })
                 }
             }
-                // the device-signing sign-in (xtool) always comes with it
-                if show_form { form { id: "acct-form", class: "divide-y", autocomplete: "on", onsubmit: move |e| { e.prevent_default(); login(false) },
-                    FormRow { label: "Apple ID", tip: "Any free Apple ID", for_id: "acct-id",
-                        input { id: "acct-id", class: "input w-full sm:w-64", r#type: "email", name: "username", spellcheck: "false", required: true, autocomplete: "username", placeholder: "you@example.com", value: "{apple_id}", oninput: move |e| id.set(Some(e.value())) }
-                    }
-                    FormRow { label: "Password", tip: "Sent only to this machine's x86Sim, which turns it into Apple's SRP proof; never stored or logged", for_id: "acct-pw",
-                        input { id: "acct-pw", class: "input w-full sm:w-64", r#type: "password", required: true, name: "password", autocomplete: "current-password", value: "{pw}", oninput: move |e| pw.set(e.value()) }
+            // the device-signing sign-in (xtool) always comes with it
+            if show_form {
+                form { id: "acct-form", "aria-label": "Apple Account sign-in", class: "divide-y", autocomplete: "on", onsubmit: move |e| { e.prevent_default(); login(false) },
+                    div { class: "grid grid-cols-1 gap-4 p-4 sm:grid-cols-2",
+                        FormField { label: "Apple ID", tip: "Any free Apple ID", for_id: "acct-id",
+                            input { id: "acct-id", class: "input", r#type: "email", name: "username", spellcheck: "false", required: true, autocomplete: "username", placeholder: "you@example.com", value: "{apple_id}", oninput: move |e| id.set(Some(e.value())) }
+                        }
+                        FormField { label: "Password", tip: "Sent only to this machine's x86Sim, which turns it into Apple's SRP proof; never stored or logged", for_id: "acct-pw",
+                            input { id: "acct-pw", class: "input", r#type: "password", required: true, name: "password", autocomplete: "current-password", value: "{pw}", oninput: move |e| pw.set(e.value()) }
+                        }
                     }
                     FormRow { label: "Renew on its own", for_id: "acct-renew",
                         tip: if keyring { "Keeps the password in the Secret Service keyring and signs in again when Apple ends the session (about daily) · Off: the password is never stored" } else { "Needs the Secret Service keyring (the password never goes to a file)" },
+                        if !st.is_null() && !keyring { Badge { tone: "secondary", "Keyring required" } }
                         Switch { id: "acct-renew", checked: renew_on, disabled: !keyring, onchange: move |b| remember.set(Some(b)) }
                     }
-                    // its buttons after the fields, where Enter and Tab lead
-                    div { class: "flex flex-wrap items-center justify-end gap-2 px-4 py-3",
+                    CardFooter {
                         if signed_in && !expired { button { class: "btn outline sm", r#type: "button", disabled: pw().is_empty() || apple_id.trim().is_empty(), onclick: move |_| l2(true), "Sign in xtool only" } }
                         button { class: "btn sm", r#type: "submit", disabled: pw().is_empty() || apple_id.trim().is_empty(), Icon { name: "log-in" } if expired { "Sign in again" } else { "Sign in" } }
                     }
-                } }
+                }
             }
         }
     }

@@ -503,7 +503,7 @@ pub fn Skeleton(#[props(default = 3)] rows: usize) -> Element {
 /// A page's frame: left-aligned (every page's title at the same place), forms narrower than lists
 #[component]
 pub fn Page(#[props(default)] wide: bool, children: Element) -> Element {
-    let w = if wide { "max-w-7xl" } else { "max-w-4xl" };
+    let w = if wide { "max-w-7xl" } else { "max-w-3xl" };
     rsx! { div { class: "w-full {w} px-4 py-6 sm:px-6", {children} } }
 }
 
@@ -542,10 +542,10 @@ pub fn PageTitle(#[props(into)] title: String, #[props(default)] class: String) 
 pub fn Section(#[props(default, into)] title: String, actions: Option<Element>, #[props(default)] list: bool, children: Element) -> Element {
     let hid = use_id("sec");
     rsx! {
-        section { class: "mb-6", "aria-labelledby": if title.is_empty() { None } else { Some(hid.clone()) },
+        section { class: "mb-7", "aria-labelledby": if title.is_empty() { None } else { Some(hid.clone()) },
             if !title.is_empty() || actions.is_some() {
                 div { class: "mb-2 flex min-h-8 flex-wrap items-center gap-2",
-                    if !title.is_empty() { h2 { id: "{hid}", class: "text-sm font-semibold", "{title}" } }
+                    if !title.is_empty() { h2 { id: "{hid}", class: "text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100", "{title}" } }
                     div { class: "grow" }
                     {actions}
                 }
@@ -587,15 +587,40 @@ pub fn Row(
     }
 }
 
-/// A label and its control on one line (settings forms). `for_id`: the control's id, so the label names it (a click
+/// A label and its control on one line (settings rows). `for_id`: the control's id, so the label names it (a click
 /// on the label focuses it); controls with their own aria-label need none.
 #[component]
 pub fn FormRow(#[props(into)] label: String, #[props(default, into)] tip: String, #[props(default, into)] for_id: String, children: Element) -> Element {
     rsx! {
-        div { class: "flex min-h-12 flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5",
-            Tip { text: tip, class: "min-w-40 flex-1 text-sm",
-                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", "{label}" } }
+        div { class: "flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3",
+            Tip { text: tip, class: "min-w-36 flex-1 text-sm font-medium text-zinc-900 dark:text-zinc-100",
+                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", class: "cursor-pointer", "{label}" } }
             }
+            div { class: "flex max-w-full flex-wrap items-center justify-end gap-2", {children} }
+        }
+    }
+}
+
+/// A stacked field (label above its input or select) for structured forms and grids. `for_id` binds the `<label>`
+/// cleanly so clicking focuses the control and tests / assistive tech resolve `label.control`.
+#[component]
+pub fn FormField(#[props(into)] label: String, #[props(default, into)] tip: String, #[props(default, into)] for_id: String, #[props(default)] class: String, children: Element) -> Element {
+    rsx! {
+        div { class: "flex min-w-0 flex-col gap-1.5 {class}",
+            Tip { text: tip, class: "self-start text-xs font-medium text-zinc-700 dark:text-zinc-300",
+                if for_id.is_empty() { span { "{label}" } } else { label { r#for: "{for_id}", class: "cursor-pointer", "{label}" } }
+            }
+            {children}
+        }
+    }
+}
+
+/// A tinted bottom bar inside a `.card` for form submit / reset actions
+#[component]
+pub fn CardFooter(leading: Option<Element>, children: Element) -> Element {
+    rsx! {
+        div { class: "flex flex-wrap items-center gap-2 rounded-b-xl bg-zinc-50/80 px-4 py-3 dark:bg-zinc-950/40",
+            if let Some(l) = leading { div { class: "flex min-w-0 flex-1 flex-wrap items-center gap-2", {l} } } else { div { class: "grow" } }
             div { class: "flex flex-wrap items-center justify-end gap-2", {children} }
         }
     }
@@ -653,7 +678,7 @@ impl PickItem {
     }
 }
 
-/// A drop-down (native <select>); a run of items with one group gets a heading. `id`: for a FormRow's label.
+/// A drop-down (native <select> with a crisp Lucide chevron); a run of items with one group gets a heading. `id`: for a label.
 #[component]
 pub fn Pick(
     items: Vec<PickItem>,
@@ -674,21 +699,31 @@ pub fn Pick(
         }
     }
     let known = items.iter().any(|i| i.value == value);
+    let small = class.split_whitespace().any(|t| t == "sm");
+    let wrap_tokens: Vec<&str> = class.split_whitespace().filter(|t| *t != "sm").collect();
+    let has_width = wrap_tokens.iter().any(|t| t.starts_with("w-") || t.starts_with("min-w-") || t.contains(":w-") || t.contains(":min-w-"));
+    let wrap_cls = if has_width { wrap_tokens.join(" ") } else { format!("min-w-36 {}", wrap_tokens.join(" ")) };
+    let sel_cls = if small { "select sm" } else { "select" };
+    let chev_pos = if small { "right-2 size-3.5" } else { "right-2.5 size-4" };
+    let chev_dim = if disabled { "opacity-50" } else { "" };
     rsx! {
-        select { class: "select {class}", disabled, autofocus,
-            id: if id.is_empty() { None } else { Some(id.clone()) },
-            "aria-label": if label.is_empty() { None } else { Some(label.clone()) },
-            onchange: move |e| onchange.call(e.value()),
-            if !known { option { value: "{value}", selected: true, disabled: true, if placeholder.is_empty() { "{value}" } else { "{placeholder}" } } }
-            for (g, list) in groups {
-                if g.is_empty() {
-                    for i in list { option { key: "{i.value}", value: "{i.value}", selected: i.value == value, disabled: i.disabled, title: "{i.title}", "{i.label}" } }
-                } else {
-                    optgroup { label: "{g}",
+        span { class: "relative inline-flex items-center {wrap_cls}",
+            select { class: "{sel_cls}", disabled, autofocus,
+                id: if id.is_empty() { None } else { Some(id.clone()) },
+                "aria-label": if label.is_empty() { None } else { Some(label.clone()) },
+                onchange: move |e| onchange.call(e.value()),
+                if !known { option { value: "{value}", selected: true, disabled: true, if placeholder.is_empty() { "{value}" } else { "{placeholder}" } } }
+                for (g, list) in groups {
+                    if g.is_empty() {
                         for i in list { option { key: "{i.value}", value: "{i.value}", selected: i.value == value, disabled: i.disabled, title: "{i.title}", "{i.label}" } }
+                    } else {
+                        optgroup { label: "{g}",
+                            for i in list { option { key: "{i.value}", value: "{i.value}", selected: i.value == value, disabled: i.disabled, title: "{i.title}", "{i.label}" } }
+                        }
                     }
                 }
             }
+            Icon { name: "chevron-down", class: "pointer-events-none absolute {chev_pos} text-zinc-500 dark:text-zinc-400 {chev_dim}" }
         }
     }
 }
@@ -927,8 +962,8 @@ pub fn Modal(
         }
     });
     let body = rsx! {
-        div { class: "px-5 py-2", {children} }
-        if let Some(f) = footer { div { class: "flex flex-wrap items-center justify-end gap-2 px-5 pt-2 pb-5", {f} } }
+        div { class: "min-h-0 flex-1 overflow-y-auto px-5 py-4", "data-scroll": "1", {children} }
+        if let Some(f) = footer { div { class: "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t bg-zinc-50/80 px-5 py-3 dark:bg-zinc-950/50", {f} } }
     };
     rsx! {
         dialog { class: cls, role: if alert { "alertdialog" } else { "dialog" }, "aria-labelledby": "{hid}", "aria-modal": "true",
@@ -952,16 +987,16 @@ pub fn Modal(
             onkeydown: move |e| if e.key() == Key::Escape { e.prevent_default(); e.stop_propagation(); if !busy { onclose.call(()) } },
             // a click that reaches the dialog itself is on its backdrop (the box stops its own)
             onclick: move |_| if !busy { onclose.call(()) },
-            div { class: "flex flex-col", onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center gap-2 px-5 pt-5 pb-2",
-                    h2 { id: "{hid}", class: "flex-1 text-base font-semibold text-balance", "{title}" }
+            div { class: "flex max-h-[calc(100dvh-2rem)] flex-col", onclick: move |e| e.stop_propagation(),
+                div { class: "flex shrink-0 items-center gap-3 border-b px-5 py-3.5",
+                    h2 { id: "{hid}", class: "flex-1 text-base font-semibold tracking-tight text-balance", "{title}" }
                     button { class: "btn ghost icon-sm", r#type: "button", "aria-label": "Close", disabled: busy,
                         onclick: move |_| onclose.call(()),
                         Icon { name: "x" }
                     }
                 }
                 if let Some(f) = onsubmit {
-                    form { class: "contents", novalidate: true, onsubmit: move |e| { e.prevent_default(); f.call(()) }, {body} }
+                    form { class: "flex min-h-0 flex-1 flex-col overflow-hidden", novalidate: true, onsubmit: move |e| { e.prevent_default(); f.call(()) }, {body} }
                 } else {
                     {body}
                 }

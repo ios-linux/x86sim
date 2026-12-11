@@ -16,7 +16,7 @@ fn Step(n: u32, #[props(into)] title: String, done: bool, #[props(default)] list
     let hid = use_id("step");
     rsx! {
         section { class: "card mb-4", "aria-labelledby": "{hid}",
-            h2 { id: "{hid}", class: "flex items-center gap-2 border-b px-4 py-2.5 text-sm font-semibold",
+            h2 { id: "{hid}", class: "flex items-center gap-2 rounded-t-xl border-b bg-zinc-50/70 px-4 py-2.5 text-sm font-semibold dark:bg-zinc-950/30",
                 if done { Icon { name: "circle-check", class: "size-4 text-green-600 dark:text-green-500" } } else { Icon { name: "circle", class: "size-4 text-zinc-600 dark:text-zinc-400" } }
                 span { class: "tabular-nums text-zinc-600 dark:text-zinc-400", "{n}." }
                 "{title}"

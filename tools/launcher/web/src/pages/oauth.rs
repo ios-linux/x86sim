@@ -70,17 +70,17 @@ pub fn Consent(id: String) -> Element {
                     }
                     if sc == "mcp:devices" {
                         FormRow { label: "Device", for_id: "oauth-dev",
-                            Pick { id: "oauth-dev", items, value: dev(), disabled: busy(), onchange: move |v| dev.set(v) }
+                            Pick { id: "oauth-dev", items, value: dev(), disabled: busy(), class: "min-w-44", onchange: move |v| dev.set(v) }
                         }
                     }
                     FormRow { label: "Expires", for_id: "oauth-ttl",
-                        Pick { id: "oauth-ttl", items: [("86400", "In 1 day"), ("604800", "In 1 week"), ("2592000", "In 30 days")].iter().map(|(v, l)| PickItem::new(*v, *l)).collect(), value: ttl(), disabled: busy(), onchange: move |v| ttl.set(v) }
+                        Pick { id: "oauth-ttl", items: [("86400", "In 1 day"), ("604800", "In 1 week"), ("2592000", "In 30 days")].iter().map(|(v, l)| PickItem::new(*v, *l)).collect(), value: ttl(), disabled: busy(), class: "min-w-44", onchange: move |v| ttl.set(v) }
                     }
-                }
-                if !err().is_empty() { ErrorLine { text: err() } }
-                div { class: "flex flex-wrap gap-2",
-                    button { class: "btn", r#type: "button", disabled: busy(), "aria-busy": "{busy()}", onclick: move |_| answer(true), Icon { name: "check" } "Allow {client}" }
-                    button { class: "btn outline", r#type: "button", disabled: busy(), onclick: move |_| answer2(false), "Deny" }
+                    if !err().is_empty() { div { class: "px-4 py-3", ErrorLine { text: err() } } }
+                    CardFooter {
+                        button { class: "btn outline", r#type: "button", disabled: busy(), onclick: move |_| answer2(false), "Deny" }
+                        button { class: "btn", r#type: "button", disabled: busy(), "aria-busy": "{busy()}", onclick: move |_| answer(true), Icon { name: "check" } "Allow {client}" }
+                    }
                 }
             }
         }

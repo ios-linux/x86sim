@@ -81,7 +81,11 @@ if [ "$mode" = auto ]; then
 	elif [ -e /run/.containerenv ] || [ -e /.dockerenv ]; then
 		mode=nonroot
 	else
+		# last resort, nothing installed (#270): a launch where user namespaces are refused only here (a systemd
+		# service outside the caller's AppArmor profile) must not repoint a working darling-prefix at a missing
+		# /opt/x86sim/darling; with no prefix yet the setup wizard asks to install
 		mode=system
+		fallback=1
 	fi
 fi
 case $mode in system|userns|nonroot) ;; *) echo "x86sim: X86SIM_DARLING_MODE=$mode: use system, userns or nonroot" >&2; exit 1 ;; esac
@@ -111,7 +115,10 @@ else
 fi
 # relative (as every link here): Darling sees these paths under /Volumes/SystemRoot, where an absolute target would
 # resolve against the container's own root
-if [ -L "$DATA/darling-prefix" ] || [ ! -e "$DATA/darling-prefix" ]; then relink "$target" "$DATA/darling-prefix"; fi
+if [ -n "${fallback:-}" ] && [ -e "$DATA/darling-prefix/bin/darling" ]; then
+	# keep the working prefix, and its mode (darling-userns/-nonroot leave a .x86sim-<mode> marker)
+	for m in userns nonroot; do [ ! -e "$DATA/darling-prefix/.x86sim-$m" ] || mode=$m; done
+elif [ -L "$DATA/darling-prefix" ] || [ ! -e "$DATA/darling-prefix" ]; then relink "$target" "$DATA/darling-prefix"; fi
 # the app menu entry (tools/launcher/core/src/desktop.rs) runs $DATA/x86sim.AppImage: follow this AppImage wherever it
 # is now (moved, renamed, a newer version started from elsewhere), when the entry is x86Sim's
 if [ -n "${APPIMAGE:-}" ] && [ -f "$APPIMAGE" ] && [ -L "$DATA/x86sim.AppImage" ] &&

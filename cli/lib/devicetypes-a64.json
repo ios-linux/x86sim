@@ -629,17 +629,6 @@
   "suffix": "ipad",
   "json": "devicetype-ipad8,12.json"
  },
- "iPhone Duo": {
-  "model": "iPhone19,4",
-  "class": "V68",
-  "w": "1398",
-  "h": "2034",
-  "scale": "3.000000",
-  "pitch": "460.000000",
-  "suffix": "iphone",
-  "json": "devicetype-iphone19,4.json",
-  "note": "iOS 27.2 lists it as unsupported (Xcode can't create it on this runtime); it has a build of its own (iPhone Duo: 27.2 24B91016s, x86sim runtime fetch 24B91016s)"
- },
  "Apple TV 4K (4th generation)": {
   "model": "AppleTV18,1",
   "class": "J265",

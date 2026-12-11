@@ -271,8 +271,9 @@ fn Shell() -> Element {
                             NavLink { key: "{label}", target, label, icon, onpick: move |_| close_nav(false) }
                         }
                         div { class: "grow" }
+                        div { class: "my-1.5 border-t border-zinc-200/80 dark:border-zinc-800", "aria-hidden": "true" }
                         // links to the hub or a device: the one place for them besides a device's own panel
-                        button { class: "flex h-8 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm hover:bg-zinc-200/60 hover:text-zinc-950 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-50",
+                        button { class: "flex h-8 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-sm motion-safe:transition-[color,background-color] hover:bg-zinc-200/60 hover:text-zinc-950 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-50",
                             r#type: "button", "aria-haspopup": "dialog", "data-share": "1",
                             onclick: move |_| { close_nav(false); let mut s = h.share; s.set(Some(if let Route::Phone { id } = current() { Some(id) } else { None })); },
                             Icon { name: "share-2", class: "size-4" }
@@ -348,9 +349,9 @@ fn NavLink(target: Route, label: &'static str, icon: &'static str, onpick: Event
         _ => (String::new(), String::new()),
     };
     let cls =
-        if on { "bg-zinc-200/70 font-medium text-zinc-950 dark:bg-zinc-800 dark:text-zinc-50" } else { "hover:bg-zinc-200/60 hover:text-zinc-950 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-50" };
+        if on { "bg-white font-medium text-zinc-950 shadow-xs ring-1 ring-zinc-200/80 dark:bg-zinc-800 dark:text-zinc-50 dark:ring-zinc-700/60" } else { "hover:bg-zinc-200/60 hover:text-zinc-950 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-50" };
     rsx! {
-        Link { to: to.clone(), class: "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm {cls}",
+        Link { to: to.clone(), class: "flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-sm motion-safe:transition-[color,background-color] {cls}",
             // Link marks its own route; Devices is also the current page on a device's page
             "aria-current": (on && route != to).then_some("page"),
             onclick: move |_| onpick.call(()),

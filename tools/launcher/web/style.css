@@ -111,67 +111,70 @@ canvas.pairscreen {
 /* ---- the classes the Rust components use, in Tailwind's default utilities ---- */
 @layer components {
   .btn {
-    @apply inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md border border-zinc-900 bg-zinc-900 px-3 text-sm font-medium whitespace-nowrap text-white shadow-sm hover:bg-zinc-800;
+    @apply inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border border-zinc-900 bg-zinc-900 px-3 text-sm font-medium whitespace-nowrap text-white shadow-xs motion-safe:transition-[color,background-color,border-color] hover:bg-zinc-800 active:bg-zinc-700;
     @apply disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50;
-    @apply dark:border-zinc-50 dark:bg-zinc-50 dark:text-zinc-900 dark:hover:bg-zinc-200;
+    @apply dark:border-zinc-50 dark:bg-zinc-50 dark:text-zinc-900 dark:hover:bg-zinc-200 dark:active:bg-zinc-300;
   }
   .btn svg { @apply pointer-events-none size-4 shrink-0; }
-  .btn.outline { @apply border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50 dark:hover:bg-zinc-800; }
-  .btn.ghost { @apply border-transparent bg-transparent text-zinc-900 shadow-none hover:bg-zinc-100 dark:text-zinc-50 dark:hover:bg-zinc-800; }
-  .btn.secondary { @apply border-transparent bg-zinc-100 text-zinc-900 shadow-none hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-50 dark:hover:bg-zinc-700; }
-  .btn.danger { @apply border-red-600 bg-red-600 text-white hover:bg-red-700 dark:border-red-600 dark:bg-red-600 dark:text-white dark:hover:bg-red-700; }
-  .btn.danger-outline { @apply border-zinc-300 bg-white text-red-700 hover:bg-red-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-red-400 dark:hover:bg-red-950; }
-  .btn.sm { @apply h-7 gap-1.5 px-2.5; }
-  .btn.xs { @apply h-6 gap-1 rounded px-2 text-xs; }
+  .btn.outline { @apply border-zinc-300 bg-white text-zinc-900 shadow-xs hover:border-zinc-400 hover:bg-zinc-50 active:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50 dark:hover:border-zinc-600 dark:hover:bg-zinc-800 dark:active:bg-zinc-700; }
+  .btn.ghost { @apply border-transparent bg-transparent text-zinc-900 shadow-none hover:bg-zinc-100 active:bg-zinc-200 dark:text-zinc-50 dark:hover:bg-zinc-800 dark:active:bg-zinc-700; }
+  .btn.secondary { @apply border-transparent bg-zinc-100 text-zinc-900 shadow-none hover:bg-zinc-200 active:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-50 dark:hover:bg-zinc-700 dark:active:bg-zinc-600; }
+  .btn.danger { @apply border-red-600 bg-red-600 text-white shadow-xs hover:bg-red-700 active:bg-red-800 dark:border-red-600 dark:bg-red-600 dark:text-white dark:hover:bg-red-700; }
+  .btn.danger-outline { @apply border-zinc-300 bg-white text-red-700 shadow-xs hover:border-red-300 hover:bg-red-50 active:bg-red-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-red-400 dark:hover:border-red-900 dark:hover:bg-red-950; }
+  .btn.sm { @apply h-7 gap-1.5 rounded-md px-2.5 text-xs; }
+  .btn.sm svg { @apply size-3.5; }
+  .btn.xs { @apply h-6 gap-1 rounded-md px-2 text-xs; }
   .btn.xs svg { @apply size-3.5; }
   .btn.icon { @apply size-8 px-0; }
-  .btn.icon-sm { @apply size-7 px-0; }
-  .btn.icon-xs { @apply size-6 rounded px-0; }
+  .btn.icon-sm { @apply size-7 rounded-md px-0; }
+  .btn.icon-xs { @apply size-6 rounded-md px-0; }
   .btn.icon-xs svg { @apply size-3.5; }
   .btn.on, .btn[aria-pressed="true"].ghost { @apply bg-zinc-200 text-zinc-950 dark:bg-zinc-700 dark:text-zinc-50; }
-  .badge { @apply inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-xs font-medium whitespace-nowrap; }
-  .badge.success { @apply bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-400; }
-  .badge.warning { @apply bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-400; }
-  .badge.error { @apply bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-400; }
-  .badge.info { @apply bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-400; }
-  .badge.secondary { @apply bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300; }
+  .badge { @apply inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap; }
+  .badge.success { @apply bg-green-100 text-green-800 ring-1 ring-inset ring-green-600/20 dark:bg-green-950/70 dark:text-green-400 dark:ring-green-500/25; }
+  .badge.warning { @apply bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-950/70 dark:text-amber-400 dark:ring-amber-500/25; }
+  .badge.error { @apply bg-red-100 text-red-800 ring-1 ring-inset ring-red-600/20 dark:bg-red-950/70 dark:text-red-400 dark:ring-red-500/25; }
+  .badge.info { @apply bg-blue-100 text-blue-800 ring-1 ring-inset ring-blue-600/20 dark:bg-blue-950/70 dark:text-blue-400 dark:ring-blue-500/25; }
+  .badge.secondary { @apply bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-500/15 dark:bg-zinc-800 dark:text-zinc-300 dark:ring-zinc-600/30; }
   /* secondary text: 4.5:1 on white, zinc-50 and zinc-100 (zinc-500 is 4.39:1 on zinc-100) and on the dark surfaces */
   .muted { @apply text-zinc-600 dark:text-zinc-400; }
-  .badge.outline { @apply border border-zinc-300 dark:border-zinc-700; }
+  .badge.outline { @apply border border-zinc-300 bg-white text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300; }
   .input {
-    @apply h-8 w-full min-w-0 rounded-md border border-zinc-300 bg-white px-3 text-sm text-zinc-950 placeholder:text-zinc-500 dark:placeholder:text-zinc-400;
-    @apply focus-visible:border-zinc-950 focus-visible:outline-offset-0 disabled:opacity-50 aria-invalid:border-red-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50 dark:focus-visible:border-zinc-50;
+    @apply h-8 w-full min-w-0 rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 shadow-xs motion-safe:transition-[color,background-color,border-color] placeholder:text-zinc-500 dark:placeholder:text-zinc-400;
+    @apply hover:border-zinc-400 focus-visible:border-zinc-950 focus-visible:outline-offset-0 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-red-600 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-50 dark:hover:border-zinc-600 dark:focus-visible:border-zinc-50 dark:aria-invalid:border-red-500;
   }
-  .input.sm { @apply h-7 px-2.5; }
+  .input.sm { @apply h-7 rounded-md px-2.5 text-sm; }
   textarea.input { @apply h-auto py-2; }
   .select {
-    @apply h-8 w-auto min-w-36 cursor-pointer rounded-md border border-zinc-300 bg-white px-2 text-sm text-zinc-950 focus-visible:outline-offset-0;
-    @apply disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50;
+    @apply h-8 w-full min-w-0 appearance-none cursor-pointer rounded-lg border border-zinc-300 bg-white ps-3 pe-8 text-sm text-zinc-950 shadow-xs motion-safe:transition-[color,background-color,border-color] hover:border-zinc-400 focus-visible:border-zinc-950 focus-visible:outline-offset-0;
+    @apply disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-50 dark:hover:border-zinc-600 dark:focus-visible:border-zinc-50;
   }
-  .select.sm { @apply h-7; }
+  .select.sm { @apply h-7 rounded-md ps-2.5 pe-7 text-xs; }
   .select option, .select optgroup { @apply bg-white text-zinc-950 dark:bg-zinc-900 dark:text-zinc-50; }
-  /* the switch: data-state checked | unchecked */
-  .switch { @apply inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-zinc-500 p-0.5 motion-safe:transition-colors disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-500; }
-  .switch[data-state="checked"] { @apply bg-zinc-900 dark:bg-zinc-50; }
-  .switch-thumb { @apply block size-4 rounded-full bg-white shadow motion-safe:transition-transform dark:bg-zinc-950; }
-  .switch[data-state="checked"] .switch-thumb { @apply translate-x-4; }
-  .check { @apply size-4 cursor-pointer accent-zinc-900 dark:accent-zinc-50; }
-  .range { @apply h-1.5 cursor-pointer accent-zinc-900 dark:accent-zinc-50; }
-  .card { @apply rounded-lg border bg-white dark:bg-zinc-900; }
+  /* the switch: data-state checked | unchecked; track and thumb keep >= 3:1 in both themes (WCAG 1.4.11) */
+  .switch { @apply inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-zinc-500 p-0.5 shadow-inner motion-safe:transition-[background-color] hover:bg-zinc-600 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-600 dark:hover:bg-zinc-500; }
+  .switch[data-state="checked"] { @apply bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-50 dark:hover:bg-zinc-200; }
+  .switch-thumb { @apply block size-4 rounded-full bg-white shadow-xs motion-safe:transition-transform dark:bg-zinc-100; }
+  .switch[data-state="checked"] .switch-thumb { @apply translate-x-4 dark:bg-zinc-950; }
+  .check { @apply size-4 cursor-pointer rounded accent-zinc-900 dark:accent-zinc-50; }
+  .range { @apply h-1.5 cursor-pointer appearance-none rounded-full bg-zinc-200 accent-zinc-900 dark:bg-zinc-700 dark:accent-zinc-50; }
+  .range::-webkit-slider-thumb { @apply size-4 appearance-none rounded-full border-2 border-zinc-900 bg-white shadow-xs motion-safe:transition-transform hover:scale-110 dark:border-zinc-50 dark:bg-zinc-950; }
+  .range::-moz-range-thumb { @apply size-4 rounded-full border-2 border-zinc-900 bg-white shadow-xs motion-safe:transition-transform hover:scale-110 dark:border-zinc-50 dark:bg-zinc-950; }
+  .card { @apply rounded-xl border border-zinc-200/90 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900 dark:shadow-none; }
   .kbd { @apply inline-flex h-5 min-w-5 items-center justify-center rounded border bg-zinc-100 px-1 text-[11px] font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400; }
   /* DioxusLabs' radio group as a segmented choice: items have data-state checked | unchecked; h-8 in all, as inputs */
-  .seg { @apply inline-flex flex-wrap rounded-md bg-zinc-100 p-0.5 dark:bg-zinc-800; }
-  .seg button { @apply inline-flex h-7 cursor-pointer items-center rounded px-2.5 text-xs font-medium whitespace-nowrap text-zinc-600 hover:text-zinc-950 focus-visible:outline-offset-0 disabled:cursor-not-allowed dark:text-zinc-400 dark:hover:text-zinc-50; }
-  .seg button[data-state="checked"] { @apply bg-white text-zinc-950 shadow-sm ring-1 ring-zinc-300 dark:bg-zinc-950 dark:text-zinc-50 dark:ring-zinc-600; }
-  dialog.modal { @apply m-auto w-[calc(100%-2rem)] max-w-md rounded-lg border bg-white p-0 text-zinc-950 shadow-lg outline-none dark:bg-zinc-900 dark:text-zinc-50; }
+  .seg { @apply inline-flex flex-wrap items-center rounded-lg border border-zinc-200/80 bg-zinc-100/90 p-0.5 dark:border-zinc-800 dark:bg-zinc-950; }
+  .seg button { @apply inline-flex h-[1.625rem] cursor-pointer items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap text-zinc-600 motion-safe:transition-[color,background-color] hover:text-zinc-950 focus-visible:outline-offset-0 disabled:cursor-not-allowed dark:text-zinc-400 dark:hover:text-zinc-50; }
+  .seg button[data-state="checked"] { @apply bg-white text-zinc-950 shadow-xs ring-1 ring-zinc-200/90 dark:bg-zinc-800 dark:text-zinc-50 dark:ring-zinc-700; }
+  dialog.modal { @apply m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-xl border bg-white p-0 text-zinc-950 shadow-xl outline-none dark:bg-zinc-900 dark:text-zinc-50; }
   dialog.modal.wide { @apply max-w-lg; }
-  dialog.modal::backdrop { @apply bg-black/50; }
-  .menu { @apply m-0 min-w-44 rounded-md border bg-white p-1 text-sm text-zinc-950 shadow-lg dark:bg-zinc-900 dark:text-zinc-50; inset: auto; }
-  .menu button[role=menuitem], .menu > button { @apply flex min-h-8 w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-zinc-100 focus:bg-zinc-100 focus-visible:outline-offset-[-2px] disabled:cursor-default disabled:opacity-50 dark:hover:bg-zinc-800 dark:focus:bg-zinc-800; }
+  dialog.modal::backdrop { @apply bg-black/50 backdrop-blur-[2px]; }
+  .menu { @apply m-0 min-w-44 rounded-lg border bg-white p-1 text-sm text-zinc-950 shadow-xl dark:bg-zinc-900 dark:text-zinc-50; inset: auto; }
+  .menu button[role=menuitem], .menu > button { @apply flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left motion-safe:transition-[color,background-color] hover:bg-zinc-100 focus:bg-zinc-100 focus-visible:outline-offset-[-2px] disabled:cursor-default disabled:opacity-50 dark:hover:bg-zinc-800 dark:focus:bg-zinc-800; }
   .fold-trigger:focus-visible { outline-offset: -2px; }
   .menu button.danger { @apply text-red-700 dark:text-red-400; }
   .menu > hr { @apply my-1; }
-  .toast { @apply pointer-events-auto rounded-md border bg-white py-2 ps-3 pe-2 text-sm text-zinc-950 shadow-lg dark:bg-zinc-900 dark:text-zinc-50; }
+  .toast { @apply pointer-events-auto rounded-lg border bg-white py-2 ps-3 pe-2 text-sm text-zinc-950 shadow-lg dark:bg-zinc-900 dark:text-zinc-50; }
   .toast.error { @apply border-red-300 dark:border-red-900; }
   .toast.success { @apply border-green-300 dark:border-green-900; }
 }
